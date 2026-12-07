@@ -47,6 +47,8 @@ final class HotkeyCenter {
     enum Action: UInt32, CaseIterable {
         case pin = 1
         case capture = 2
+        case captureScreen = 7
+        case record = 8
         case passThrough = 3
         case opacityDown = 4
         case opacityUp = 5
@@ -56,6 +58,8 @@ final class HotkeyCenter {
             switch self {
             case .pin: return "贴上最近的图片"
             case .capture: return "框选截图并贴上"
+            case .captureScreen: return "截取整个屏幕并贴上"
+            case .record: return "开始或停止录制屏幕"
             case .passThrough: return "鼠标穿透"
             case .opacityDown: return "降低透明度"
             case .opacityUp: return "提高透明度"
@@ -68,6 +72,8 @@ final class HotkeyCenter {
             switch self {
             case .pin: return HotkeyCombo(keyCode: 0x09, modifiers: modifiers)
             case .capture: return HotkeyCombo(keyCode: 0x00, modifiers: modifiers)
+            case .captureScreen: return HotkeyCombo(keyCode: 0x14, modifiers: modifiers)
+            case .record: return HotkeyCombo(keyCode: 0x0F, modifiers: modifiers)
             case .passThrough: return HotkeyCombo(keyCode: 0x11, modifiers: modifiers)
             case .opacityDown: return HotkeyCombo(keyCode: 0x21, modifiers: modifiers)
             case .opacityUp: return HotkeyCombo(keyCode: 0x1E, modifiers: modifiers)

@@ -129,6 +129,7 @@ final class CaptureHub {
     }
 
     func captureRegion() {
+        guard prepareScreenCapture(feature: "框选截图") else { return }
         let task = Process()
         task.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
         task.arguments = ["-i", "-c"]
@@ -156,7 +157,7 @@ final class CaptureHub {
                         let lower = message.lowercased()
                         if lower.contains("perm") || lower.contains("author") || lower.contains("denied")
                             || message.contains("授权") || message.contains("不允许") {
-                            self.showCapturePermissionHelp()
+                            self.screenCaptureNeedsRelaunch(feature: "框选截图")
                         }
                         return
                     }
@@ -166,15 +167,106 @@ final class CaptureHub {
         }
     }
 
-    func showCapturePermissionHelp() {
+    func captureFullScreen() {
+        guard prepareScreenCapture(feature: "截取整个屏幕") else { return }
+        guard let screen = ScreenLocator.underMouse() ?? NSScreen.main,
+              let displayID = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID,
+              let cgImage = CGDisplayCreateImage(displayID) else {
+            screenCaptureNeedsRelaunch(feature: "截取整个屏幕")
+            return
+        }
+        let rep = NSBitmapImageRep(cgImage: cgImage)
+        let image = NSImage(size: NSSize(width: rep.pixelsWide, height: rep.pixelsHigh))
+        image.addRepresentation(rep)
+        let folder = Self.mediaFolder(pictures: true)
+        let url = folder.appendingPathComponent("截图 \(Self.mediaStamp()).png")
+        if let data = rep.representation(using: .png, properties: [:]) {
+            try? data.write(to: url)
+        }
+        guard let item = remember(image: image, title: url.lastPathComponent, source: .screenshot, date: Date()) else {
+            HUD.shared.show("无法读取截图")
+            return
+        }
+        PinManager.shared.pin(item, automatic: false)
+        HUD.shared.show("已截取整个屏幕，保存在「图片/贴图工具」")
+    }
+
+    static func mediaFolder(pictures: Bool) -> URL {
+        let base = FileManager.default.urls(for: pictures ? .picturesDirectory : .moviesDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSHomeDirectory())
+        let folder = base.appendingPathComponent("贴图工具", isDirectory: true)
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        return folder
+    }
+
+    static func mediaStamp() -> String {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy-MM-dd HH-mm-ss"
+        return formatter.string(from: Date())
+    }
+
+    private var didRequestScreenCapture = false
+    private var avoidCaptureAPI = false
+    private var showingPermissionHelp = false
+
+    /// 当前这次启动还没有录屏权限时，不要反复调用截屏接口，否则系统权限框会一直出现。
+    func prepareScreenCapture(feature: String) -> Bool {
+        if avoidCaptureAPI {
+            showScreenRecordingHelp(feature: feature)
+            return false
+        }
+        if CGPreflightScreenCaptureAccess() {
+            return true
+        }
+        if !didRequestScreenCapture {
+            didRequestScreenCapture = true
+            _ = CGRequestScreenCaptureAccess()
+            if CGPreflightScreenCaptureAccess() {
+                return true
+            }
+        }
+        showScreenRecordingHelp(feature: feature)
+        return false
+    }
+
+    func screenCaptureNeedsRelaunch(feature: String) {
+        avoidCaptureAPI = true
+        showScreenRecordingHelp(feature: feature)
+    }
+
+    func showScreenRecordingHelp(feature: String) {
+        if showingPermissionHelp { return }
+        showingPermissionHelp = true
+        defer { showingPermissionHelp = false }
         activateApp()
         let alert = NSAlert()
-        alert.messageText = "还不能框选截图"
-        let pin = HotkeyCenter.shared.symbol(for: .pin)
-        let pinHint = pin == "未设置" ? "仍然可以从菜单贴上。" : "仍然可以按 \(pin) 贴上。"
-        alert.informativeText = "请打开「系统设置 → 隐私与安全性 → 屏幕录制」，允许「贴图工具」，然后重新打开它。\n\n用其他方式截好、并复制或存成系统截图的图片，\(pinHint)"
-        alert.addButton(withTitle: "知道了")
-        alert.runModal()
+        alert.messageText = "还不能\(feature)"
+        alert.informativeText = "系统设置里就算已经允许「贴图工具」，现在正在运行的这个程序也还没拿到录屏权限。再去截图或录屏，系统就会再弹出那个框。\n\n请确认「隐私与安全性 → 屏幕录制」里的开关是打开的，然后退出并重新打开贴图工具。那个框写的是屏幕和音频，这里只录画面，不会开麦克风。"
+        alert.addButton(withTitle: "退出并重新打开")
+        alert.addButton(withTitle: "打开系统设置")
+        alert.addButton(withTitle: "取消")
+        switch alert.runModal() {
+        case .alertFirstButtonReturn:
+            relaunch()
+        case .alertSecondButtonReturn:
+            if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
+                NSWorkspace.shared.open(url)
+            }
+        default:
+            break
+        }
+    }
+
+    private func relaunch() {
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.createsNewApplicationInstance = true
+        NSWorkspace.shared.openApplication(at: Bundle.main.bundleURL, configuration: configuration) { _, error in
+            DispatchQueue.main.async {
+                if error == nil {
+                    NSApp.terminate(nil)
+                }
+            }
+        }
     }
 
     // MARK: - Clipboard

@@ -9,7 +9,6 @@ final class PinManager {
     weak var active: PinWindowController?
     private(set) var allHidden = false
     private var magnifyMonitors: [Any] = []
-    private var gestureFocusApp: NSRunningApplication?
     private var lastMagnifyAt = Date.distantPast
     private var lastMagnifyFactor: CGFloat = 0
 
@@ -116,22 +115,6 @@ final class PinManager {
         lastMagnifyFactor = factor
         pin.zoom(by: factor, anchorScreen: point)
         return true
-    }
-
-    func claimGestureFocus(for pin: PinWindowController) {
-        let front = NSWorkspace.shared.frontmostApplication
-        if front?.processIdentifier != ProcessInfo.processInfo.processIdentifier {
-            gestureFocusApp = front
-            NSApp.activate(ignoringOtherApps: true)
-        }
-        pin.makeGestureKey()
-    }
-
-    func releaseGestureFocusIfPointerLeft(_ pin: PinWindowController) {
-        guard !pin.containsCursor(NSEvent.mouseLocation) else { return }
-        guard let app = gestureFocusApp else { return }
-        gestureFocusApp = nil
-        app.activate(options: [.activateIgnoringOtherApps])
     }
 
     private func pinAcceptingPinch(at point: NSPoint) -> PinWindowController? {
@@ -293,17 +276,6 @@ final class PinWindowController: NSObject, NSWindowDelegate, NSTextViewDelegate 
     func containsPinchPoint(_ point: NSPoint, in window: NSWindow) -> Bool {
         guard window === panel, !closed, !globallyHidden, !passThrough, panel.isVisible else { return false }
         return panel.frame.contains(point)
-    }
-
-    func containsCursor(_ point: NSPoint) -> Bool {
-        containsPinchPoint(point, in: panel)
-    }
-
-    func makeGestureKey() {
-        guard !closed, !passThrough else { return }
-        if panel.isKeyWindow, panel.firstResponder === canvas { return }
-        panel.makeKey()
-        panel.makeFirstResponder(canvas)
     }
 
     func show() {
@@ -1488,26 +1460,15 @@ private final class CanvasView: NSView {
         owner?.popMenu(for: self, event: event)
     }
 
-    override func mouseEntered(with event: NSEvent) {
-        guard let owner else { return }
-        PinManager.shared.claimGestureFocus(for: owner)
-    }
-
     override func mouseMoved(with event: NSEvent) {
         let point = convert(event.locationInWindow, from: nil)
-        if let owner {
-            owner.notePointer(at: point, inside: true)
-            PinManager.shared.claimGestureFocus(for: owner)
-        }
+        owner?.notePointer(at: point, inside: true)
         applyCursor(at: point)
     }
 
     override func mouseExited(with event: NSEvent) {
         owner?.notePointer(at: .zero, inside: false)
         NSCursor.arrow.set()
-        if let owner {
-            PinManager.shared.releaseGestureFocusIfPointerLeft(owner)
-        }
     }
 
     override func cursorUpdate(with event: NSEvent) {

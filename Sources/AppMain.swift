@@ -70,6 +70,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
             case .capture:
                 CaptureHub.shared.captureRegion()
+            case .captureScreen:
+                CaptureHub.shared.captureFullScreen()
+            case .record:
+                ScreenRecorder.shared.toggle()
             case .passThrough:
                 PinManager.shared.togglePassThrough()
             case .opacityDown:
@@ -90,6 +94,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         CaptureHub.shared.start()
         HotkeyCenter.shared.register()
+        ScreenRecorder.shared.onRecordingChange = { [weak self] recording in
+            self?.showRecordingStop(recording)
+        }
         refreshTooltip()
         pinFiles(from: CommandLine.arguments)
 
@@ -102,6 +109,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         HotkeyCenter.shared.unregister()
+        if ScreenRecorder.shared.isRecording {
+            ScreenRecorder.shared.stop()
+        }
         CaptureHub.shared.stop()
     }
 
@@ -133,6 +143,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.removeAllItems()
         add(labeled("贴上最近的图片", .pin), action: #selector(pinLatest))
         add(labeled("框选截图并贴上", .capture), action: #selector(capture))
+        add(labeled("截取整个屏幕并贴上", .captureScreen), action: #selector(captureScreen))
+        let recordTitle = ScreenRecorder.shared.isRecording ? "停止录制屏幕" : "开始录制屏幕"
+        add(labeled(recordTitle, .record), action: #selector(toggleRecording))
         add("从文件贴上…", action: #selector(openFiles))
 
         let recent = NSMenu()
@@ -198,6 +211,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func refreshTooltip() {
+        if ScreenRecorder.shared.isRecording { return }
         let symbol = HotkeyCenter.shared.symbol(for: .pin)
         let key = symbol == "未设置" ? "" : "  \(symbol)"
         if let title = CaptureHub.shared.history.first?.title {
@@ -205,6 +219,55 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         } else {
             statusItem.button?.toolTip = "贴图工具\(key) 贴上最近的截图"
         }
+    }
+
+    /// 录制中的停止按钮放在菜单栏里，避免挡住屏幕上的内容。左键停止，右键仍打开菜单。
+    private func showRecordingStop(_ recording: Bool) {
+        guard let button = statusItem.button else { return }
+        if recording {
+            statusItem.menu = nil
+            statusItem.length = NSStatusItem.variableLength
+            let image = NSImage(systemSymbolName: "stop.fill", accessibilityDescription: "停止录制")
+            image?.isTemplate = true
+            button.image = image
+            button.imagePosition = .imageLeading
+            button.title = "停止"
+            button.contentTintColor = .systemRed
+            button.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
+            button.toolTip = "停止录制。右键可以打开菜单。"
+            button.target = self
+            button.action = #selector(statusItemClicked(_:))
+            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+        } else {
+            button.sendAction(on: [.leftMouseUp])
+            button.action = nil
+            button.target = nil
+            button.title = ""
+            button.contentTintColor = nil
+            button.imagePosition = .imageOnly
+            button.font = nil
+            statusItem.length = NSStatusItem.squareLength
+            let image = NSImage(systemSymbolName: "pin.fill", accessibilityDescription: "贴图工具")
+            image?.isTemplate = true
+            button.image = image
+            statusItem.menu = menu
+            refreshTooltip()
+        }
+    }
+
+    @objc private func statusItemClicked(_ sender: Any?) {
+        let event = NSApp.currentEvent
+        let rightClick = event?.type == .rightMouseUp || event?.modifierFlags.contains(.control) == true
+        if rightClick {
+            rebuildMenu()
+            statusItem.menu = menu
+            statusItem.button?.performClick(nil)
+            if ScreenRecorder.shared.isRecording {
+                statusItem.menu = nil
+            }
+            return
+        }
+        ScreenRecorder.shared.stop()
     }
 
     private func short(_ title: String) -> String {
@@ -226,6 +289,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func pinLatest() { CaptureHub.shared.pinLatest() }
     @objc private func capture() { CaptureHub.shared.captureRegion() }
+    @objc private func captureScreen() { CaptureHub.shared.captureFullScreen() }
+    @objc private func toggleRecording() { ScreenRecorder.shared.toggle() }
     @objc private func toggleHidden() { PinManager.shared.toggleHidden() }
     @objc private func closeAll() { PinManager.shared.closeAll() }
     @objc private func quit() { NSApp.terminate(nil) }
@@ -282,6 +347,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         alert.messageText = firstLaunch ? "贴图工具已在菜单栏" : "贴图工具怎么用"
         let pin = HotkeyCenter.shared.symbol(for: .pin)
         let capture = HotkeyCenter.shared.symbol(for: .capture)
+        let full = HotkeyCenter.shared.symbol(for: .captureScreen)
+        let record = HotkeyCenter.shared.symbol(for: .record)
         let pass = HotkeyCenter.shared.symbol(for: .passThrough)
         let down = HotkeyCenter.shared.symbol(for: .opacityDown)
         let up = HotkeyCenter.shared.symbol(for: .opacityUp)
@@ -292,7 +359,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         alert.informativeText = """
         菜单栏右上角的图钉就是它。截图之后，可以把图片浮在任何窗口上对照。
 
-        1. 用任意方式截图。复制到剪贴板的、以及系统截图文件夹里的新图，都会被记住。也可以按 \(key(capture, "菜单里的框选")) 自己框选，框选时按空格可改为截整个窗口。
+        1. 用任意方式截图。复制到剪贴板的、以及系统截图文件夹里的新图，都会被记住。也可以按 \(key(capture, "菜单里的框选")) 自己框选，框选时按空格可改为截整个窗口。按 \(key(full, "截取整个屏幕")) 会截下鼠标所在的整块屏幕并贴上，文件在「图片/贴图工具」。
+        按 \(key(record, "开始录制")) 录制这块屏幕，再按一次，或点菜单栏上的「停止」。视频在「影片/贴图工具」，不含麦克风。
         2. 按 \(key(pin, "贴上最近的图片"))。如果光标在输入框里，图片会贴进这个输入框；否则贴到鼠标所在的窗口上，一直浮在上面。
         3. 拖动移动。鼠标按住 Control 再滚动滚轮来缩放，触控板用两指捏合。点一下图片后，方向键按 1 个屏幕像素微调，按住 Shift 是 10 像素。再按 Esc 关闭这张贴图。
         4. 拉低透明度，或按 \(key(down, "降低")) / \(key(up, "提高"))，就能同时看见图和下面的窗口。

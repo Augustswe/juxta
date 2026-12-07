@@ -1,2 +1,5 @@
 .DS_Store
 贴图工具.app/
+Windows/bin/
+Windows/obj/
+Windows/publish/

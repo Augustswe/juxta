@@ -1,0 +1,19 @@
+README.md
+  s_b2516ecbf6f8e4::t_80fb6dba0bd59c 1,3
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.4.54-trip",
+  "base_commit_sha": "e39773507f30e6aa9e3639c6076da2b744ecae5b",
+  "prompts": {},
+  "sessions": {
+    "s_b2516ecbf6f8e4": {
+      "agent_id": {
+        "tool": "cursor",
+        "id": "7b24973b-72bd-4358-8122-3478687a69b1",
+        "model": "grok-4.7"
+      },
+      "human_author": "temptrip <temptrip@base.ctripsmartdns.com>"
+    }
+  }
+}

@@ -82,6 +82,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 PinManager.shared.adjustOpacity(by: 0.1)
             case .toggleHidden:
                 PinManager.shared.toggleHidden()
+            case .quickNote:
+                NoteCenter.shared.toggleWindow()
+            case .collectToNote:
+                NoteCenter.shared.collectSelection()
             }
         }
         NotificationCenter.default.addObserver(
@@ -108,6 +112,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        NoteCenter.shared.saveNow()
         HotkeyCenter.shared.unregister()
         if ScreenRecorder.shared.isRecording {
             ScreenRecorder.shared.stop()
@@ -129,14 +134,99 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         rebuildMenu()
     }
 
+    /// 主菜单只在速记、设置这类窗口在前面时显示。贴图自己处理 ⌘W、⌘C，不受这里影响。
     private func installMainMenu() {
         let main = NSMenu()
         let appMenu = NSMenu()
+        let settings = NSMenuItem(title: "AI 整理设置…", action: #selector(showAISettings), keyEquivalent: ",")
+        settings.target = self
+        appMenu.addItem(settings)
+        appMenu.addItem(.separator())
         appMenu.addItem(NSMenuItem(title: "退出贴图工具", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
-        let appItem = NSMenuItem()
-        appItem.submenu = appMenu
-        main.addItem(appItem)
+        addSubmenu(appMenu, title: "贴图工具", to: main)
+
+        let file = NSMenu(title: "文件")
+        file.addItem(entry("新建画板", #selector(NoteWindow.noteNewBoard(_:)), "n"))
+        file.addItem(entry("重命名画板…", #selector(NoteWindow.noteRenameBoard(_:))))
+        file.addItem(entry("导出为 Markdown…", #selector(NoteWindow.noteExportMarkdown(_:)), "e", [.command, .shift]))
+        file.addItem(entry("在 Finder 中显示", #selector(NoteWindow.noteRevealInFinder(_:))))
+        file.addItem(.separator())
+        file.addItem(entry("关闭速记窗口", #selector(NoteWindow.noteCloseWindow(_:)), "w"))
+        addSubmenu(file, title: "文件", to: main)
+
+        let edit = NSMenu(title: "编辑")
+        edit.addItem(entry("撤销", Selector(("undo:")), "z"))
+        edit.addItem(entry("重做", Selector(("redo:")), "z", [.command, .shift]))
+        edit.addItem(.separator())
+        edit.addItem(entry("剪切", #selector(NSText.cut(_:)), "x"))
+        edit.addItem(entry("拷贝", #selector(NSText.copy(_:)), "c"))
+        edit.addItem(entry("粘贴", #selector(NSText.paste(_:)), "v"))
+        edit.addItem(entry("粘贴并匹配样式", #selector(NSTextView.pasteAsPlainText(_:)), "v", [.command, .option, .shift]))
+        edit.addItem(entry("删除", #selector(NSText.delete(_:))))
+        edit.addItem(entry("全选", #selector(NSResponder.selectAll(_:)), "a"))
+        addSubmenu(edit, title: "编辑", to: main)
+
+        let format = NSMenu(title: "格式")
+        format.addItem(entry("标题", #selector(NoteTextView.noteHeading1(_:)), "t", [.command, .shift]))
+        format.addItem(entry("小标题", #selector(NoteTextView.noteHeading2(_:)), "h", [.command, .shift]))
+        format.addItem(entry("副标题", #selector(NoteTextView.noteHeading3(_:)), "j", [.command, .shift]))
+        format.addItem(entry("正文", #selector(NoteTextView.noteBody(_:)), "b", [.command, .shift]))
+        format.addItem(.separator())
+        format.addItem(entry("项目符号列表", #selector(NoteTextView.noteBulletList(_:)), "7", [.command, .shift]))
+        format.addItem(entry("编号列表", #selector(NoteTextView.noteNumberedList(_:)), "9", [.command, .shift]))
+        format.addItem(entry("待办清单", #selector(NoteTextView.noteTodoList(_:)), "l", [.command, .shift]))
+        format.addItem(entry("引用", #selector(NoteTextView.noteQuote(_:)), "'", [.command]))
+        format.addItem(.separator())
+        format.addItem(entry("粗体", #selector(NoteTextView.noteBold(_:)), "b"))
+        format.addItem(entry("斜体", #selector(NoteTextView.noteItalic(_:)), "i"))
+        format.addItem(entry("下划线", #selector(NoteTextView.noteUnderline(_:)), "u"))
+        format.addItem(entry("删除线", #selector(NoteTextView.noteStrikethrough(_:)), "x", [.command, .shift]))
+        format.addItem(entry("高亮", #selector(NoteTextView.noteHighlight(_:)), "y", [.command, .shift]))
+        format.addItem(entry("行内代码", #selector(NoteTextView.noteInlineCode(_:)), "m", [.command, .shift]))
+        format.addItem(.separator())
+        format.addItem(entry("清除格式", #selector(NoteTextView.noteClearFormatting(_:))))
+        addSubmenu(format, title: "格式", to: main)
+
+        let view = NSMenu(title: "显示")
+        view.addItem(entry("置顶速记窗口", #selector(NoteWindow.noteToggleOnTop(_:)), "t", [.command, .control]))
+        let opacity = NSMenu(title: "透明度")
+        for value in [100, 90, 80, 70, 60, 50] {
+            let item = entry("\(value)%", #selector(NoteWindow.noteSetOpacity(_:)))
+            item.tag = value
+            opacity.addItem(item)
+        }
+        let opacityItem = NSMenuItem(title: "透明度", action: nil, keyEquivalent: "")
+        opacityItem.submenu = opacity
+        view.addItem(opacityItem)
+        view.addItem(.separator())
+        view.addItem(entry("放大", #selector(NoteWindow.noteZoomIn(_:)), "="))
+        view.addItem(entry("缩小", #selector(NoteWindow.noteZoomOut(_:)), "-"))
+        view.addItem(entry("实际大小", #selector(NoteWindow.noteActualSize(_:)), "0"))
+        view.addItem(entry("显示全部内容", #selector(NoteWindow.noteZoomToFit(_:)), "0", [.command, .shift]))
+        addSubmenu(view, title: "显示", to: main)
+
+        let note = NSMenu(title: "速记")
+        note.addItem(entry("写字", #selector(NoteWindow.noteAddText(_:)), "\r", [.command]))
+        note.addItem(entry("插入图片…", #selector(NoteWindow.noteInsertImage(_:)), "i", [.command, .shift]))
+        note.addItem(entry("框选截图放进速记", #selector(NoteWindow.noteCapture(_:)), "s", [.command, .shift]))
+        note.addItem(.separator())
+        note.addItem(entry("AI 整理…", #selector(NoteWindow.noteOrganize(_:)), "e"))
+        addSubmenu(note, title: "速记", to: main)
+
         NSApp.mainMenu = main
+    }
+
+    private func addSubmenu(_ submenu: NSMenu, title: String, to main: NSMenu) {
+        let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+        submenu.title = title
+        item.submenu = submenu
+        main.addItem(item)
+    }
+
+    private func entry(_ title: String, _ action: Selector, _ key: String = "", _ modifiers: NSEvent.ModifierFlags = [.command]) -> NSMenuItem {
+        let item = NSMenuItem(title: title, action: action, keyEquivalent: key)
+        if !key.isEmpty { item.keyEquivalentModifierMask = modifiers }
+        return item
     }
 
     private func rebuildMenu() {
@@ -170,6 +260,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let recentItem = NSMenuItem(title: "最近的图片", action: nil, keyEquivalent: "")
         recentItem.submenu = recent
         menu.addItem(recentItem)
+
+        menu.addItem(.separator())
+        add(labeled(NoteCenter.shared.isWindowVisible ? "隐藏速记" : "打开速记", .quickNote), action: #selector(toggleNote))
+        add(labeled("复制选中内容记到速记", .collectToNote), action: #selector(collectToNote))
+        let collect = add("复制即记：别的应用里复制的内容都记到速记", action: #selector(toggleAutoCollect))
+        collect.state = NoteCenter.shared.autoCollect ? .on : .off
+        add("AI 整理设置…", action: #selector(showAISettings))
 
         menu.addItem(.separator())
         let clipboard = add("剪贴板一有新图片就自动贴上", action: #selector(toggleAutoClipboard))
@@ -295,6 +392,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func closeAll() { PinManager.shared.closeAll() }
     @objc private func quit() { NSApp.terminate(nil) }
 
+    @objc private func toggleNote() { NoteCenter.shared.toggleWindow() }
+    @objc private func collectToNote() { NoteCenter.shared.collectSelection() }
+    @objc private func toggleAutoCollect() { NoteCenter.shared.autoCollect.toggle() }
+    @objc private func showAISettings() { NoteCenter.shared.showAISettings() }
+
     @objc private func toggleAutoClipboard() {
         CaptureHub.shared.autoPinClipboard.toggle()
     }
@@ -353,6 +455,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let down = HotkeyCenter.shared.symbol(for: .opacityDown)
         let up = HotkeyCenter.shared.symbol(for: .opacityUp)
         let hide = HotkeyCenter.shared.symbol(for: .toggleHidden)
+        let note = HotkeyCenter.shared.symbol(for: .quickNote)
+        let collect = HotkeyCenter.shared.symbol(for: .collectToNote)
         func key(_ symbol: String, _ fallback: String) -> String {
             symbol == "未设置" ? fallback : symbol
         }
@@ -366,6 +470,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         4. 拉低透明度，或按 \(key(down, "降低")) / \(key(up, "提高"))，就能同时看见图和下面的窗口。
         5. 按 \(key(pass, "穿透")) 开启穿透：鼠标会点到下面的窗口，图片仍留在上面。要移动图片，拖「拖动移动」。
         6. 点「文字」识别图中的字。点一行就复制，拖选可以复制多行；右侧文字也可以随便选中再复制。
+        7. 按 \(key(note, "菜单里的打开速记")) 打开速记：点空白处就能写字，⌘V 贴图片或文字，内容可以随意摆放，可以置顶。在别的应用里选中内容后按 \(key(collect, "菜单里的记到速记")) 直接记进来。填好接口后，点「AI 整理」把画板整理成笔记。
 
         鼠标移到贴图上边缘会唤出工具条。\(key(hide, "菜单里的隐藏")) 可以暂时隐藏全部贴图。
         快捷键都可以在菜单「快捷键设置」里修改。
@@ -409,9 +514,13 @@ private func runSelfTest() -> Int32 {
     let text = lines.map(\.text).joined(separator: "\n")
     print(text)
     fflush(stdout)
-    if text.contains("Hello"), text.contains("123") {
-        return 0
+    guard text.contains("Hello"), text.contains("123") else {
+        fputs("ocr failed\n", stderr)
+        return 1
     }
-    fputs("ocr failed\n", stderr)
-    return 1
+    let failures = MainActor.assumeIsolated { NoteSelfTest.run() }
+    for failure in failures {
+        fputs("note self-test failed: \(failure)\n", stderr)
+    }
+    return failures.isEmpty ? 0 : 1
 }

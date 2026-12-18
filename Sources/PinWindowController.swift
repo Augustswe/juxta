@@ -9,6 +9,9 @@ final class PinManager {
     weak var active: PinWindowController?
     private(set) var allHidden = false
     private var magnifyMonitors: [Any] = []
+    private var cursorWatch: Timer?
+    private var gestureFocusApp: NSRunningApplication?
+    private var holdingGestureFocus = false
     private var lastMagnifyAt = Date.distantPast
     private var lastMagnifyFactor: CGFloat = 0
 
@@ -27,7 +30,7 @@ final class PinManager {
            let last = pins.last,
            last.wasAutomatic,
            last.fingerprint == item.fingerprint,
-           Date().timeIntervalSince(last.createdAt) < 2 {
+           ProcessInfo.processInfo.systemUptime - last.createdAt < 2 {
             return
         }
 
@@ -81,7 +84,7 @@ final class PinManager {
         }
     }
 
-    /// 贴图不是当前应用时，系统不会把捏合手势送进窗口。指针在贴图上时接住全局手势。
+    /// 捏合只发给当前应用的关键窗口。光标在贴图上时临时把贴图变成关键窗口，离开后把原来的应用激活回来。
     private func installMagnifyMonitors() {
         let global = NSEvent.addGlobalMonitorForEvents(matching: .magnify) { event in
             let factor = 1 + event.magnification
@@ -95,22 +98,105 @@ final class PinManager {
         if let global { magnifyMonitors.append(global) }
         let local = NSEvent.addLocalMonitorForEvents(matching: .magnify) { event in
             let factor = 1 + event.magnification
+            let point = NSEvent.mouseLocation
             let consumed = MainActor.assumeIsolated {
-                PinManager.shared.applyMagnify(at: NSEvent.mouseLocation, factor: factor)
+                PinManager.shared.applyMagnify(at: point, factor: factor)
             }
             return consumed ? nil : event
         }
         if let local { magnifyMonitors.append(local) }
+        let keys = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp, .flagsChanged]) { event in
+            let forwardPID = MainActor.assumeIsolated { () -> pid_t? in
+                PinManager.shared.keyForwardTarget(for: event)
+            }
+            if let forwardPID, let cgEvent = event.cgEvent {
+                cgEvent.postToPid(forwardPID)
+                return nil
+            }
+            return event
+        }
+        if let keys { magnifyMonitors.append(keys) }
+        let timer = Timer(timeInterval: 0.05, repeats: true) { _ in
+            MainActor.assumeIsolated {
+                PinManager.shared.trackCursorForGesture()
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        cursorWatch = timer
+    }
+
+    fileprivate func trackCursorForGesture() {
+        if let key = NSApp.keyWindow, !(key is KeyPanel) {
+            // 速记、设置这类普通窗口正在用键盘时，不抢焦点，也不把按键转给别的应用。
+            holdingGestureFocus = false
+            gestureFocusApp = nil
+            return
+        }
+        guard !pins.isEmpty else {
+            releaseGestureFocus()
+            return
+        }
+        let point = NSEvent.mouseLocation
+        guard let pin = pins.first(where: { $0.containsCursor(point) }) else {
+            if NSEvent.pressedMouseButtons == 0 {
+                releaseGestureFocus()
+            }
+            return
+        }
+        acquireGestureFocus(for: pin)
+    }
+
+    private func acquireGestureFocus(for pin: PinWindowController) {
+        let ours = NSRunningApplication.current.processIdentifier
+        let front = NSWorkspace.shared.frontmostApplication
+        if !holdingGestureFocus {
+            if let front, front.processIdentifier != ours {
+                gestureFocusApp = front
+            }
+            holdingGestureFocus = true
+        } else if let front, front.processIdentifier != ours, front.processIdentifier != gestureFocusApp?.processIdentifier {
+            holdingGestureFocus = false
+            gestureFocusApp = nil
+            return
+        }
+        if !NSApp.isActive {
+            if #available(macOS 14.0, *) {
+                NSApp.activate()
+            } else {
+                NSApp.activate(ignoringOtherApps: true)
+            }
+        }
+        if pin.containsImage(NSEvent.mouseLocation) {
+            pin.makeKeyForGesture()
+        }
+    }
+
+    private func releaseGestureFocus() {
+        guard holdingGestureFocus else { return }
+        holdingGestureFocus = false
+        let app = gestureFocusApp
+        gestureFocusApp = nil
+        guard NSApp.isActive, let app, !app.isTerminated else { return }
+        app.activate(options: [.activateIgnoringOtherApps])
+    }
+
+    fileprivate func keyForwardTarget(for event: NSEvent) -> pid_t? {
+        guard holdingGestureFocus, let app = gestureFocusApp, !app.isTerminated else { return nil }
+        if let key = NSApp.keyWindow, !(key is KeyPanel) { return nil }
+        if event.type == .keyDown, event.keyCode == 53 { return nil }
+        if (123...126).contains(event.keyCode) { return nil }
+        if pins.contains(where: \.textMode) { return nil }
+        return app.processIdentifier
     }
 
     @discardableResult
     func applyMagnify(at point: NSPoint, factor: CGFloat) -> Bool {
         guard factor.isFinite, abs(factor - 1) > 0.0001 else { return false }
+        guard let pin = pinAcceptingPinch(at: point) else { return false }
         let now = Date()
         if abs(factor - lastMagnifyFactor) < 0.00001, now.timeIntervalSince(lastMagnifyAt) < 0.012 {
             return true
         }
-        guard let pin = pinAcceptingPinch(at: point) else { return false }
         lastMagnifyAt = now
         lastMagnifyFactor = factor
         pin.zoom(by: factor, anchorScreen: point)
@@ -138,7 +224,8 @@ final class PinManager {
 final class PinWindowController: NSObject, NSWindowDelegate, NSTextViewDelegate {
     let fingerprint: String
     let wasAutomatic: Bool
-    let createdAt = Date()
+    /// 开机以来的秒数，不受改系统时间影响。
+    let createdAt = ProcessInfo.processInfo.systemUptime
 
     var onClosed: (() -> Void)?
     var onBecameActive: (() -> Void)?
@@ -273,9 +360,29 @@ final class PinWindowController: NSObject, NSWindowDelegate, NSTextViewDelegate 
         }
     }
 
-    func containsPinchPoint(_ point: NSPoint, in window: NSWindow) -> Bool {
-        guard window === panel, !closed, !globallyHidden, !passThrough, panel.isVisible else { return false }
+    func containsImage(_ point: NSPoint) -> Bool {
+        guard !closed, !globallyHidden, panel.isVisible else { return false }
         return panel.frame.contains(point)
+    }
+
+    func containsCursor(_ point: NSPoint) -> Bool {
+        guard !closed, !globallyHidden else { return false }
+        if panel.isVisible, panel.frame.contains(point) { return true }
+        if toolbarPanel.isVisible, toolbarPanel.frame.contains(point) { return true }
+        if passPanel.isVisible, passPanel.frame.contains(point) { return true }
+        if textPanel.isVisible, textPanel.frame.contains(point) { return true }
+        return false
+    }
+
+    func makeKeyForGesture() {
+        guard !closed, !textMode, !panel.isKeyWindow else { return }
+        panel.makeKey()
+        panel.makeFirstResponder(canvas)
+    }
+
+    func containsPinchPoint(_ point: NSPoint, in window: NSWindow) -> Bool {
+        guard window === panel else { return false }
+        return containsImage(point)
     }
 
     func show() {
@@ -454,6 +561,7 @@ final class PinWindowController: NSObject, NSWindowDelegate, NSTextViewDelegate 
     func popMenu(for view: NSView, event: NSEvent) {
         let menu = NSMenu()
         menu.addItem(item("复制图片", action: #selector(copyImageAction)))
+        menu.addItem(item("记到速记", action: #selector(sendToNoteAction)))
         menu.addItem(item("复制全部文字", action: #selector(copyAllAction)))
         menu.addItem(item(textMode ? "关闭文字识别" : "识别文字", action: #selector(toggleTextAction)))
         menu.addItem(.separator())
@@ -630,11 +738,14 @@ final class PinWindowController: NSObject, NSWindowDelegate, NSTextViewDelegate 
         actual.toolTip = "按屏幕的实际像素显示"
         let fit = NSButton()
         configureIconButton(fit, title: "适应", symbol: "arrow.up.left.and.arrow.down.right", action: #selector(fitAction))
+        let note = NSButton()
+        configureIconButton(note, title: "速记", symbol: "square.and.pencil", action: #selector(sendToNoteAction))
+        note.toolTip = "把这张图记到速记里"
         let close = NSButton()
         configureIconButton(close, title: "", symbol: "xmark", action: #selector(closeAction))
         close.imagePosition = .imageOnly
         close.toolTip = "关闭这张贴图"
-        installBar(toolbarPanel, views: [grip, toolbarSlider, percentLabel, passButton, textButton, actual, fit, close])
+        installBar(toolbarPanel, views: [grip, toolbarSlider, percentLabel, passButton, textButton, actual, fit, note, close])
     }
 
     private func buildPassPanel() {
@@ -992,6 +1103,12 @@ final class PinWindowController: NSObject, NSWindowDelegate, NSTextViewDelegate 
 
     @objc private func copyAllAction() {
         copyAllText()
+    }
+
+    @objc private func sendToNoteAction() {
+        let text = ocrReady ? fullText.trimmingCharacters(in: .whitespacesAndNewlines) : ""
+        NoteCenter.shared.collect(image: ImageDecoding.stableImage(cgImage: cgImage), ocr: text.isEmpty ? nil : text, announce: false)
+        toast("已记到速记")
     }
 
     @objc private func rerunOCRAction() {
@@ -1464,11 +1581,13 @@ private final class CanvasView: NSView {
         let point = convert(event.locationInWindow, from: nil)
         owner?.notePointer(at: point, inside: true)
         applyCursor(at: point)
+        PinManager.shared.trackCursorForGesture()
     }
 
     override func mouseExited(with event: NSEvent) {
         owner?.notePointer(at: .zero, inside: false)
         NSCursor.arrow.set()
+        PinManager.shared.trackCursorForGesture()
     }
 
     override func cursorUpdate(with event: NSEvent) {

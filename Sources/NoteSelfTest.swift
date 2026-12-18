@@ -1,0 +1,203 @@
+import AppKit
+
+/// `--self-test` 时运行，不联网、不碰钥匙串，文件只写到临时目录。
+@MainActor
+enum NoteSelfTest {
+    static func run() -> [String] {
+        var failures: [String] = []
+        func check(_ condition: Bool, _ name: String) {
+            if !condition { failures.append(name) }
+        }
+
+        // Markdown 和富文本来回转换不走样
+        let sample = """
+        # 周会记录
+        ## 结论
+        今天确认了 **上线时间**，*周五*之前完成 `build.sh` 改造，详见 [需求文档](https://example.com/doc)。
+        - 第一点
+          - 子要点
+        - [ ] 待办事项
+        - [x] 已完成事项
+        1. 第一步
+        2. 第二步
+        > 引用的一句话
+        ```
+        let x = 1
+        ```
+        ---
+        ~~作废~~ ==重点== <u>下划线</u> https://example.com/raw
+
+        \\- 不是列表 5\\*3
+        """
+        let roundTrip = NoteMarkdown.markdown(from: NoteMarkdown.attributed(from: sample))
+        check(roundTrip == sample, "markdown round trip:\n\(roundTrip)")
+
+        // 从网页粘贴的富文本：按字号认出标题，保留粗体和链接，去掉字体和颜色
+        let pasted = NSMutableAttributedString()
+        pasted.append(NSAttributedString(string: "Release Notes\n", attributes: [.font: NSFont(name: "Helvetica-Bold", size: 24) ?? NSFont.boldSystemFont(ofSize: 24)]))
+        pasted.append(NSAttributedString(string: "Fixed ", attributes: [.font: NSFont(name: "Helvetica", size: 12) ?? NSFont.systemFont(ofSize: 12), .foregroundColor: NSColor.black]))
+        pasted.append(NSAttributedString(string: "crash", attributes: [.font: NSFont(name: "Helvetica-Bold", size: 12) ?? NSFont.boldSystemFont(ofSize: 12)]))
+        pasted.append(NSAttributedString(string: " see ", attributes: [.font: NSFont(name: "Helvetica", size: 12) ?? NSFont.systemFont(ofSize: 12)]))
+        pasted.append(NSAttributedString(string: "issue", attributes: [.font: NSFont(name: "Helvetica", size: 12) ?? NSFont.systemFont(ofSize: 12), .link: URL(string: "https://example.com/1")!]))
+        let normalized = NoteMarkdown.markdown(from: pasted, source: .pasted)
+        check(normalized == "# Release Notes\nFixed **crash** see [issue](https://example.com/1)", "pasted rich text: \(normalized)")
+
+        // 画板存取
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("tietu-note-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = NoteStore(root: root)
+        do {
+            var board = try store.create(title: "测试画板")
+            let pixel = NSImage(size: NSSize(width: 40, height: 30), flipped: false) { rect in
+                NSColor.systemBlue.setFill()
+                rect.fill()
+                return true
+            }
+            let asset = ImageDecoding.cgImage(from: pixel).flatMap { store.saveImage($0, board: board.id) }
+            check(asset != nil, "save image asset")
+            board.items = [
+                NoteItem(id: "a", kind: .text, frame: CGRect(x: 10, y: 20, width: 280, height: 60), text: "# 标题\n正文", asset: nil, ocr: nil, created: Date(timeIntervalSince1970: 1_000)),
+                NoteItem(id: "b", kind: .image, frame: CGRect(x: 320, y: 20, width: 40, height: 30), text: nil, asset: asset, ocr: "图中字", created: Date(timeIntervalSince1970: 2_000)),
+            ]
+            try store.save(board)
+            let loaded = store.load(board.id)
+            check(loaded?.items == board.items, "board json round trip")
+            check(store.list().map(\.id) == [board.id], "board list")
+            check(store.snapshot(board) != nil, "board snapshot")
+            let exported = NoteLayout.exportMarkdown(board.items) { "图片/\($0.asset ?? "")" }
+            check(exported.hasPrefix("# 标题\n正文\n\n![图片](图片/"), "markdown export: \(exported)")
+            failures += canvasChecks(store: store, board: board)
+        } catch {
+            failures.append("board storage: \(error)")
+        }
+
+        // 流式返回的解析和 <think> 过滤
+        let parser = AIStreamParser()
+        check(parser.parse("data: {\"choices\":[{\"delta\":{\"content\":\"你好\"}}]}") == .content("你好"), "stream content")
+        check(parser.parse("data: [DONE]") == .done, "stream done")
+        check(parser.parse(": keep-alive") == nil, "stream comment")
+        if case .failure = parser.parse("data: {\"error\":{\"message\":\"quota\"}}") {} else {
+            failures.append("stream error event")
+        }
+        var filter = ThinkFilter()
+        let streamed = ["<thi", "nk>先想", "一想</th", "ink>\n# 结", "果 <", "b>"].map { filter.feed($0) }.joined() + filter.finish()
+        check(streamed == "\n# 结果 <b>", "think filter: \(streamed)")
+        check(AIClient.completionText(Data("{\"choices\":[{\"message\":{\"content\":\"整理好了\"}}]}".utf8)) == "整理好了", "non-stream reply")
+
+        check(AIEndpoint.normalizedBase("https://api.openai.com") == "https://api.openai.com/v1", "base url adds v1")
+        check(AIEndpoint.normalizedBase(" https://x.com/v1/chat/completions/ ") == "https://x.com/v1", "base url strips path")
+        check(AIEndpoint.normalizedBase("open.bigmodel.cn/api/paas/v4") == "https://open.bigmodel.cn/api/paas/v4", "base url keeps custom path")
+
+        let body = AIClient.requestBody(model: "m", messages: [.user([.text("看图"), .image(dataURL: "data:image/jpeg;base64,AA==")])], stream: true)
+        let bodyText = String(decoding: body, as: UTF8.self)
+        check(bodyText.contains("image_url") && bodyText.contains("\"stream\":true"), "request body")
+
+        // 图片占位符：编造的去掉、重复的去掉、漏掉的补到最后
+        let validation = NoteOrganizer.validate("# 笔记\n{{img-002}}\n{{img-009}}\n文字\n{{ img-002 }}", known: ["img-001", "img-002"])
+        check(validation.markdown == "# 笔记\n{{img-002}}\n\n文字\n\n## 其他图片\n\n{{img-001}}", "placeholder validation: \(validation.markdown)")
+        check(validation.missing == ["img-001"] && validation.unknown == ["img-009"], "placeholder report")
+
+        // 整理结果按节排版，图片放在所属小节右侧
+        let placed = NoteOrganizer.layout("# 标题\n## 一\n内容一\n{{img-001}}\n## 二\n内容二", origin: .zero, imageSizes: ["img-001": CGSize(width: 640, height: 320)]) { _, _ in 100 }
+        check(placed.count == 3, "layout count \(placed.count)")
+        if placed.count == 3 {
+            check(placed[0].markdown == "# 标题\n\n## 一\n内容一", "layout first section: \(placed[0].markdown ?? "")")
+            check(placed[1].placeholder == "img-001" && placed[1].frame == CGRect(x: 464, y: 0, width: 320, height: 160), "layout image frame \(placed[1].frame)")
+            check(placed[2].frame.minY == 192, "layout next section y \(placed[2].frame.minY)")
+        }
+
+        let order = NoteLayout.readingOrder([CGRect(x: 300, y: 12, width: 100, height: 40), CGRect(x: 0, y: 0, width: 100, height: 40), CGRect(x: 0, y: 200, width: 100, height: 40)]) { $0 }
+        check(order.map(\.minX) == [0, 300, 0], "reading order")
+
+        failures += editingChecks()
+        failures += historyOrderChecks()
+        return failures
+    }
+
+    /// 跨年演练会把系统时间改到 12 月 31 日再改回来；改回来之后的新截图仍然要排在最前面。
+    private static func historyOrderChecks() -> [String] {
+        var failures: [String] = []
+        func swatch(_ hue: CGFloat) -> NSImage {
+            NSImage(size: NSSize(width: 60, height: 40), flipped: false) { rect in
+                NSColor(calibratedHue: hue, saturation: 0.8, brightness: 0.9, alpha: 1).setFill()
+                rect.fill()
+                return true
+            }
+        }
+        let hub = CaptureHub()
+        let future = Date().addingTimeInterval(13 * 86_400)
+        for index in 0..<8 {
+            hub.remember(image: swatch(CGFloat(index) / 10), title: "演练时的图 \(index)", source: .clipboard, date: future)
+        }
+        let latest = swatch(0.95)
+        hub.remember(image: latest, title: "改回时间后的新截图", source: .screenshot, date: Date())
+        if hub.history.first?.title != "改回时间后的新截图" || hub.history.count != 8 {
+            failures.append("history after clock change: \(hub.history.map(\.title))")
+        }
+        hub.remember(image: swatch(0), title: "又复制了一次", source: .clipboard, date: future)
+        if hub.history.first?.title != "又复制了一次" {
+            failures.append("history re-copied image: \(hub.history.first?.title ?? "nil")")
+        }
+        return failures
+    }
+
+    private static func canvasChecks(store: NoteStore, board: NoteBoard) -> [String] {
+        var failures: [String] = []
+        let scroll = NoteScrollView(frame: NSRect(x: 0, y: 0, width: 600, height: 400))
+        let canvas = NoteCanvasView(frame: NSRect(x: 0, y: 0, width: 4000, height: 3000))
+        scroll.documentView = canvas
+        scroll.allowsMagnification = true
+        canvas.load(board, store: store)
+        canvas.restoreViewport(origin: nil, magnification: 1)
+        // 文字卡片的高度按内容重新计算，位置和图片尺寸要原样保留
+        let restored = canvas.snapshotItems()
+        if restored.map(\.frame.origin) != board.items.map(\.frame.origin) || restored.last?.frame != board.items.last?.frame {
+            failures.append("canvas keeps board coordinates: \(restored.map(\.frame))")
+        }
+        canvas.history.groupsByEvent = false
+        canvas.history.beginUndoGrouping()
+        canvas.addText(NoteClipboard.plainText("新卡片"), at: NSPoint(x: 100, y: 100), name: "粘贴")
+        canvas.history.endUndoGrouping()
+        if canvas.itemViews.count != 3 { failures.append("canvas add") }
+        canvas.history.undo()
+        if canvas.itemViews.count != 2 { failures.append("canvas undo") }
+        canvas.history.redo()
+        if canvas.snapshotItems().last?.text != "新卡片" { failures.append("canvas redo") }
+        return failures
+    }
+
+    /// 输入时的 Markdown 快捷写法、列表续行和待办。
+    private static func editingChecks() -> [String] {
+        var failures: [String] = []
+        let item = NoteItem(id: "t", kind: .text, frame: .zero, text: "", asset: nil, ocr: nil, created: Date())
+        let card = NoteTextItemView(item: item)
+        card.frame = NSRect(x: 0, y: 0, width: 300, height: 40)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 200), styleMask: [.borderless], backing: .buffered, defer: true)
+        window.contentView?.addSubview(card)
+        let text = card.textView
+        func type(_ value: String) {
+            text.insertText(value, replacementRange: text.selectedRange())
+        }
+        type("-")
+        type(" ")
+        type("买牛奶")
+        text.insertNewline(nil)
+        type("买面包")
+        text.insertNewline(nil)
+        text.insertNewline(nil)
+        type("#")
+        type("#")
+        type(" ")
+        type("小结")
+        let markdown = card.markdown
+        if markdown != "- 买牛奶\n- 买面包\n## 小结" {
+            failures.append("typing shortcuts: \(markdown.debugDescription)")
+        }
+        text.setSelectedRange(NSRange(location: 0, length: 7))
+        text.noteTodoList(nil)
+        if card.markdown != "- [ ] 买牛奶\n- [ ] 买面包\n## 小结" {
+            failures.append("todo list: \(card.markdown.debugDescription)")
+        }
+        return failures
+    }
+}

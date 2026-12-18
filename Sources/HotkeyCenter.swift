@@ -53,6 +53,8 @@ final class HotkeyCenter {
         case opacityDown = 4
         case opacityUp = 5
         case toggleHidden = 6
+        case quickNote = 9
+        case collectToNote = 10
 
         var title: String {
             switch self {
@@ -64,6 +66,8 @@ final class HotkeyCenter {
             case .opacityDown: return "降低透明度"
             case .opacityUp: return "提高透明度"
             case .toggleHidden: return "隐藏或显示全部贴图"
+            case .quickNote: return "打开或隐藏速记"
+            case .collectToNote: return "复制选中内容记到速记"
             }
         }
 
@@ -78,6 +82,8 @@ final class HotkeyCenter {
             case .opacityDown: return HotkeyCombo(keyCode: 0x21, modifiers: modifiers)
             case .opacityUp: return HotkeyCombo(keyCode: 0x1E, modifiers: modifiers)
             case .toggleHidden: return HotkeyCombo(keyCode: 0x2A, modifiers: modifiers)
+            case .quickNote: return HotkeyCombo(keyCode: 0x2D, modifiers: modifiers)
+            case .collectToNote: return HotkeyCombo(keyCode: 0x28, modifiers: modifiers)
             }
         }
     }

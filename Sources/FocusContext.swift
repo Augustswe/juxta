@@ -14,8 +14,16 @@ enum FocusContext {
     }
 
     static func pasteCommandV() {
+        postCommand(key: 0x09)
+    }
+
+    /// 替前台应用按一次 ⌘C，用来把选中的内容记到速记。
+    static func copyCommandC() {
+        postCommand(key: 0x08)
+    }
+
+    private static func postCommand(key: CGKeyCode) {
         let source = CGEventSource(stateID: .combinedSessionState)
-        let key: CGKeyCode = 0x09
         guard let down = CGEvent(keyboardEventSource: source, virtualKey: key, keyDown: true),
               let up = CGEvent(keyboardEventSource: source, virtualKey: key, keyDown: false) else { return }
         down.flags = .maskCommand
@@ -24,7 +32,7 @@ enum FocusContext {
         up.post(tap: .cghidEventTap)
     }
 
-    private static func trusted() -> Bool {
+    static func trusted(prompt message: String = "要在输入框里贴图，请在「辅助功能」中允许贴图工具。这次先贴到窗口上。") -> Bool {
         if AXIsProcessTrusted() { return true }
         let key = "didPromptAccessibility"
         if !UserDefaults.standard.bool(forKey: key) {
@@ -32,7 +40,7 @@ enum FocusContext {
             let prompt = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
             let options = [prompt: true] as CFDictionary
             AXIsProcessTrustedWithOptions(options)
-            HUD.shared.show("要在输入框里贴图，请在「辅助功能」中允许贴图工具。这次先贴到窗口上。")
+            HUD.shared.show(message)
         }
         return AXIsProcessTrusted()
     }

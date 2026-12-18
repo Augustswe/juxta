@@ -16,6 +16,8 @@ final class CaptureHub {
         let fingerprint: String
         var title: String
         var date: Date
+        /// 先后顺序。系统时间可能被改（比如跨年演练），排序不能靠 date。
+        var order: Int
         let image: NSImage
         let cgImage: CGImage
         let thumbnail: NSImage
@@ -37,6 +39,11 @@ final class CaptureHub {
 
     var pinNextClipboard = false
     var suppressNextClipboardImage = false
+    /// 从速记窗口发起的框选截图：图片放进速记，不贴到屏幕上。
+    private var noteNextClipboard = false
+    private var notedFingerprint: String?
+    private var notedAt: TimeInterval = -.infinity
+    private var lastOrder = 0
 
     private var lastChangeCount = NSPasteboard.general.changeCount
     private var timer: Timer?
@@ -128,7 +135,7 @@ final class CaptureHub {
         }
     }
 
-    func captureRegion() {
+    func captureRegion(intoNote: Bool = false) {
         guard prepareScreenCapture(feature: "框选截图") else { return }
         let task = Process()
         task.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
@@ -136,11 +143,13 @@ final class CaptureHub {
         let errorPipe = Pipe()
         task.standardError = errorPipe
         let before = NSPasteboard.general.changeCount
-        pinNextClipboard = true
+        pinNextClipboard = !intoNote
+        noteNextClipboard = intoNote
         do {
             try task.run()
         } catch {
             pinNextClipboard = false
+            noteNextClipboard = false
             HUD.shared.show("无法启动系统截图")
             return
         }
@@ -154,6 +163,7 @@ final class CaptureHub {
                     let changed = NSPasteboard.general.changeCount != before
                     if status != 0 || !changed {
                         self.pinNextClipboard = false
+                        self.noteNextClipboard = false
                         let lower = message.lowercased()
                         if lower.contains("perm") || lower.contains("author") || lower.contains("denied")
                             || message.contains("授权") || message.contains("不允许") {
@@ -291,8 +301,24 @@ final class CaptureHub {
             return nil
         }
 
-        guard let image = Self.readImage(from: pasteboard, preferFiles: false) else { return nil }
+        guard let image = Self.readImage(from: pasteboard, preferFiles: false) else {
+            if changed { NoteCenter.shared.clipboardDidChange(pasteboard) }
+            return nil
+        }
         guard let item = remember(image: image, title: "剪贴板", source: .clipboard, date: Date()) else { return nil }
+
+        // 截图结束时轮询和结束回调都会走到这里，记进速记的那张不要再贴一次。
+        if noteNextClipboard {
+            noteNextClipboard = false
+            notedFingerprint = item.fingerprint
+            notedAt = ProcessInfo.processInfo.systemUptime
+            NoteCenter.shared.collect(image: item.image, ocr: nil, announce: false)
+            return item
+        }
+        if policy == .force, item.fingerprint == notedFingerprint, ProcessInfo.processInfo.systemUptime - notedAt < 3 {
+            return item
+        }
+        if changed { NoteCenter.shared.clipboardDidChange(pasteboard) }
 
         let shouldPin: Bool
         switch policy {
@@ -367,15 +393,25 @@ final class CaptureHub {
 
     // MARK: - History
 
+    private func nextOrder() -> Int {
+        lastOrder += 1
+        return lastOrder
+    }
+
+    /// order 不传时按“刚刚看到”算；截图文件在发现时就占好位置，读完再放进来。
     @discardableResult
-    private func remember(image: NSImage, title: String, source: Source, date: Date) -> Item? {
+    func remember(image: NSImage, title: String, source: Source, date: Date, order: Int? = nil) -> Item? {
         guard let cgImage = ImageDecoding.cgImage(from: image) else { return nil }
         let fingerprint = ImageDecoding.fingerprint(of: image)
+        let order = order ?? nextOrder()
         if let index = history.firstIndex(where: { $0.fingerprint == fingerprint }) {
-            history[index].date = max(history[index].date, date)
+            if order >= history[index].order {
+                history[index].order = order
+                history[index].date = date
+            }
             history[index].title = title
             let item = history[index]
-            history.sort { $0.date > $1.date }
+            history.sort { $0.order > $1.order }
             onHistoryChange?()
             return item
         }
@@ -384,13 +420,14 @@ final class CaptureHub {
             fingerprint: fingerprint,
             title: title,
             date: date,
+            order: order,
             image: ImageDecoding.stableImage(cgImage: cgImage),
             cgImage: cgImage,
             thumbnail: ImageDecoding.thumbnail(of: image),
             source: source
         )
         history.append(item)
-        history.sort { $0.date > $1.date }
+        history.sort { $0.order > $1.order }
         if history.count > historyLimit {
             history = Array(history.prefix(historyLimit))
         }
@@ -409,18 +446,18 @@ final class CaptureHub {
             seenShots.insert(file.key)
         }
 
+        // 剪贴板里原有的图先记；两分钟内的截图后记，排在它前面
+        lastChangeCount = NSPasteboard.general.changeCount
+        if let image = Self.readImage(from: NSPasteboard.general, preferFiles: false) {
+            _ = remember(image: image, title: "剪贴板", source: .clipboard, date: Date())
+        }
+
         if let newest = files
             .filter({ looksLikeScreenshot($0.name, dedicatedFolder: dedicated) })
             .max(by: { $0.mtime < $1.mtime }),
-           Date().timeIntervalSince(newest.mtime) < 120,
+           abs(Date().timeIntervalSince(newest.mtime)) < 120,
            let image = NSImage(contentsOf: newest.url) {
             _ = remember(image: image, title: newest.name, source: .screenshot, date: newest.mtime)
-        }
-
-        lastChangeCount = NSPasteboard.general.changeCount
-        if let image = Self.readImage(from: NSPasteboard.general, preferFiles: false) {
-            let date = history.isEmpty ? Date() : Date().addingTimeInterval(-3600)
-            _ = remember(image: image, title: "剪贴板", source: .clipboard, date: date)
         }
     }
 
@@ -440,8 +477,10 @@ final class CaptureHub {
         }
 
         let dedicated = isDedicatedScreenshotFolder(directory)
-        for file in listShots(in: directory) {
-            if seenShots.contains(file.key) || loadingShots.contains(file.key) { continue }
+        let fresh = listShots(in: directory)
+            .filter { !seenShots.contains($0.key) && !loadingShots.contains($0.key) }
+            .sorted { $0.mtime < $1.mtime }
+        for file in fresh {
             guard looksLikeScreenshot(file.name, dedicatedFolder: dedicated) else {
                 seenShots.insert(file.key)
                 continue
@@ -452,6 +491,7 @@ final class CaptureHub {
             let url = file.url
             let name = file.name
             let mtime = file.mtime
+            let order = nextOrder()
             DispatchQueue.global(qos: .userInitiated).async {
                 let data = try? Data(contentsOf: url)
                 DispatchQueue.main.async {
@@ -465,7 +505,7 @@ final class CaptureHub {
                             return
                         }
                         self.seenShots.insert(key)
-                        guard let item = self.remember(image: image, title: name, source: .screenshot, date: mtime) else { return }
+                        guard let item = self.remember(image: image, title: name, source: .screenshot, date: mtime, order: order) else { return }
                         if self.autoPinScreenshots {
                             PinManager.shared.pin(item, automatic: true)
                         } else {

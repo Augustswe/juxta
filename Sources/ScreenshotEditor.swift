@@ -304,6 +304,9 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
         canvas.wantsLayer = true
         canvas.layer?.borderWidth = 0
         canvas.shadow = nil
+        canvas.allowsWindowDrag = !fullScreen
+        bar.allowsWindowDrag = !fullScreen
+        root.allowsWindowDrag = !fullScreen
         canvas.currentColor = ScreenshotMarkup.staticColor(palette[0])
         canvas.onChange = { [weak self] in
             self?.refreshControls()
@@ -722,8 +725,43 @@ private final class OverlayPanel: NSPanel {
     override var canBecomeMain: Bool { false }
 }
 
+@MainActor
+private func dragOverlayWindow(_ window: NSWindow, from mouseStart: NSPoint, originStart: NSPoint) {
+    let now = NSEvent.mouseLocation
+    var origin = NSPoint(
+        x: originStart.x + now.x - mouseStart.x,
+        y: originStart.y + now.y - mouseStart.y
+    )
+    if !NSScreen.screens.isEmpty {
+        let union = NSScreen.screens.reduce(CGRect.null) { $0.union($1.frame) }
+        let frame = window.frame
+        let keep: CGFloat = 80
+        origin.x = min(max(origin.x, union.minX - frame.width + keep), union.maxX - keep)
+        origin.y = min(max(origin.y, union.minY - frame.height + keep), union.maxY - keep)
+    }
+    window.setFrameOrigin(origin)
+}
+
+@MainActor
 private final class OverlayRootView: NSView {
+    var allowsWindowDrag = false
+    private var dragStart: (mouse: NSPoint, origin: NSPoint)?
+
     override var isOpaque: Bool { false }
+
+    override func mouseDown(with event: NSEvent) {
+        guard allowsWindowDrag, let window else { return }
+        dragStart = (NSEvent.mouseLocation, window.frame.origin)
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard let drag = dragStart, let window else { return }
+        dragOverlayWindow(window, from: drag.mouse, originStart: drag.origin)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        dragStart = nil
+    }
 }
 
 @MainActor
@@ -739,6 +777,22 @@ final class CompactBarView: NSVisualEffectView {
     private var closeButton: NSView?
     private var confirmButton: NSView?
     private var separators: [EditorSeparatorLine] = []
+    var allowsWindowDrag = false
+    private var dragStart: (mouse: NSPoint, origin: NSPoint)?
+
+    override func mouseDown(with event: NSEvent) {
+        guard allowsWindowDrag, let window else { return }
+        dragStart = (NSEvent.mouseLocation, window.frame.origin)
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard let drag = dragStart, let window else { return }
+        dragOverlayWindow(window, from: drag.mouse, originStart: drag.origin)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        dragStart = nil
+    }
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -857,6 +911,7 @@ final class AnnotationCanvasView: NSView, NSTextFieldDelegate {
     }
     var currentColor: NSColor = .systemRed
     var currentLineWidth: CGFloat = 4.5
+    var allowsWindowDrag = false
     var onChange: (() -> Void)?
     var onClose: (() -> Void)?
     var displayScale: CGFloat = 1 {
@@ -882,6 +937,7 @@ final class AnnotationCanvasView: NSView, NSTextFieldDelegate {
     private var resizeOriginal: ScreenshotMarkup.Annotation?
     private var resizeSnapshot: [ScreenshotMarkup.Annotation]?
     private var resizeChanged = false
+    private var windowDragStart: (mouse: NSPoint, origin: NSPoint)?
 
     var isEditingText: Bool { activeField != nil }
     var canUndo: Bool { !undoStack.isEmpty }
@@ -1019,6 +1075,9 @@ final class AnnotationCanvasView: NSView, NSTextFieldDelegate {
         activeResizeCleanup()
         guard let activeTool = tool else {
             needsDisplay = true
+            if allowsWindowDrag, let window {
+                windowDragStart = (NSEvent.mouseLocation, window.frame.origin)
+            }
             return
         }
         if activeTool == .text {
@@ -1042,6 +1101,10 @@ final class AnnotationCanvasView: NSView, NSTextFieldDelegate {
     }
 
     override func mouseDragged(with event: NSEvent) {
+        if let drag = windowDragStart, let window {
+            dragOverlayWindow(window, from: drag.mouse, originStart: drag.origin)
+            return
+        }
         if resizeIndex != nil {
             guard let index = resizeIndex, let handle = resizeHandle, let original = resizeOriginal else { return }
             let point = clamped(imagePoint(for: event))
@@ -1094,6 +1157,10 @@ final class AnnotationCanvasView: NSView, NSTextFieldDelegate {
     }
 
     override func mouseUp(with event: NSEvent) {
+        if windowDragStart != nil {
+            windowDragStart = nil
+            return
+        }
         if resizeIndex != nil {
             activeResizeCleanup()
             needsDisplay = true

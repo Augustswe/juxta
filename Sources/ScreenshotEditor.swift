@@ -219,7 +219,7 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
     private var undoButton: EditorIconButton!
     private var colorWell: NSColorWell!
 
-    private static let barSize = NSSize(width: 620, height: 38)
+    private static let barSize = NSSize(width: 660, height: 38)
     private static let barGap: CGFloat = 6
 
     init(cgImage: CGImage, fullScreen: Bool) {
@@ -281,7 +281,7 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
         panel.level = .statusBar
         panel.isOpaque = false
         panel.backgroundColor = .clear
-        panel.hasShadow = !fullScreen
+        panel.hasShadow = false
         panel.isReleasedWhenClosed = false
         panel.hidesOnDeactivate = false
         panel.isMovable = false
@@ -300,17 +300,8 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
         root.addSubview(bar)
 
         canvas.wantsLayer = true
-        if fullScreen {
-            canvas.layer?.borderWidth = 0
-        } else {
-            canvas.layer?.borderWidth = 0.5
-            canvas.layer?.borderColor = NSColor.separatorColor.cgColor
-            let shadow = NSShadow()
-            shadow.shadowColor = NSColor.black.withAlphaComponent(0.35)
-            shadow.shadowBlurRadius = 14
-            shadow.shadowOffset = NSSize(width: 0, height: -4)
-            canvas.shadow = shadow
-        }
+        canvas.layer?.borderWidth = 0
+        canvas.shadow = nil
         canvas.currentColor = ScreenshotMarkup.staticColor(palette[0])
         canvas.onChange = { [weak self] in
             self?.refreshControls()
@@ -405,9 +396,13 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
         save.target = self
         save.action = #selector(saveClicked)
 
-        let closeButton = EditorIconButton(symbolName: "xmark", tooltip: "关闭（Esc）", isSecondary: true)
+        let closeButton = EditorIconButton(symbolName: "xmark", tooltip: "放弃编辑（Esc）", isSecondary: true)
         closeButton.target = self
         closeButton.action = #selector(closeClicked)
+
+        let confirmButton = EditorIconButton(symbolName: "checkmark", tooltip: "确认编辑（Enter）", primary: true)
+        confirmButton.target = self
+        confirmButton.action = #selector(confirmClicked)
 
         bar.configure(
             tools: toolButtons,
@@ -418,7 +413,8 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
             copy: copy,
             pin: pin,
             save: save,
-            close: closeButton
+            close: closeButton,
+            confirm: confirmButton
         )
     }
 
@@ -445,6 +441,10 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
             return nil
         }
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        if flags.isEmpty, event.keyCode == 36 || event.keyCode == 76 {
+            confirmEdit()
+            return nil
+        }
         if flags.contains(.command) {
             switch event.charactersIgnoringModifiers?.lowercased() {
             case "c":
@@ -492,7 +492,7 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
 
     private func refreshControls() {
         for button in toolButtons {
-            button.selected = button.tag == canvas.tool.rawValue
+            button.selected = canvas.tool.map { button.tag == $0.rawValue } ?? false
         }
         for swatch in swatches {
             swatch.selected = swatch.color == canvas.currentColor
@@ -539,6 +539,33 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
     }
 
     @objc private func closeClicked() {
+        close()
+    }
+
+    @objc private func confirmClicked() {
+        confirmEdit()
+    }
+
+    private func confirmEdit() {
+        canvas.commitText()
+        guard !canvas.annotations.isEmpty else {
+            close()
+            return
+        }
+        guard let image = flattenedImage() else {
+            HUD.shared.show("无法生成图片")
+            return
+        }
+        guard rememberEdited(image, title: "编辑后的截图") != nil else {
+            HUD.shared.show("无法保存编辑后的图片")
+            return
+        }
+        let pin = HotkeyCenter.shared.symbol(for: .pin)
+        if pin == "未设置" {
+            HUD.shared.show("已确认编辑后的图片，可从菜单贴上")
+        } else {
+            HUD.shared.show("已确认编辑后的图片，按 \(pin) 贴上")
+        }
         close()
     }
 
@@ -639,6 +666,7 @@ final class CompactBarView: NSVisualEffectView {
     private var pinButton: NSView?
     private var saveButton: NSView?
     private var closeButton: NSView?
+    private var confirmButton: NSView?
     private var separators: [EditorSeparatorLine] = []
 
     override init(frame: NSRect) {
@@ -671,7 +699,8 @@ final class CompactBarView: NSVisualEffectView {
         copy: NSView,
         pin: NSView,
         save: NSView,
-        close: NSView
+        close: NSView,
+        confirm: NSView
     ) {
         self.tools = tools
         self.swatches = swatches
@@ -682,7 +711,8 @@ final class CompactBarView: NSVisualEffectView {
         self.pinButton = pin
         self.saveButton = save
         self.closeButton = close
-        for view in tools + swatches + [colorWell, widthControl, undo, copy, pin, save, close] {
+        self.confirmButton = confirm
+        for view in tools + swatches + [colorWell, widthControl, undo, copy, pin, save, close, confirm] {
             super.addSubview(view)
         }
         needsLayout = true
@@ -713,7 +743,7 @@ final class CompactBarView: NSVisualEffectView {
         widthControl?.frame = NSRect(x: x, y: centerY - 10, width: 86, height: 20)
 
         var right = bounds.width - 10
-        for button in [closeButton, saveButton, pinButton, copyButton].compactMap({ $0 }) {
+        for button in [confirmButton, closeButton, saveButton, pinButton, copyButton].compactMap({ $0 }) {
             button.frame = NSRect(x: right - 28, y: centerY - 14, width: 28, height: 28)
             right -= 30
         }
@@ -735,8 +765,11 @@ final class AnnotationCanvasView: NSView, NSTextFieldDelegate {
     var annotations: [ScreenshotMarkup.Annotation] = [] {
         didSet { onChange?() }
     }
-    var tool: EditorTool = .rectangle {
-        didSet { needsDisplay = true }
+    var tool: EditorTool? {
+        didSet {
+            needsDisplay = true
+            window?.invalidateCursorRects(for: self)
+        }
     }
     var currentColor: NSColor = .systemRed
     var currentLineWidth: CGFloat = 4.5
@@ -769,6 +802,10 @@ final class AnnotationCanvasView: NSView, NSTextFieldDelegate {
     override var acceptsFirstResponder: Bool { true }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override var isOpaque: Bool { false }
+
+    override func resetCursorRects() {
+        addCursorRect(bounds, cursor: tool == nil ? .arrow : .crosshair)
+    }
 
     override func draw(_ dirtyRect: NSRect) {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
@@ -804,21 +841,22 @@ final class AnnotationCanvasView: NSView, NSTextFieldDelegate {
             return
         }
         window?.makeFirstResponder(self)
+        guard let activeTool = tool else { return }
         let anchorPoint = clamped(imagePoint(for: event))
-        if tool == .text {
+        if activeTool == .text {
             beginText(at: anchorPoint)
             return
         }
         let lineWidth = max(1.2, currentLineWidth / max(0.0001, displayScale))
         var annotation = ScreenshotMarkup.Annotation(
-            kind: tool.shapeKind,
+            kind: activeTool.shapeKind,
             color: ScreenshotMarkup.staticColor(currentColor),
             lineWidth: lineWidth,
             start: anchorPoint,
             end: anchorPoint
         )
         undoStack.append(annotations)
-        if tool == .pen {
+        if activeTool == .pen {
             annotation.points = [anchorPoint]
         }
         draft = annotation
@@ -995,16 +1033,18 @@ final class EditorIconButton: NSButton {
     private let symbolName: String
     private let tooltipText: String
     private let secondary: Bool
+    private let primary: Bool
     private var hovering = false
     private var tracking: NSTrackingArea?
     var selected = false {
         didSet { needsDisplay = true }
     }
 
-    init(symbolName: String, tooltip: String, isSecondary: Bool = false) {
+    init(symbolName: String, tooltip: String, isSecondary: Bool = false, primary: Bool = false) {
         self.symbolName = symbolName
         self.tooltipText = tooltip
         self.secondary = isSecondary
+        self.primary = primary
         super.init(frame: .zero)
         isBordered = false
         title = ""
@@ -1038,7 +1078,11 @@ final class EditorIconButton: NSButton {
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        if selected {
+        if primary {
+            let color = isHighlighted ? NSColor.controlAccentColor.withAlphaComponent(0.85) : NSColor.controlAccentColor
+            color.setFill()
+            NSBezierPath(ovalIn: bounds.insetBy(dx: 2, dy: 2)).fill()
+        } else if selected {
             NSColor.controlAccentColor.withAlphaComponent(0.18).setFill()
             NSBezierPath(roundedRect: bounds.insetBy(dx: 1, dy: 1), xRadius: 6, yRadius: 6).fill()
         } else if hovering || isHighlighted {
@@ -1047,7 +1091,9 @@ final class EditorIconButton: NSButton {
         }
         guard let base = NSImage(systemSymbolName: symbolName, accessibilityDescription: tooltipText) else { return }
         let tint: NSColor
-        if !isEnabled {
+        if primary {
+            tint = .white
+        } else if !isEnabled {
             tint = NSColor.secondaryLabelColor.withAlphaComponent(0.45)
         } else if selected {
             tint = .controlAccentColor
@@ -1056,7 +1102,7 @@ final class EditorIconButton: NSButton {
         } else {
             tint = .labelColor
         }
-        let configuration = NSImage.SymbolConfiguration(pointSize: 14, weight: .medium)
+        let configuration = NSImage.SymbolConfiguration(pointSize: 14, weight: primary ? .semibold : .medium)
             .applying(NSImage.SymbolConfiguration(paletteColors: [tint]))
         let image = base.withSymbolConfiguration(configuration) ?? base
         let size = image.size

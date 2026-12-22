@@ -40,6 +40,8 @@ sealed class AppSettings
     public bool AutoPinClipboard { get; set; }
     public bool AutoPinScreenshots { get; set; }
     public bool DidShowWelcome { get; set; }
+    public float EditorLineWidth { get; set; } = 4.5f;
+    public bool EditorFillEnabled { get; set; } = true;
     public string AiEndpoint { get; set; } = "";
     public string AiKey { get; set; } = "";
     public string AiModel { get; set; } = "";

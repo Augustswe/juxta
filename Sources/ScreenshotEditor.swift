@@ -154,6 +154,31 @@ enum ScreenshotMarkup {
     }
 }
 
+enum EditorPreferences {
+    private static let lineWidthKey = "editorLineWidth"
+    private static let fillKey = "editorFillEnabled"
+
+    static var lineWidth: CGFloat {
+        get {
+            let value = UserDefaults.standard.double(forKey: lineWidthKey)
+            return value > 0 ? CGFloat(min(max(value, 1), 24)) : 4.5
+        }
+        set {
+            UserDefaults.standard.set(Double(min(max(newValue, 1), 24)), forKey: lineWidthKey)
+        }
+    }
+
+    static var fillEnabled: Bool {
+        get {
+            if UserDefaults.standard.object(forKey: fillKey) == nil { return true }
+            return UserDefaults.standard.bool(forKey: fillKey)
+        }
+        set {
+            UserDefaults.standard.set(newValue, forKey: fillKey)
+        }
+    }
+}
+
 enum EditorTool: Int, CaseIterable {
     case rectangle
     case ellipse
@@ -312,6 +337,8 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
         root = OverlayRootView(frame: NSRect(origin: .zero, size: panelFrame.size))
         canvas = AnnotationCanvasView(cgImage: cgImage, frame: canvasFrame)
         canvas.configureZoom(baseScale: displayScale)
+        canvas.currentLineWidth = EditorPreferences.lineWidth
+        canvas.fillEnabled = EditorPreferences.fillEnabled
         bar = CompactBarView(frame: barFrame)
         super.init()
 
@@ -630,6 +657,7 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
     private func toggleFill() {
         canvas.commitText()
         canvas.fillEnabled.toggle()
+        EditorPreferences.fillEnabled = canvas.fillEnabled
         refreshControls()
     }
 
@@ -659,6 +687,7 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
     @objc private func widthChanged(_ sender: NSSlider) {
         let value = CGFloat(sender.doubleValue)
         canvas.currentLineWidth = value
+        EditorPreferences.lineWidth = value
         sender.toolTip = "线条粗细：\(String(format: "%.1f", value))"
     }
 

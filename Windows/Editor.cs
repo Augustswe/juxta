@@ -169,6 +169,8 @@ sealed class ScreenshotEditor
         this.fullScreen = fullScreen;
         source = item.Image;
         previousForeground = PInvoke.GetForegroundWindow();
+        currentLineWidth = Math.Clamp(Program.Settings.EditorLineWidth, 1f, 24f);
+        fillEnabled = Program.Settings.EditorFillEnabled;
 
         var screen = ScreenOf(RectangleToPoint(anchor));
         var work = screen.work;
@@ -1097,6 +1099,8 @@ sealed class ScreenshotEditor
         if (id == "fill")
         {
             fillEnabled = !fillEnabled;
+            Program.Settings.EditorFillEnabled = fillEnabled;
+            Program.SaveSettings();
             Render();
             return;
         }
@@ -1237,6 +1241,8 @@ sealed class ScreenshotEditor
         if (draggingSlider)
         {
             draggingSlider = false;
+            Program.Settings.EditorLineWidth = currentLineWidth;
+            Program.SaveSettings();
             return;
         }
         if (draggingWindow)
@@ -1382,7 +1388,14 @@ sealed class ScreenshotEditor
         }
         char ch = char.ToLowerInvariant((char)key);
         if (ch == 'v') { tool = null; selectedIndex = -1; Render(); return; }
-        if (ch == 'f') { fillEnabled = !fillEnabled; Render(); return; }
+        if (ch == 'f')
+        {
+            fillEnabled = !fillEnabled;
+            Program.Settings.EditorFillEnabled = fillEnabled;
+            Program.SaveSettings();
+            Render();
+            return;
+        }
         int index = Array.IndexOf(ToolShortcuts, ch.ToString());
         if (index >= 0)
         {

@@ -21,7 +21,7 @@ enum ScreenGeometry {
     }
 }
 
-/// 像系统自带的窗口截图和录制一样选窗口：整个屏幕变暗，鼠标移到哪个窗口就高亮哪个窗口，单击选中，按 Esc 或右键取消。
+/// 像系统自带的窗口截图和录制一样选窗口：鼠标变成相机，移到哪个窗口就高亮哪个窗口，单击选中，按 Esc 或右键取消。
 @MainActor
 final class RecordingWindowSelector: NSObject {
     struct Candidate {
@@ -41,6 +41,14 @@ final class RecordingWindowSelector: NSObject {
         let selector = RecordingWindowSelector()
         active = selector
         selector.begin(candidates: candidates, completion: completion)
+    }
+
+    /// 关闭正在显示的选窗口界面；返回是否真的有关闭了一个。
+    @discardableResult
+    static func cancelActive() -> Bool {
+        guard let active else { return false }
+        active.finish(nil)
+        return true
     }
 
     private func begin(candidates: [Candidate], completion: @escaping @MainActor (SCWindow?) -> Void) {
@@ -118,6 +126,26 @@ private final class WindowPickerView: NSView {
     private var hovered: RecordingWindowSelector.Candidate?
     private var trackingAreaRef: NSTrackingArea?
 
+    private static let cameraCursor: NSCursor = {
+        let size = NSSize(width: 28, height: 28)
+        let image = NSImage(size: size, flipped: false) { rect in
+            guard let base = NSImage(systemSymbolName: "camera.fill", accessibilityDescription: nil) else { return false }
+            let configuration = NSImage.SymbolConfiguration(pointSize: 17, weight: .semibold)
+            let black = base.withSymbolConfiguration(configuration.applying(NSImage.SymbolConfiguration(paletteColors: [.black]))) ?? base
+            let white = base.withSymbolConfiguration(configuration.applying(NSImage.SymbolConfiguration(paletteColors: [.white]))) ?? base
+            let symbolSize = white.size
+            let origin = NSPoint(x: (rect.width - symbolSize.width) / 2, y: (rect.height - symbolSize.height) / 2)
+            for dx in [-1.5, 0, 1.5] {
+                for dy in [-1.5, 0, 1.5] where dx != 0 || dy != 0 {
+                    black.draw(at: NSPoint(x: origin.x + dx, y: origin.y + dy), from: .zero, operation: .sourceOver, fraction: 1)
+                }
+            }
+            white.draw(at: origin, from: .zero, operation: .sourceOver, fraction: 1)
+            return true
+        }
+        return NSCursor(image: image, hotSpot: NSPoint(x: 14, y: 12))
+    }()
+
     init(frame: NSRect, candidates: [RecordingWindowSelector.Candidate], contentOrigin: CGPoint) {
         self.candidates = candidates
         self.contentOrigin = contentOrigin
@@ -146,7 +174,7 @@ private final class WindowPickerView: NSView {
     }
 
     override func resetCursorRects() {
-        addCursorRect(bounds, cursor: .crosshair)
+        addCursorRect(bounds, cursor: Self.cameraCursor)
     }
 
     func refreshHover() {
@@ -174,7 +202,7 @@ private final class WindowPickerView: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         guard let context = NSGraphicsContext.current?.cgContext else { return }
-        context.setFillColor(NSColor.black.withAlphaComponent(0.28).cgColor)
+        context.setFillColor(NSColor.black.withAlphaComponent(0.18).cgColor)
         context.fill(bounds)
 
         if let hovered {
@@ -185,64 +213,13 @@ private final class WindowPickerView: NSView {
                 context.fill(rect)
                 context.restoreGState()
 
-                // 外面一圈白线，深色窗口上也能看清
-                context.setStrokeColor(NSColor.white.withAlphaComponent(0.9).cgColor)
-                context.setLineWidth(4)
-                context.stroke(rect.insetBy(dx: -2, dy: -2))
+                context.setFillColor(NSColor.controlAccentColor.withAlphaComponent(0.16).cgColor)
+                context.fill(rect)
                 context.setStrokeColor(NSColor.controlAccentColor.cgColor)
-                context.setLineWidth(2.5)
-                context.stroke(rect.insetBy(dx: -1.25, dy: -1.25))
-
-                drawTitle(hovered.title, above: rect)
+                context.setLineWidth(3)
+                context.stroke(rect.insetBy(dx: 1.5, dy: 1.5))
             }
         }
-        drawHint()
-    }
-
-    private func drawTitle(_ title: String, above rect: NSRect) {
-        let style = NSMutableParagraphStyle()
-        style.lineBreakMode = .byTruncatingTail
-        let attributes: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: 13, weight: .semibold),
-            .foregroundColor: NSColor.white,
-            .paragraphStyle: style,
-        ]
-        let text = title as NSString
-        let measured = text.size(withAttributes: attributes)
-        let textWidth = min(ceil(measured.width), max(80, bounds.width - 48))
-        let height = ceil(measured.height) + 8
-        var origin = NSPoint(x: rect.minX, y: rect.minY - height - 6)
-        if origin.y < 8 {
-            // 窗口贴着屏幕顶部时，标签放到窗口左上角里面
-            origin = NSPoint(x: rect.minX + 6, y: rect.minY + 6)
-        }
-        origin.x = max(8, min(origin.x, bounds.width - textWidth - 24))
-        let background = NSRect(x: origin.x - 8, y: origin.y, width: textWidth + 16, height: height)
-        NSColor.black.withAlphaComponent(0.78).setFill()
-        NSBezierPath(roundedRect: background, xRadius: 6, yRadius: 6).fill()
-        text.draw(
-            in: NSRect(x: origin.x, y: origin.y + 4, width: textWidth, height: height - 8),
-            withAttributes: attributes
-        )
-    }
-
-    private func drawHint() {
-        let style = NSMutableParagraphStyle()
-        style.alignment = .center
-        let attributes: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: 15, weight: .medium),
-            .foregroundColor: NSColor.white,
-            .paragraphStyle: style,
-        ]
-        let text = "单击要录制的窗口 · 按 Esc 取消" as NSString
-        let size = text.size(withAttributes: attributes)
-        let pill = NSRect(x: bounds.midX - size.width / 2 - 16, y: 20, width: size.width + 32, height: size.height + 12)
-        NSColor.black.withAlphaComponent(0.72).setFill()
-        NSBezierPath(roundedRect: pill, xRadius: pill.height / 2, yRadius: pill.height / 2).fill()
-        text.draw(
-            in: NSRect(x: pill.minX + 16, y: pill.minY + 6, width: size.width, height: size.height),
-            withAttributes: attributes
-        )
     }
 
     override func mouseMoved(with event: NSEvent) {

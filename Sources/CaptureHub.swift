@@ -138,6 +138,7 @@ final class CaptureHub {
     }
 
     func captureRegion(intoNote: Bool = false) {
+        ScreenRecorder.shared.cancelChoosing()
         guard prepareScreenCapture(feature: "框选截图") else { return }
         let task = Process()
         task.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
@@ -190,6 +191,7 @@ final class CaptureHub {
     }
 
     func captureFullScreen() {
+        ScreenRecorder.shared.cancelChoosing()
         guard prepareScreenCapture(feature: "截取整个屏幕") else { return }
         guard let screen = ScreenLocator.underMouse() ?? NSScreen.main,
               let displayID = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID,

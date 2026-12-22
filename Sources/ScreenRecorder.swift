@@ -28,9 +28,20 @@ final class ScreenRecorder: NSObject, SCStreamDelegate {
     func toggle() {
         if isRecording {
             stop()
+        } else if cancelChoosing() {
+            return
         } else if !stopping {
             start()
         }
+    }
+
+    /// 正在等用户选录制内容时取消（再按一次录制快捷键、按了截图快捷键，或点击了别处）。
+    @discardableResult
+    func cancelChoosing() -> Bool {
+        if RecordingToolbar.cancelActive() { return true }
+        if RecordingWindowSelector.cancelActive() { return true }
+        if RecordingRegionSelector.cancelActive() { return true }
+        return false
     }
 
     func start() {
@@ -43,33 +54,29 @@ final class ScreenRecorder: NSObject, SCStreamDelegate {
         choosing = true
         previousApp = NSWorkspace.shared.frontmostApplication
         activateApp()
-        let alert = NSAlert()
-        alert.messageText = "录制什么？"
-        alert.informativeText = "可以录制鼠标所在的整块屏幕、一个窗口，或拖动框选一块区域。录制中再按一次快捷键，或点菜单栏的「停止」结束。视频不含麦克风。"
-        alert.addButton(withTitle: "整块屏幕")
-        alert.addButton(withTitle: "选择窗口…")
-        alert.addButton(withTitle: "框选区域…")
-        alert.addButton(withTitle: "取消")
-        switch alert.runModal() {
-        case .alertFirstButtonReturn:
-            choosing = false
-            restorePreviousApp()
-            begin(.display(screen))
-        case .alertSecondButtonReturn:
-            Task { [weak self] in
-                await self?.chooseWindow()
-            }
-        case .alertThirdButtonReturn:
-            RecordingRegionSelector.select(on: screen) { [weak self] rect in
-                guard let self else { return }
+        RecordingToolbar.show(on: screen) { [weak self] choice in
+            guard let self else { return }
+            switch choice {
+            case nil:
                 self.choosing = false
                 self.restorePreviousApp()
-                guard let rect else { return }
-                self.begin(.region(screen, rect))
+            case .display:
+                self.choosing = false
+                self.restorePreviousApp()
+                self.begin(.display(screen))
+            case .window:
+                Task { [weak self] in
+                    await self?.chooseWindow()
+                }
+            case .region:
+                RecordingRegionSelector.select(on: screen) { [weak self] rect in
+                    guard let self else { return }
+                    self.choosing = false
+                    self.restorePreviousApp()
+                    guard let rect else { return }
+                    self.begin(.region(screen, rect))
+                }
             }
-        default:
-            choosing = false
-            restorePreviousApp()
         }
     }
 
@@ -154,7 +161,10 @@ final class ScreenRecorder: NSObject, SCStreamDelegate {
             guard frame.width >= 80, frame.height >= 60 else { continue }
             guard let window = byID[id], window.isOnScreen,
                   let owner = window.owningApplication,
-                  owner.bundleIdentifier != ours else { continue }
+                  !owner.bundleIdentifier.isEmpty, owner.bundleIdentifier != ours else { continue }
+            // 后台驱动、自动化工具会在最前面放一层看不见的全屏透明窗口，录它只会得到黑屏，不算可选窗口。
+            guard let running = NSRunningApplication(processIdentifier: owner.processID),
+                  running.activationPolicy != .prohibited else { continue }
             let app = owner.applicationName.trimmingCharacters(in: .whitespacesAndNewlines)
             let title = window.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let label: String

@@ -9,9 +9,18 @@ final class RecordingRegionSelector: NSObject {
     private var completion: (@MainActor (CGRect?) -> Void)?
 
     static func select(on screen: NSScreen, completion: @escaping @MainActor (CGRect?) -> Void) {
+        active?.finish(nil)
         let selector = RecordingRegionSelector()
         active = selector
         selector.begin(on: screen, completion: completion)
+    }
+
+    /// 关闭正在显示的框选界面；返回是否真的有关闭了一个。
+    @discardableResult
+    static func cancelActive() -> Bool {
+        guard let active else { return false }
+        active.finish(nil)
+        return true
     }
 
     private func begin(on screen: NSScreen, completion: @escaping @MainActor (CGRect?) -> Void) {
@@ -101,18 +110,6 @@ private final class RegionSelectionView: NSView {
             context.setFillColor(NSColor.black.withAlphaComponent(0.65).cgColor)
             context.fill(background)
             (size as NSString).draw(at: labelOrigin, withAttributes: attributes)
-        } else {
-            let hint = "拖动选择要录制的区域，按 Esc 取消"
-            let attributes: [NSAttributedString.Key: Any] = [
-                .font: NSFont.systemFont(ofSize: 15, weight: .medium),
-                .foregroundColor: NSColor.white,
-            ]
-            let textSize = (hint as NSString).size(withAttributes: attributes)
-            let origin = NSPoint(x: bounds.midX - textSize.width / 2, y: bounds.maxY - 72)
-            let background = NSRect(origin: origin, size: textSize).insetBy(dx: -12, dy: -7)
-            context.setFillColor(NSColor.black.withAlphaComponent(0.65).cgColor)
-            context.fill(background)
-            (hint as NSString).draw(at: origin, withAttributes: attributes)
         }
     }
 

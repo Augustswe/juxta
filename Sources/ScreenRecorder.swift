@@ -4,8 +4,9 @@ import CoreMedia
 import ScreenCaptureKit
 
 /// 录制整块屏幕、选定的窗口或框选的区域，保存为「影片/贴图工具」里的 mp4。不含麦克风。
+/// 整屏和区域走 AVFoundation 的屏幕输入，窗口用单帧抓取循环，避免出现系统控制中心里的「共享」指示。
 @MainActor
-final class ScreenRecorder: NSObject, SCStreamDelegate {
+final class ScreenRecorder: NSObject {
     static let shared = ScreenRecorder()
 
     enum Target {
@@ -15,11 +16,9 @@ final class ScreenRecorder: NSObject, SCStreamDelegate {
     }
 
     private(set) var isRecording = false
-    private var stream: SCStream?
-    private var output: RecorderOutput?
     private var session: RecordingSession?
     private var outputURL: URL?
-    private let sampleQueue = DispatchQueue(label: "local.tietu.pin.record")
+    private var stopCapture: (() async -> Void)?
     private var stopping = false
     private var choosing = false
     private var previousApp: NSRunningApplication?
@@ -86,13 +85,13 @@ final class ScreenRecorder: NSObject, SCStreamDelegate {
         isRecording = false
         HotkeyCenter.shared.unregisterRecordingEscape()
         onRecordingChange?(false)
-        let stream = self.stream
+        let stopper = stopCapture
         let session = self.session
-        self.stream = nil
+        self.stopCapture = nil
         self.session = nil
         let url = outputURL
         Task { [weak self] in
-            try? await stream?.stopCapture()
+            await stopper?()
             session?.finish { [weak self] success in
                 DispatchQueue.main.async {
                     MainActor.assumeIsolated {
@@ -205,27 +204,10 @@ final class ScreenRecorder: NSObject, SCStreamDelegate {
         }
     }
 
-    private func display(for screen: NSScreen, in content: SCShareableContent) -> SCDisplay? {
-        let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID
-        return content.displays.first(where: { $0.displayID == id }) ?? content.displays.first
-    }
-
-    private func excludedOurWindows(in content: SCShareableContent) -> [SCWindow] {
-        let bundleID = Bundle.main.bundleIdentifier
-        var excludeIDs: Set<CGWindowID> = []
-        if let number = HUD.shared.windowNumber, let id = CGWindowID(exactly: number) {
-            excludeIDs.insert(id)
-        }
-        return content.windows.filter { window in
-            window.owningApplication?.bundleIdentifier == bundleID && excludeIDs.contains(window.windowID)
-        }
-    }
-
-    /// 开始录制的提示。macOS 自己的「共享」提示关不掉，这里说明一下怎么停、不用管它。
     private func recordingStartHint(_ target: String) -> String {
         let key = HotkeyCenter.shared.symbol(for: .record)
-        let stop = key == "未设置" ? "按 Esc" : "按 Esc 或 \(key)"
-        return "正在录制\(target)。\(stop) 停止；系统「共享」提示可忽略"
+        let keyHint = key == "未设置" ? "" : "、按 \(key)"
+        return "正在录制\(target)。按 Esc\(keyHint) 或点菜单栏「停止」结束"
     }
 
     private func displayScale(for window: SCWindow) -> CGFloat {
@@ -243,88 +225,82 @@ final class ScreenRecorder: NSObject, SCStreamDelegate {
 
     private func beginCapture(_ target: Target) async {
         do {
-            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-            let ours = excludedOurWindows(in: content)
-            let filter: SCContentFilter
             let width: Int
             let height: Int
-            var sourceRect: CGRect?
             let startMessage: String
+            let prepare: (RecordingSession) async throws -> (() async -> Void)
 
             switch target {
             case .display(let screen):
-                guard let display = display(for: screen, in: content) else {
-                    fail("找不到要录制的屏幕")
-                    return
-                }
-                filter = SCContentFilter(display: display, excludingWindows: ours)
-                width = max(2, Int(display.width) & ~1)
-                height = max(2, Int(display.height) & ~1)
+                let scale = screen.backingScaleFactor
+                width = max(2, Int((screen.frame.width * scale).rounded()) & ~1)
+                height = max(2, Int((screen.frame.height * scale).rounded()) & ~1)
                 startMessage = recordingStartHint("这块屏幕")
+                prepare = { session in
+                    let recorder = try AVScreenRecorder(screen: screen, cropRect: nil) { session.append(sample: $0) }
+                    guard await recorder.start() else { throw NSError(domain: "local.tietu.pin", code: 6) }
+                    return { await recorder.stop() }
+                }
+
+            case .region(let screen, let rect):
+                let scale = screen.backingScaleFactor
+                width = max(2, Int((rect.width * scale).rounded()) & ~1)
+                height = max(2, Int((rect.height * scale).rounded()) & ~1)
+                startMessage = recordingStartHint("所选区域")
+                prepare = { session in
+                    let recorder = try AVScreenRecorder(screen: screen, cropRect: rect) { session.append(sample: $0) }
+                    guard await recorder.start() else { throw NSError(domain: "local.tietu.pin", code: 6) }
+                    return { await recorder.stop() }
+                }
 
             case .window(let window):
                 guard window.frame.width >= 2, window.frame.height >= 2 else {
                     fail("窗口太小，无法录制")
                     return
                 }
-                // 只录这个窗口本身：被别的窗口挡住或移出屏幕一部分也照样完整录到，和系统自带录制一样。
+                // 只录这个窗口本身：被别的窗口挡住或移出屏幕一部分也照样完整录到。
                 let scale = displayScale(for: window)
-                filter = SCContentFilter(desktopIndependentWindow: window)
                 width = max(2, Int((window.frame.width * scale).rounded()) & ~1)
                 height = max(2, Int((window.frame.height * scale).rounded()) & ~1)
                 startMessage = recordingStartHint("所选窗口")
-
-            case .region(let screen, let rect):
-                guard let display = display(for: screen, in: content) else {
-                    fail("找不到要录制的屏幕")
-                    return
+                prepare = { session in
+                    if #available(macOS 14.0, *) {
+                        let loop = WindowCaptureLoop(window: window, width: width, height: height, session: session)
+                        let task = Task.detached(priority: .userInitiated) { await loop.run() }
+                        return {
+                            task.cancel()
+                            await task.value
+                        }
+                    }
+                    // macOS 13 没有单帧抓取接口，只能按窗口所在的屏幕区域录。
+                    guard let screen = ScreenLocator.underMouse() ?? NSScreen.main else {
+                        throw NSError(domain: "local.tietu.pin", code: 7)
+                    }
+                    let cgFrame = ScreenGeometry.cgRect(fromAppKit: screen.frame)
+                    let local = CGRect(
+                        x: window.frame.minX - cgFrame.minX,
+                        y: window.frame.minY - cgFrame.minY,
+                        width: window.frame.width,
+                        height: window.frame.height
+                    ).intersection(CGRect(origin: .zero, size: screen.frame.size))
+                    let recorder = try AVScreenRecorder(screen: screen, cropRect: local) { session.append(sample: $0) }
+                    guard await recorder.start() else { throw NSError(domain: "local.tietu.pin", code: 6) }
+                    return { await recorder.stop() }
                 }
-                filter = SCContentFilter(display: display, excludingWindows: ours)
-                let local = CGRect(
-                    x: rect.minX,
-                    y: screen.frame.height - rect.maxY,
-                    width: rect.width,
-                    height: rect.height
-                )
-                sourceRect = local
-                let scale = screen.backingScaleFactor
-                width = max(2, Int((rect.width * scale).rounded()) & ~1)
-                height = max(2, Int((rect.height * scale).rounded()) & ~1)
-                startMessage = recordingStartHint("所选区域")
             }
-
-            let configuration = SCStreamConfiguration()
-            if let sourceRect {
-                configuration.sourceRect = sourceRect
-            }
-            configuration.width = width
-            configuration.height = height
-            configuration.pixelFormat = kCVPixelFormatType_32BGRA
-            configuration.showsCursor = true
-            configuration.queueDepth = 6
-            configuration.minimumFrameInterval = CMTime(value: 1, timescale: 30)
 
             let url = CaptureHub.mediaFolder(pictures: false).appendingPathComponent("录屏 \(CaptureHub.mediaStamp()).mp4")
             let session = try RecordingSession(url: url, width: width, height: height)
             self.session = session
             self.outputURL = url
-
-            let output = RecorderOutput { sample in
-                session.append(sample)
-            }
-            self.output = output
-            let stream = SCStream(filter: filter, configuration: configuration, delegate: self)
-            try stream.addStreamOutput(output, type: .screen, sampleHandlerQueue: sampleQueue)
-            try await stream.startCapture()
-            self.stream = stream
+            let stopper = try await prepare(session)
+            self.stopCapture = stopper
             HotkeyCenter.shared.registerRecordingEscape { [weak self] in
                 self?.stop()
             }
             HUD.shared.show(startMessage)
         } catch {
-            let nsError = error as NSError
-            let denied = !CGPreflightScreenCaptureAccess() || nsError.code == -3801
-            if denied {
+            if !CGPreflightScreenCaptureAccess() {
                 isRecording = false
                 stopping = false
                 HotkeyCenter.shared.unregisterRecordingEscape()
@@ -342,32 +318,132 @@ final class ScreenRecorder: NSObject, SCStreamDelegate {
         isRecording = false
         stopping = false
         HotkeyCenter.shared.unregisterRecordingEscape()
+        stopCapture = nil
         session?.cancel()
         session = nil
         onRecordingChange?(false)
         HUD.shared.show(message)
     }
+}
 
-    nonisolated func stream(_ stream: SCStream, didStopWithError error: Error) {
-        DispatchQueue.main.async {
-            MainActor.assumeIsolated {
-                guard self.isRecording else { return }
-                self.stop()
+/// 整屏或区域录制：AVFoundation 的屏幕输入，不会触发系统控制中心的「共享」指示。
+private final class AVScreenRecorder: NSObject, @unchecked Sendable {
+    private let session = AVCaptureSession()
+    private let sampleOutput: ScreenSampleOutput
+    private let queue = DispatchQueue(label: "local.tietu.pin.record.av")
+
+    init(screen: NSScreen, cropRect: CGRect?, onSample: @escaping @Sendable (CMSampleBuffer) -> Void) throws {
+        sampleOutput = ScreenSampleOutput(onSample: onSample)
+        super.init()
+        let displayID = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID ?? CGMainDisplayID()
+        guard let input = AVCaptureScreenInput(displayID: displayID) else {
+            throw NSError(domain: "local.tietu.pin", code: 3)
+        }
+        session.beginConfiguration()
+        input.capturesCursor = true
+        input.minFrameDuration = CMTime(value: 1, timescale: 30)
+        if let cropRect { input.cropRect = cropRect }
+        guard session.canAddInput(input) else { throw NSError(domain: "local.tietu.pin", code: 4) }
+        session.addInput(input)
+
+        let output = AVCaptureVideoDataOutput()
+        output.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
+        output.alwaysDiscardsLateVideoFrames = true
+        output.setSampleBufferDelegate(sampleOutput, queue: queue)
+        guard session.canAddOutput(output) else { throw NSError(domain: "local.tietu.pin", code: 5) }
+        session.addOutput(output)
+        session.commitConfiguration()
+    }
+
+    func start() async -> Bool {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+            DispatchQueue.global(qos: .userInitiated).async { [session] in
+                session.startRunning()
+                continuation.resume(returning: session.isRunning)
             }
         }
     }
 
+    func stop() async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            DispatchQueue.global(qos: .userInitiated).async { [session] in
+                session.stopRunning()
+                continuation.resume()
+            }
+        }
+    }
+}
+
+private final class ScreenSampleOutput: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
+    private let onSample: @Sendable (CMSampleBuffer) -> Void
+
+    init(onSample: @escaping @Sendable (CMSampleBuffer) -> Void) {
+        self.onSample = onSample
+    }
+
+    func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
+        onSample(sampleBuffer)
+    }
+}
+
+/// 窗口录制：定时调用单帧抓取接口，只拿这个窗口自己的画面。不走持续的视频流，所以系统不会显示共享指示。
+@available(macOS 14.0, *)
+private final class WindowCaptureLoop: @unchecked Sendable {
+    private let window: SCWindow
+    private let width: Int
+    private let height: Int
+    private let session: RecordingSession
+
+    init(window: SCWindow, width: Int, height: Int, session: RecordingSession) {
+        self.window = window
+        self.width = width
+        self.height = height
+        self.session = session
+    }
+
+    func run() async {
+        let filter = SCContentFilter(desktopIndependentWindow: window)
+        let configuration = SCStreamConfiguration()
+        configuration.width = width
+        configuration.height = height
+        configuration.pixelFormat = kCVPixelFormatType_32BGRA
+        configuration.showsCursor = true
+        configuration.queueDepth = 1
+
+        let clock = CMClockGetHostTimeClock()
+        let start = CMClockGetTime(clock)
+        var frameIndex = 0
+        while !Task.isCancelled {
+            if let image = try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration) {
+                let now = CMClockGetTime(clock)
+                let elapsed = CMTimeGetSeconds(CMTimeSubtract(now, start))
+                session.append(cgImage: image, at: CMTime(seconds: max(0, elapsed), preferredTimescale: 600))
+            }
+            frameIndex += 1
+            let elapsed = CMTimeGetSeconds(CMTimeSubtract(CMClockGetTime(clock), start))
+            let target = Double(frameIndex) / 30.0
+            if target > elapsed, !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: UInt64((target - elapsed) * 1_000_000_000))
+            }
+        }
+    }
 }
 
 private final class RecordingSession: @unchecked Sendable {
     private let writer: AVAssetWriter
     private let input: AVAssetWriterInput
     private let adaptor: AVAssetWriterInputPixelBufferAdaptor
+    private let width: Int
+    private let height: Int
     private let lock = NSLock()
     private var accepting = true
     private var sessionStarted = false
+    private var firstPTS: CMTime?
+    private var appendedFrames = 0
 
     init(url: URL, width: Int, height: Int) throws {
+        self.width = width
+        self.height = height
         writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
         let settings: [String: Any] = [
             AVVideoCodecKey: AVVideoCodecType.h264,
@@ -378,6 +454,8 @@ private final class RecordingSession: @unchecked Sendable {
         input.expectsMediaDataInRealTime = true
         adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input, sourcePixelBufferAttributes: [
             kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+            kCVPixelBufferWidthKey as String: width,
+            kCVPixelBufferHeightKey as String: height,
         ])
         guard writer.canAdd(input) else {
             throw NSError(domain: "local.tietu.pin", code: 1)
@@ -388,17 +466,61 @@ private final class RecordingSession: @unchecked Sendable {
         }
     }
 
-    func append(_ sample: CMSampleBuffer) {
-        lock.lock()
-        defer { lock.unlock() }
-        guard accepting, sample.isValid else { return }
-        let time = CMSampleBufferGetPresentationTimeStamp(sample)
+    private func writerTime(for pts: CMTime) -> CMTime {
+        guard pts.isNumeric else { return .zero }
+        if let firstPTS {
+            return CMTimeSubtract(pts, firstPTS)
+        }
+        firstPTS = pts
         if !sessionStarted {
-            writer.startSession(atSourceTime: time)
+            writer.startSession(atSourceTime: .zero)
             sessionStarted = true
         }
-        guard input.isReadyForMoreMediaData, let buffer = CMSampleBufferGetImageBuffer(sample) else { return }
-        adaptor.append(buffer, withPresentationTime: time)
+        return .zero
+    }
+
+    func append(sample: CMSampleBuffer) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard accepting, sample.isValid, let buffer = CMSampleBufferGetImageBuffer(sample) else { return }
+        let time = writerTime(for: CMSampleBufferGetPresentationTimeStamp(sample))
+        guard input.isReadyForMoreMediaData else { return }
+        if adaptor.append(buffer, withPresentationTime: time) {
+            appendedFrames += 1
+        }
+    }
+
+    func append(cgImage: CGImage, at time: CMTime) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard accepting, input.isReadyForMoreMediaData else { return }
+        let writeTime = writerTime(for: time)
+        var pixelBuffer: CVPixelBuffer?
+        if let pool = adaptor.pixelBufferPool {
+            CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &pixelBuffer)
+        }
+        if pixelBuffer == nil {
+            let attrs: [String: Any] = [kCVPixelBufferIOSurfacePropertiesKey as String: [:]]
+            CVPixelBufferCreate(kCFAllocatorDefault, width, height, kCVPixelFormatType_32BGRA, attrs as CFDictionary, &pixelBuffer)
+        }
+        guard let pb = pixelBuffer else { return }
+        CVPixelBufferLockBaseAddress(pb, [])
+        defer { CVPixelBufferUnlockBaseAddress(pb, []) }
+        guard let base = CVPixelBufferGetBaseAddress(pb) else { return }
+        let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
+        guard let context = CGContext(
+            data: base,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: CVPixelBufferGetBytesPerRow(pb),
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: bitmapInfo.rawValue
+        ) else { return }
+        context.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
+        if adaptor.append(pb, withPresentationTime: writeTime) {
+            appendedFrames += 1
+        }
     }
 
     func cancel() {
@@ -411,8 +533,9 @@ private final class RecordingSession: @unchecked Sendable {
         lock.lock()
         accepting = false
         let started = sessionStarted
+        let frames = appendedFrames
         lock.unlock()
-        guard started else {
+        guard started, frames > 0 else {
             writer.cancelWriting()
             completion(false)
             return
@@ -421,18 +544,5 @@ private final class RecordingSession: @unchecked Sendable {
         writer.finishWriting {
             completion(self.writer.status == .completed)
         }
-    }
-}
-
-private final class RecorderOutput: NSObject, SCStreamOutput {
-    private let handler: (CMSampleBuffer) -> Void
-
-    init(handler: @escaping (CMSampleBuffer) -> Void) {
-        self.handler = handler
-    }
-
-    func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
-        guard type == .screen else { return }
-        handler(sampleBuffer)
     }
 }

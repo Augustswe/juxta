@@ -190,8 +190,14 @@ sealed class ScreenshotEditor
             panelH = (int)(shownH + BarGap + BarHeight);
             float canvasX = MathF.Round((panelW - shownW) / 2f);
             canvasRect = new RectangleF(canvasX, 0, shownW, shownH);
-            windowX = (int)MathF.Round(work.X + (work.Width - panelW) / 2f);
-            windowY = (int)MathF.Round(work.Y + (work.Height - panelH) / 2f);
+            float anchorCenterX = anchor.X + anchor.Width / 2f;
+            float anchorCenterY = anchor.Y + anchor.Height / 2f;
+            int desiredX = (int)MathF.Round(anchorCenterX - panelW / 2f);
+            int desiredY = (int)MathF.Round(anchorCenterY - shownH / 2f);
+            int maxX = Math.Max(work.X + 8, work.Right - panelW - 8);
+            int maxY = Math.Max(work.Y + 8, work.Bottom - panelH - 8);
+            windowX = Math.Clamp(desiredX, work.X + 8, maxX);
+            windowY = Math.Clamp(desiredY, work.Y + 8, maxY);
             baseScale = fit;
             barX = (panelW - BarWidth) / 2f;
             barY = shownH + BarGap;

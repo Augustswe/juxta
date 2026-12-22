@@ -20,8 +20,8 @@ struct ScreenshotTarget {
 @MainActor
 final class ScreenshotSelector: NSObject {
     enum Result {
-        case window(SCWindow, String, CGRect?)
-        case region(CGImage)
+        case window(SCWindow, String, CGRect?, CGRect)
+        case region(CGImage, CGRect)
     }
 
     private static var active: ScreenshotSelector?
@@ -499,7 +499,13 @@ private final class ScreenshotPickerView: NSView {
 
         if wasDragging {
             if let image = cropRegion(localRect: rect) {
-                onPick?(.region(image))
+                let frame = CGRect(
+                    x: rect.minX + contentOrigin.x,
+                    y: rect.minY + contentOrigin.y,
+                    width: rect.width,
+                    height: rect.height
+                )
+                onPick?(.region(image, frame))
             } else {
                 onCancel?()
             }
@@ -510,7 +516,7 @@ private final class ScreenshotPickerView: NSView {
             return
         }
         if optionHeld, target.regionTitle != nil {
-            onPick?(.window(target.window, target.windowTitle, nil))
+            onPick?(.window(target.window, target.windowTitle, nil, target.windowFrame))
             return
         }
         if let region = target.regionTitle {
@@ -520,9 +526,9 @@ private final class ScreenshotPickerView: NSView {
                 width: target.hitFrame.width,
                 height: target.hitFrame.height
             )
-            onPick?(.window(target.window, "\(target.windowTitle) · \(region)", crop))
+            onPick?(.window(target.window, "\(target.windowTitle) · \(region)", crop, target.hitFrame))
         } else {
-            onPick?(.window(target.window, target.windowTitle, nil))
+            onPick?(.window(target.window, target.windowTitle, nil, target.windowFrame))
         }
     }
 

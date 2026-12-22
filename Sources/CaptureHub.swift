@@ -139,13 +139,23 @@ final class CaptureHub {
         ScreenshotSelector.begin { [weak self] result in
             guard let self, let result else { return }
             switch result {
-            case .region(let image):
-                self.finishScreenshot(cgImage: image, title: "截图", intoNote: intoNote)
-            case .window(let window, let title, let crop):
+            case .region(let image, let frame):
+                self.finishScreenshot(
+                    cgImage: image,
+                    title: "截图",
+                    intoNote: intoNote,
+                    anchorFrame: ScreenGeometry.appKitRect(fromCG: frame)
+                )
+            case .window(let window, let title, let crop, let frame):
                 Task { @MainActor [weak self] in
                     guard let self else { return }
                     if let image = await ScreenshotSelector.captureWindow(window, crop: crop) {
-                        self.finishScreenshot(cgImage: image, title: title, intoNote: intoNote)
+                        self.finishScreenshot(
+                            cgImage: image,
+                            title: title,
+                            intoNote: intoNote,
+                            anchorFrame: ScreenGeometry.appKitRect(fromCG: frame)
+                        )
                     } else {
                         HUD.shared.show("无法截取这个窗口")
                     }
@@ -154,7 +164,7 @@ final class CaptureHub {
         }
     }
 
-    private func finishScreenshot(cgImage: CGImage, title: String, intoNote: Bool) {
+    private func finishScreenshot(cgImage: CGImage, title: String, intoNote: Bool, anchorFrame: NSRect? = nil) {
         let image = ImageDecoding.stableImage(cgImage: cgImage)
         guard let item = remember(image: image, title: title, source: .screenshot, date: Date()) else {
             HUD.shared.show("无法读取截图")
@@ -163,7 +173,7 @@ final class CaptureHub {
         if intoNote {
             NoteCenter.shared.collect(image: item.image, ocr: nil, announce: false)
         } else {
-            ScreenshotEditor.shared.open(cgImage: item.cgImage, fullScreen: false)
+            ScreenshotEditor.shared.open(cgImage: item.cgImage, fullScreen: false, anchorFrame: anchorFrame)
         }
     }
 

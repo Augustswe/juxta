@@ -7,12 +7,12 @@ final class ScreenshotEditor {
     static let shared = ScreenshotEditor()
     private var controllers: [ScreenshotOverlayController] = []
 
-    func open(cgImage: CGImage, fullScreen: Bool = false) {
+    func open(cgImage: CGImage, fullScreen: Bool = false, anchorFrame: NSRect? = nil) {
         for existing in controllers {
             existing.close()
         }
         controllers.removeAll()
-        let controller = ScreenshotOverlayController(cgImage: cgImage, fullScreen: fullScreen)
+        let controller = ScreenshotOverlayController(cgImage: cgImage, fullScreen: fullScreen, anchorFrame: anchorFrame)
         controller.onClose = { [weak self, weak controller] in
             guard let self, let controller else { return }
             self.controllers.removeAll { $0 === controller }
@@ -230,10 +230,15 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
     private static let barSize = NSSize(width: 696, height: 38)
     private static let barGap: CGFloat = 6
 
-    init(cgImage: CGImage, fullScreen: Bool) {
+    init(cgImage: CGImage, fullScreen: Bool, anchorFrame: NSRect? = nil) {
         self.cgImage = cgImage
         self.fullScreen = fullScreen
-        let screen = ScreenLocator.underMouse() ?? NSScreen.main ?? NSScreen.screens[0]
+        let screen: NSScreen
+        if !fullScreen, let anchorFrame, let matched = Self.screen(containing: anchorFrame) {
+            screen = matched
+        } else {
+            screen = ScreenLocator.underMouse() ?? NSScreen.main ?? NSScreen.screens[0]
+        }
         let backing = max(1, screen.backingScaleFactor)
         let visible = screen.visibleFrame
         let barSize = Self.barSize
@@ -262,8 +267,17 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
             let shown = NSSize(width: (pixelWidth * fit / backing).rounded(), height: (pixelHeight * fit / backing).rounded())
             let panelWidth = max(shown.width, barSize.width)
             let panelHeight = shown.height + gap + barSize.height
-            let originX = min(max(visible.minX + 8, visible.midX - panelWidth / 2), visible.maxX - panelWidth - 8)
-            let originY = min(max(visible.minY + 8, visible.midY - panelHeight / 2), visible.maxY - panelHeight - 8)
+            let desiredX: CGFloat
+            let desiredY: CGFloat
+            if let anchorFrame {
+                desiredX = anchorFrame.midX - panelWidth / 2
+                desiredY = anchorFrame.midY - (barSize.height + gap + shown.height / 2)
+            } else {
+                desiredX = visible.midX - panelWidth / 2
+                desiredY = visible.midY - panelHeight / 2
+            }
+            let originX = min(max(visible.minX + 8, desiredX), visible.maxX - panelWidth - 8)
+            let originY = min(max(visible.minY + 8, desiredY), visible.maxY - panelHeight - 8)
             panelFrame = NSRect(x: originX.rounded(), y: originY.rounded(), width: panelWidth, height: panelHeight)
             canvasFrame = NSRect(
                 x: ((panelWidth - shown.width) / 2).rounded(),
@@ -323,6 +337,19 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
         buildBar()
         bar.needsLayout = true
         bar.layoutSubtreeIfNeeded()
+    }
+
+    private static func screen(containing rect: NSRect) -> NSScreen? {
+        var best: (screen: NSScreen, area: CGFloat)?
+        for candidate in NSScreen.screens {
+            let overlap = candidate.frame.intersection(rect)
+            guard !overlap.isNull else { continue }
+            let area = overlap.width * overlap.height
+            if best == nil || area > best!.area {
+                best = (candidate, area)
+            }
+        }
+        return best?.screen
     }
 
     func show() {

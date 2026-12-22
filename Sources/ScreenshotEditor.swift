@@ -482,7 +482,7 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
             MainActor.assumeIsolated {
                 guard let self, event.window === self.panel else { return event }
                 let factor = max(0.5, min(2, 1 + event.magnification))
-                if event.modifierFlags.contains(.option),
+                if self.canvas.hasEditableText,
                    let size = self.canvas.adjustTextSize(by: max(0.8, min(1.25, factor))) {
                     HUD.shared.show("字号 \(Int(size.rounded()))")
                     return nil
@@ -498,19 +498,16 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
         let scroll = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
             MainActor.assumeIsolated {
                 guard let self, event.window === self.panel else { return event }
-                if event.modifierFlags.contains(.option) {
-                    let rawDelta = event.hasPreciseScrollingDeltas ? event.scrollingDeltaY : event.scrollingDeltaY * 10
-                    let factor = max(0.75, min(1.3, exp(rawDelta * 0.008)))
-                    if let size = self.canvas.adjustTextSize(by: factor) {
-                        HUD.shared.show("字号 \(Int(size.rounded()))")
-                        return nil
-                    }
-                }
+                let rawDelta = event.hasPreciseScrollingDeltas ? event.scrollingDeltaY : event.scrollingDeltaY * 10
                 if event.modifierFlags.contains(.control) {
-                    let rawDelta = event.hasPreciseScrollingDeltas ? event.scrollingDeltaY : event.scrollingDeltaY * 10
                     let anchor = self.canvas.convert(event.locationInWindow, from: nil)
                     self.canvas.zoom(by: exp(rawDelta * 0.015), anchor: anchor)
                     self.showZoomHUD()
+                } else if self.canvas.hasEditableText {
+                    let factor = max(0.75, min(1.3, exp(rawDelta * 0.008)))
+                    if let size = self.canvas.adjustTextSize(by: factor) {
+                        HUD.shared.show("字号 \(Int(size.rounded()))")
+                    }
                 } else {
                     self.canvas.pan(by: CGSize(width: event.scrollingDeltaX, height: -event.scrollingDeltaY))
                 }
@@ -1025,6 +1022,12 @@ final class AnnotationCanvasView: NSView, NSTextFieldDelegate {
     private var windowDragStart: (mouse: NSPoint, origin: NSPoint)?
 
     var isEditingText: Bool { activeField != nil }
+    var hasEditableText: Bool {
+        if activeField != nil { return true }
+        return selectedIndex >= 0
+            && annotations.indices.contains(selectedIndex)
+            && annotations[selectedIndex].kind == .text
+    }
     var canUndo: Bool { !undoStack.isEmpty }
     var zoomPercent: Int { Int(((displayScale / max(0.0001, baseScale)) * 100).rounded()) }
 
@@ -1087,11 +1090,6 @@ final class AnnotationCanvasView: NSView, NSTextFieldDelegate {
             currentTextFontSize = nextView
             needsDisplay = true
             onChange?()
-            return nextView
-        }
-        if tool == .text {
-            let nextView = min(max(currentTextFontSize * factor, 10), 240)
-            currentTextFontSize = nextView
             return nextView
         }
         return nil

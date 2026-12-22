@@ -443,11 +443,6 @@ sealed class ScreenshotEditor
             Render();
             return nextView;
         }
-        if (tool == AnnotationKind.Text)
-        {
-            currentTextViewSize = Math.Clamp(currentTextViewSize * factor, 10f, 240f);
-            return currentTextViewSize;
-        }
         return null;
     }
 
@@ -1320,16 +1315,14 @@ sealed class ScreenshotEditor
         var screen = ScreenPoint(lParam);
         var view = new PointF(screen.X - windowX, screen.Y - windowY);
         bool ctrl = (PInvoke.GetKeyState(VkControl) & 0x8000) != 0;
-        bool alt = (PInvoke.GetKeyState(0x12) & 0x8000) != 0;
-        if (alt)
-        {
-            float factor = MathF.Pow(1.1f, delta / 120f);
-            if (AdjustTextSize(factor).HasValue) return;
-        }
         if (ctrl)
         {
             float factor = MathF.Pow(1.0015f, delta);
             ZoomBy(factor, view);
+        }
+        else if (AdjustTextSize(MathF.Pow(1.1f, delta / 120f)).HasValue)
+        {
+            return;
         }
         else if (horizontal)
         {

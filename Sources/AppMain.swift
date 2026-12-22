@@ -288,6 +288,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             menu.addItem(warning)
         }
         add("快捷键设置…", action: #selector(showHotkeySettings))
+        add("辅助功能权限…", action: #selector(openAccessibilitySettings))
         add("怎么使用", action: #selector(showHelpFromMenu))
         menu.addItem(.separator())
         add("退出贴图工具", action: #selector(quit))
@@ -437,6 +438,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             hotkeySettings = HotkeySettingsController()
         }
         hotkeySettings?.show()
+    }
+
+    @objc private func openAccessibilitySettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+            NSWorkspace.shared.open(url)
+        }
     }
 
     @objc private func showHelpFromMenu() {

@@ -373,11 +373,16 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
         well.action = #selector(colorWellChanged(_:))
         colorWell = well
 
-        let widthControl = NSSegmentedControl(labels: ["细", "中", "粗"], trackingMode: .selectOne, target: self, action: #selector(widthChanged(_:)))
-        widthControl.selectedSegment = 1
-        widthControl.segmentStyle = .rounded
-        widthControl.controlSize = .small
-        widthControl.toolTip = "线条粗细"
+        let widthSlider = NSSlider(
+            value: Double(canvas.currentLineWidth),
+            minValue: 1,
+            maxValue: 24,
+            target: self,
+            action: #selector(widthChanged(_:))
+        )
+        widthSlider.isContinuous = true
+        widthSlider.controlSize = .small
+        widthSlider.toolTip = "线条粗细：\(String(format: "%.1f", canvas.currentLineWidth))"
 
         let undo = EditorIconButton(symbolName: "arrow.uturn.backward", tooltip: "撤销 (⌘Z)")
         undo.target = self
@@ -408,7 +413,7 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
             tools: toolButtons,
             swatches: swatches,
             colorWell: colorWell,
-            widthControl: widthControl,
+            widthSlider: widthSlider,
             undo: undo,
             copy: copy,
             pin: pin,
@@ -523,11 +528,10 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
         setColor(sender.color)
     }
 
-    @objc private func widthChanged(_ sender: NSSegmentedControl) {
-        let widths: [CGFloat] = [2.5, 4.5, 8]
-        let index = max(0, min(widths.count - 1, sender.selectedSegment))
-        canvas.currentLineWidth = widths[index]
-        panel.makeFirstResponder(canvas)
+    @objc private func widthChanged(_ sender: NSSlider) {
+        let value = CGFloat(sender.doubleValue)
+        canvas.currentLineWidth = value
+        sender.toolTip = "线条粗细：\(String(format: "%.1f", value))"
     }
 
     @objc private func undoClicked() {
@@ -676,7 +680,7 @@ final class CompactBarView: NSVisualEffectView {
     private var tools: [NSView] = []
     private var swatches: [NSView] = []
     private var colorWell: NSColorWell?
-    private var widthControl: NSSegmentedControl?
+    private var widthSlider: NSSlider?
     private var undoButton: NSView?
     private var copyButton: NSView?
     private var pinButton: NSView?
@@ -710,7 +714,7 @@ final class CompactBarView: NSVisualEffectView {
         tools: [NSView],
         swatches: [NSView],
         colorWell: NSColorWell,
-        widthControl: NSSegmentedControl,
+        widthSlider: NSSlider,
         undo: NSView,
         copy: NSView,
         pin: NSView,
@@ -721,14 +725,14 @@ final class CompactBarView: NSVisualEffectView {
         self.tools = tools
         self.swatches = swatches
         self.colorWell = colorWell
-        self.widthControl = widthControl
+        self.widthSlider = widthSlider
         self.undoButton = undo
         self.copyButton = copy
         self.pinButton = pin
         self.saveButton = save
         self.closeButton = close
         self.confirmButton = confirm
-        for view in tools + swatches + [colorWell, widthControl, undo, copy, pin, save, close, confirm] {
+        for view in tools + swatches + [colorWell, widthSlider, undo, copy, pin, save, close, confirm] {
             super.addSubview(view)
         }
         needsLayout = true
@@ -756,7 +760,7 @@ final class CompactBarView: NSVisualEffectView {
         }
         separators[1].frame = NSRect(x: x, y: 10, width: 1, height: bounds.height - 20)
         x += 9
-        widthControl?.frame = NSRect(x: x, y: centerY - 10, width: 86, height: 20)
+        widthSlider?.frame = NSRect(x: x, y: centerY - 10, width: 96, height: 20)
 
         var right = bounds.width - 10
         for button in [confirmButton, closeButton, saveButton, pinButton, copyButton].compactMap({ $0 }) {

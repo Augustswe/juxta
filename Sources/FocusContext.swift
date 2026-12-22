@@ -32,13 +32,6 @@ enum FocusContext {
         up.post(tap: .cghidEventTap)
     }
 
-    static func requestAccessibilityPrompt() {
-        guard !AXIsProcessTrusted() else { return }
-        let prompt = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
-        let options = [prompt: true] as CFDictionary
-        AXIsProcessTrustedWithOptions(options)
-    }
-
     static func trusted(prompt message: String = "要在输入框里贴图，请在「辅助功能」中允许贴图工具。这次先贴到窗口上。") -> Bool {
         if AXIsProcessTrusted() { return true }
         let key = "didPromptAccessibility"

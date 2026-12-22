@@ -1,5 +1,4 @@
 import AppKit
-import ApplicationServices
 import ScreenCaptureKit
 
 struct ScreenshotScreenShot {
@@ -26,7 +25,6 @@ final class ScreenshotSelector: NSObject {
     }
 
     private static var active: ScreenshotSelector?
-    private static var promptedBrowserAccessibility = false
 
     private var panel: ScreenshotPickerPanel?
     private var keyMonitor: Any?
@@ -53,14 +51,6 @@ final class ScreenshotSelector: NSObject {
             let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
             guard ScreenshotSelector.active === self else { return }
             let candidates = content.map { ScreenRecorder.windowCandidates(in: $0) } ?? []
-            if !AXIsProcessTrusted(), !ScreenshotSelector.promptedBrowserAccessibility,
-               candidates.contains(where: { candidate in
-                   guard let bundle = candidate.window.owningApplication?.bundleIdentifier else { return false }
-                   return BrowserRegionDetector.isBrowserBundle(bundle)
-               }) {
-                ScreenshotSelector.promptedBrowserAccessibility = true
-                FocusContext.requestAccessibilityPrompt()
-            }
             var targets: [ScreenshotTarget] = []
             for candidate in candidates {
                 if let regions = BrowserRegionDetector.regions(for: candidate.window), !regions.isEmpty {

@@ -1097,9 +1097,56 @@ final class AnnotationCanvasView: NSView, NSTextFieldDelegate {
         if let draft {
             ScreenshotMarkup.draw(draft, in: ctx, scale: displayScale)
         }
+        drawImageBoundary(in: ctx)
         if let selectedIndex {
             drawSelectionOutline(index: selectedIndex, in: ctx)
         }
+        ctx.restoreGState()
+    }
+
+    private func drawImageBoundary(in ctx: CGContext) {
+        let rect = CGRect(
+            x: 0,
+            y: 0,
+            width: CGFloat(cgImage.width) * displayScale,
+            height: CGFloat(cgImage.height) * displayScale
+        )
+        let lineWidth: CGFloat = 1.25
+        let inset = rect.insetBy(dx: lineWidth / 2, dy: lineWidth / 2)
+        guard inset.width > 1, inset.height > 1 else { return }
+        let colors = [
+            NSColor(calibratedRed: 0.0, green: 0.78, blue: 1.0, alpha: 1).cgColor,
+            NSColor(calibratedRed: 0.48, green: 0.36, blue: 1.0, alpha: 1).cgColor,
+            NSColor(calibratedRed: 1.0, green: 0.27, blue: 0.72, alpha: 1).cgColor,
+            NSColor(calibratedRed: 1.0, green: 0.70, blue: 0.2, alpha: 1).cgColor,
+            NSColor(calibratedRed: 0.0, green: 0.78, blue: 1.0, alpha: 1).cgColor,
+        ] as CFArray
+        guard let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let gradient = CGGradient(colorsSpace: space, colors: colors, locations: [0, 0.25, 0.5, 0.75, 1]) else {
+            return
+        }
+        ctx.saveGState()
+        ctx.setShadow(
+            offset: .zero,
+            blur: 5,
+            color: NSColor(calibratedRed: 0.55, green: 0.35, blue: 1.0, alpha: 0.35).cgColor
+        )
+        ctx.setStrokeColor(NSColor(calibratedRed: 0.42, green: 0.52, blue: 1.0, alpha: 0.75).cgColor)
+        ctx.setLineWidth(lineWidth)
+        ctx.stroke(inset)
+        ctx.restoreGState()
+
+        ctx.saveGState()
+        ctx.addRect(inset)
+        ctx.setLineWidth(lineWidth)
+        ctx.replacePathWithStrokedPath()
+        ctx.clip()
+        ctx.drawLinearGradient(
+            gradient,
+            start: CGPoint(x: rect.minX, y: rect.maxY),
+            end: CGPoint(x: rect.maxX, y: rect.minY),
+            options: []
+        )
         ctx.restoreGState()
     }
 

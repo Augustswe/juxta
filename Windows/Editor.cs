@@ -438,6 +438,11 @@ sealed class ScreenshotEditor
             {
                 DrawAnnotation(g, draft, displayScale, imageOrigin);
             }
+            DrawImageBoundary(g, new RectangleF(
+                imageOrigin.X,
+                imageOrigin.Y,
+                source.Width * displayScale,
+                source.Height * displayScale));
             if (selectedIndex >= 0 && selectedIndex < annotations.Count)
             {
                 DrawSelection(g, annotations[selectedIndex]);
@@ -446,6 +451,33 @@ sealed class ScreenshotEditor
             DrawBar(g);
         }
         Layered.Show(Handle, bitmap, 1f);
+    }
+
+    static void DrawImageBoundary(Graphics g, RectangleF rect)
+    {
+        const float lineWidth = 1.25f;
+        var inset = rect;
+        inset.Inflate(-lineWidth / 2, -lineWidth / 2);
+        if (inset.Width <= 1 || inset.Height <= 1) return;
+        using var brush = new LinearGradientBrush(
+            new RectangleF(rect.X - 1, rect.Y - 1, Math.Max(2, rect.Width + 2), Math.Max(2, rect.Height + 2)),
+            Color.Cyan,
+            Color.Magenta,
+            35f);
+        brush.InterpolationColors = new ColorBlend
+        {
+            Colors = new[]
+            {
+                Color.FromArgb(0, 199, 255),
+                Color.FromArgb(122, 92, 255),
+                Color.FromArgb(255, 69, 184),
+                Color.FromArgb(255, 179, 51),
+                Color.FromArgb(0, 199, 255),
+            },
+            Positions = new[] { 0f, 0.25f, 0.5f, 0.75f, 1f },
+        };
+        using var pen = new Pen(brush, lineWidth);
+        g.DrawRectangle(pen, inset.X, inset.Y, inset.Width, inset.Height);
     }
 
     static GraphicsPath RoundRect(RectangleF rect, float radius)

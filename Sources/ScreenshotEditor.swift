@@ -522,6 +522,10 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
                 canvas.cancelText()
                 return nil
             }
+            if event.keyCode == 36 || event.keyCode == 76 {
+                canvas.commitText()
+                return nil
+            }
             return event
         }
         if event.keyCode == 53 {
@@ -990,6 +994,8 @@ final class AnnotationCanvasView: NSView, NSTextFieldDelegate {
     private var textAnchor: CGPoint?
     private var textFontPx: CGFloat = 36
     private let textFieldFontSize: CGFloat = 18
+    private var editingTextIndex: Int?
+    private var pendingTextEditIndex: Int?
     private var selectedIndex: Int?
     private var moveIndex: Int?
     private var moveStart: CGPoint?
@@ -1091,7 +1097,8 @@ final class AnnotationCanvasView: NSView, NSTextFieldDelegate {
             width: CGFloat(cgImage.width) * displayScale,
             height: CGFloat(cgImage.height) * displayScale
         ))
-        for annotation in annotations {
+        for (index, annotation) in annotations.enumerated() {
+            if editingTextIndex == index { continue }
             ScreenshotMarkup.draw(annotation, in: ctx, scale: displayScale)
         }
         if let draft {
@@ -1173,12 +1180,16 @@ final class AnnotationCanvasView: NSView, NSTextFieldDelegate {
             return
         }
         window?.makeFirstResponder(self)
+        pendingTextEditIndex = nil
         let anchorPoint = clamped(imagePoint(for: event))
         if let handle = handleHit(at: anchorPoint), let index = selectedIndex {
             startResizing(index: index, handle: handle)
             return
         }
         if let index = hitIndex(at: anchorPoint) {
+            if selectedIndex == index, annotations.indices.contains(index), annotations[index].kind == .text {
+                pendingTextEditIndex = index
+            }
             startMoving(index: index, at: anchorPoint)
             return
         }
@@ -1238,6 +1249,7 @@ final class AnnotationCanvasView: NSView, NSTextFieldDelegate {
             let scale = max(0.0001, displayScale)
             if !moveChanged {
                 guard hypot(dx, dy) * scale >= 1.5 else { return }
+                pendingTextEditIndex = nil
                 if let snapshot = moveSnapshot {
                     undoStack.append(snapshot)
                 }
@@ -1279,11 +1291,18 @@ final class AnnotationCanvasView: NSView, NSTextFieldDelegate {
             return
         }
         if moveIndex != nil {
+            let pendingEdit = pendingTextEditIndex
+            let moved = moveChanged
             moveIndex = nil
             moveStart = nil
             moveOriginal = nil
             moveSnapshot = nil
             moveChanged = false
+            pendingTextEditIndex = nil
+            if !moved, let pendingEdit, annotations.indices.contains(pendingEdit), annotations[pendingEdit].kind == .text {
+                beginEditingText(index: pendingEdit)
+                return
+            }
             needsDisplay = true
             return
         }
@@ -1595,28 +1614,70 @@ final class AnnotationCanvasView: NSView, NSTextFieldDelegate {
 
     private func beginText(at imagePoint: CGPoint) {
         commitText()
-        textAnchor = imagePoint
-        textFontPx = textFieldFontSize / max(0.0001, displayScale)
-        let originX = imageOrigin.x + imagePoint.x * displayScale
-        let originY = imageOrigin.y + imagePoint.y * displayScale
-        let width = max(90, min(260, bounds.width - originX - 4))
-        let height = ceil(textFieldFontSize * 1.5)
+        presentTextEditor(
+            anchor: imagePoint,
+            initial: "",
+            fontPx: textFieldFontSize / max(0.0001, displayScale),
+            fieldFontSize: textFieldFontSize,
+            color: ScreenshotMarkup.staticColor(currentColor),
+            editingIndex: nil
+        )
+    }
+
+    private func beginEditingText(index: Int) {
+        commitText()
+        guard annotations.indices.contains(index), annotations[index].kind == .text else { return }
+        let annotation = annotations[index]
+        let fieldFontSize = max(10, annotation.fontSize * displayScale)
+        presentTextEditor(
+            anchor: annotation.start,
+            initial: annotation.text,
+            fontPx: annotation.fontSize,
+            fieldFontSize: fieldFontSize,
+            color: ScreenshotMarkup.staticColor(annotation.color),
+            editingIndex: index
+        )
+    }
+
+    private func presentTextEditor(
+        anchor: CGPoint,
+        initial: String,
+        fontPx: CGFloat,
+        fieldFontSize: CGFloat,
+        color: NSColor,
+        editingIndex: Int?
+    ) {
+        textAnchor = anchor
+        textFontPx = fontPx
+        editingTextIndex = editingIndex
+        let originX = imageOrigin.x + anchor.x * displayScale
+        let originY = imageOrigin.y + anchor.y * displayScale
+        let font = NSFont.systemFont(ofSize: fieldFontSize, weight: .semibold)
+        let measured = (initial as NSString).size(withAttributes: [.font: font]).width
+        let available = max(90, bounds.width - max(0, originX) - 4)
+        let width = max(90, min(available, max(120, min(320, measured + 24))))
+        let height = ceil(fieldFontSize * 1.5)
         let field = NSTextField(frame: NSRect(x: max(0, originX), y: max(0, originY - 2), width: width, height: height))
         field.isBordered = false
         field.drawsBackground = false
         field.isEditable = true
         field.isSelectable = true
         field.focusRingType = .none
-        field.font = NSFont.systemFont(ofSize: textFieldFontSize, weight: .semibold)
-        field.textColor = ScreenshotMarkup.staticColor(currentColor)
+        field.font = font
+        field.textColor = color
         field.placeholderString = "输入文字"
         field.usesSingleLineMode = true
         field.cell?.wraps = false
         field.cell?.isScrollable = true
+        field.stringValue = initial
         field.delegate = self
         addSubview(field)
         activeField = field
         window?.makeFirstResponder(field)
+        if let editor = field.currentEditor() {
+            let length = (initial as NSString).length
+            editor.selectedRange = NSRange(location: length, length: 0)
+        }
     }
 
     func commitText() {
@@ -1625,11 +1686,26 @@ final class AnnotationCanvasView: NSView, NSTextFieldDelegate {
         let anchor = textAnchor
         let fontPx = textFontPx
         let color = ScreenshotMarkup.staticColor(field.textColor ?? currentColor)
+        let editingIndex = editingTextIndex
         activeField = nil
         textAnchor = nil
+        editingTextIndex = nil
         field.delegate = nil
         field.removeFromSuperview()
-        if !text.isEmpty, let anchor {
+        if let index = editingIndex, annotations.indices.contains(index) {
+            let original = annotations[index]
+            if text.isEmpty {
+                undoStack.append(annotations)
+                annotations.remove(at: index)
+                selectedIndex = nil
+            } else if text != original.text || color != original.color {
+                undoStack.append(annotations)
+                annotations[index].text = text
+                annotations[index].color = color
+            } else {
+                onChange?()
+            }
+        } else if !text.isEmpty, let anchor {
             undoStack.append(annotations)
             let annotation = ScreenshotMarkup.Annotation(
                 kind: .text,
@@ -1654,6 +1730,7 @@ final class AnnotationCanvasView: NSView, NSTextFieldDelegate {
         guard let field = activeField else { return }
         activeField = nil
         textAnchor = nil
+        editingTextIndex = nil
         field.delegate = nil
         field.removeFromSuperview()
         window?.makeFirstResponder(self)

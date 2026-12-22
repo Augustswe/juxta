@@ -155,6 +155,9 @@ sealed class ScreenshotEditor
     HWND activeEdit;
     PointF textAnchor;
     float textFontPx = 36;
+    Color activeTextColor = Color.Red;
+    int editingTextIndex = -1;
+    int pendingTextEditIndex = -1;
     IDisposable? activeEditFont;
 
     ScreenshotEditor(CaptureItem item, bool fullScreen, Rectangle anchor)
@@ -430,9 +433,10 @@ sealed class ScreenshotEditor
                 new RectangleF(
                     imageOrigin.X, imageOrigin.Y,
                     source.Width * displayScale, source.Height * displayScale));
-            foreach (var annotation in annotations)
+            for (int i = 0; i < annotations.Count; i++)
             {
-                DrawAnnotation(g, annotation, displayScale, imageOrigin);
+                if (i == editingTextIndex) continue;
+                DrawAnnotation(g, annotations[i], displayScale, imageOrigin);
             }
             if (draft != null)
             {
@@ -947,6 +951,7 @@ sealed class ScreenshotEditor
 
         var raw = ToImage(point);
         var anchor = ClampedImage(raw);
+        pendingTextEditIndex = -1;
 
         if (selectedIndex >= 0 && selectedIndex < annotations.Count)
         {
@@ -960,6 +965,8 @@ sealed class ScreenshotEditor
         int hitIndex = HitIndex(anchor);
         if (hitIndex >= 0)
         {
+            if (selectedIndex == hitIndex && annotations[hitIndex].Kind == AnnotationKind.Text)
+                pendingTextEditIndex = hitIndex;
             StartMove(hitIndex, anchor);
             return;
         }
@@ -1127,6 +1134,7 @@ sealed class ScreenshotEditor
             if (!moveChanged)
             {
                 if (MathF.Sqrt(dx * dx + dy * dy) * scale < 1.5f) return;
+                pendingTextEditIndex = -1;
                 if (moveSnapshot != null) undoStack.Add(moveSnapshot);
                 moveChanged = true;
             }
@@ -1202,11 +1210,19 @@ sealed class ScreenshotEditor
         }
         if (moveIndex >= 0)
         {
+            int pending = pendingTextEditIndex;
+            bool moved = moveChanged;
             moveIndex = -1;
             moveOriginal = null;
             moveSnapshot = null;
             moveStart = default;
             moveChanged = false;
+            pendingTextEditIndex = -1;
+            if (!moved && pending >= 0 && pending < annotations.Count && annotations[pending].Kind == AnnotationKind.Text)
+            {
+                BeginEditingText(pending);
+                return;
+            }
             Render();
             return;
         }
@@ -1612,12 +1628,39 @@ sealed class ScreenshotEditor
     void BeginText(PointF anchor)
     {
         CommitText();
+        OpenTextEditor(
+            anchor,
+            "",
+            TextFontView / Math.Max(0.0001f, displayScale),
+            TextFontView,
+            currentColor,
+            -1);
+    }
+
+    void BeginEditingText(int index)
+    {
+        CommitText();
+        if (index < 0 || index >= annotations.Count || annotations[index].Kind != AnnotationKind.Text) return;
+        var annotation = annotations[index];
+        OpenTextEditor(
+            annotation.Start,
+            annotation.Text,
+            annotation.FontSize,
+            Math.Max(10f, annotation.FontSize * displayScale),
+            annotation.Color,
+            index);
+    }
+
+    void OpenTextEditor(PointF anchor, string initial, float fontPx, float fontViewSize, Color color, int editingIndex)
+    {
         textAnchor = anchor;
-        textFontPx = TextFontView / Math.Max(0.0001f, displayScale);
+        textFontPx = fontPx;
+        activeTextColor = color;
+        editingTextIndex = editingIndex;
         var view = ToView(anchor);
         int sx = windowX + (int)MathF.Round(view.X);
         int sy = windowY + (int)MathF.Round(view.Y) - 2;
-        int width = Math.Max(120, Math.Min(280, panelW - (int)MathF.Round(view.X) - 24));
+        int width = Math.Max(120, Math.Min(320, panelW - (int)MathF.Round(view.X) - 24));
         int height = 30;
         var style = WINDOW_STYLE.WS_POPUP | WINDOW_STYLE.WS_VISIBLE | (WINDOW_STYLE)0x0080u | WINDOW_STYLE.WS_BORDER;
         var edit = Program.CreateRawWindow(
@@ -1629,10 +1672,14 @@ sealed class ScreenshotEditor
             Handle);
         if (edit.IsNull) return;
         activeEdit = edit;
+        if (!string.IsNullOrEmpty(initial))
+        {
+            PInvoke.SetWindowText(edit, initial);
+        }
         try
         {
             var font = PInvoke.CreateFont(
-                -(int)TextFontView, 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 0, 0, "Microsoft YaHei UI");
+                -(int)MathF.Round(fontViewSize), 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 0, 0, "Microsoft YaHei UI");
             activeEditFont = font;
             PInvoke.SendMessage(edit, WmSetFont, new WPARAM((nuint)(nint)font.DangerousGetHandle()), 1);
         }
@@ -1649,6 +1696,11 @@ sealed class ScreenshotEditor
         PInvoke.ShowWindow(edit, SHOW_WINDOW_CMD.SW_SHOW);
         PInvoke.SetForegroundWindow(Handle);
         PInvoke.SetFocus(edit);
+        if (!string.IsNullOrEmpty(initial))
+        {
+            int length = initial.Length;
+            PInvoke.SendMessage(edit, 0x00B1, new WPARAM((nuint)length), new LPARAM(length));
+        }
         Render();
     }
 
@@ -1683,18 +1735,37 @@ sealed class ScreenshotEditor
         Span<char> buffer = stackalloc char[1024];
         int len = PInvoke.GetWindowText(edit, buffer);
         string text = len > 0 ? new string(buffer[..Math.Min(len, buffer.Length)]).Trim() : "";
+        int editingIndex = editingTextIndex;
+        editingTextIndex = -1;
         editOwners.Remove(edit);
         PInvoke.DestroyWindow(edit);
         editOriginals.Remove(edit);
         activeEditFont?.Dispose();
         activeEditFont = null;
-        if (!string.IsNullOrEmpty(text))
+        if (editingIndex >= 0 && editingIndex < annotations.Count)
+        {
+            var original = annotations[editingIndex];
+            if (string.IsNullOrEmpty(text))
+            {
+                undoStack.Add(CloneAnnotations(annotations));
+                annotations.RemoveAt(editingIndex);
+                if (selectedIndex == editingIndex || selectedIndex >= annotations.Count)
+                    selectedIndex = -1;
+            }
+            else if (text != original.Text || activeTextColor.ToArgb() != original.Color.ToArgb())
+            {
+                undoStack.Add(CloneAnnotations(annotations));
+                annotations[editingIndex].Text = text;
+                annotations[editingIndex].Color = activeTextColor;
+            }
+        }
+        else if (!string.IsNullOrEmpty(text))
         {
             undoStack.Add(CloneAnnotations(annotations));
             annotations.Add(new Annotation
             {
                 Kind = AnnotationKind.Text,
-                Color = currentColor,
+                Color = activeTextColor,
                 LineWidth = Math.Max(1f, textFontPx * 0.12f),
                 Start = textAnchor,
                 End = textAnchor,
@@ -1711,6 +1782,7 @@ sealed class ScreenshotEditor
         if (activeEdit == default) return;
         var edit = activeEdit;
         activeEdit = default;
+        editingTextIndex = -1;
         editOwners.Remove(edit);
         PInvoke.DestroyWindow(edit);
         editOriginals.Remove(edit);

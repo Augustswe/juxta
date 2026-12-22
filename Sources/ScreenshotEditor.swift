@@ -150,6 +150,7 @@ enum ScreenshotMarkup {
 }
 
 enum EditorTool: Int, CaseIterable {
+    case move
     case rectangle
     case ellipse
     case arrow
@@ -158,6 +159,7 @@ enum EditorTool: Int, CaseIterable {
 
     var symbolName: String {
         switch self {
+        case .move: return "cursorarrow"
         case .rectangle: return "rectangle"
         case .ellipse: return "circle"
         case .arrow: return "arrow.up.right"
@@ -168,6 +170,7 @@ enum EditorTool: Int, CaseIterable {
 
     var title: String {
         switch self {
+        case .move: return "移动/选择 (V)"
         case .rectangle: return "矩形框选 (R)"
         case .ellipse: return "椭圆框选 (O)"
         case .arrow: return "箭头 (A)"
@@ -178,6 +181,7 @@ enum EditorTool: Int, CaseIterable {
 
     var shortcut: String {
         switch self {
+        case .move: return "v"
         case .rectangle: return "r"
         case .ellipse: return "o"
         case .arrow: return "a"
@@ -188,6 +192,7 @@ enum EditorTool: Int, CaseIterable {
 
     var shapeKind: ScreenshotMarkup.ShapeKind {
         switch self {
+        case .move: return .rectangle
         case .rectangle: return .rectangle
         case .ellipse: return .ellipse
         case .arrow: return .arrow
@@ -219,7 +224,7 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
     private var undoButton: EditorIconButton!
     private var colorWell: NSColorWell!
 
-    private static let barSize = NSSize(width: 660, height: 38)
+    private static let barSize = NSSize(width: 700, height: 38)
     private static let barGap: CGFloat = 6
 
     init(cgImage: CGImage, fullScreen: Bool) {
@@ -492,7 +497,7 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
 
     private func refreshControls() {
         for button in toolButtons {
-            button.selected = canvas.tool.map { button.tag == $0.rawValue } ?? false
+            button.selected = button.tag == canvas.tool.rawValue
         }
         for swatch in swatches {
             swatch.selected = swatch.color == canvas.currentColor
@@ -502,7 +507,11 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
 
     @objc private func toolClicked(_ sender: EditorIconButton) {
         guard let tool = EditorTool(rawValue: sender.tag) else { return }
-        select(tool: tool)
+        if tool == canvas.tool, tool != .move {
+            select(tool: .move)
+        } else {
+            select(tool: tool)
+        }
     }
 
     @objc private func swatchClicked(_ sender: ColorSwatchButton) {
@@ -747,8 +756,10 @@ final class CompactBarView: NSVisualEffectView {
             button.frame = NSRect(x: right - 28, y: centerY - 14, width: 28, height: 28)
             right -= 30
         }
+        right -= 2
         undoButton?.frame = NSRect(x: right - 28, y: centerY - 14, width: 28, height: 28)
-        separators[2].frame = NSRect(x: right - 8, y: 10, width: 1, height: bounds.height - 20)
+        right -= 36
+        separators[2].frame = NSRect(x: right, y: 10, width: 1, height: bounds.height - 20)
     }
 }
 
@@ -765,8 +776,9 @@ final class AnnotationCanvasView: NSView, NSTextFieldDelegate {
     var annotations: [ScreenshotMarkup.Annotation] = [] {
         didSet { onChange?() }
     }
-    var tool: EditorTool? {
+    var tool: EditorTool = .move {
         didSet {
+            if tool != .move { selectedIndex = nil }
             needsDisplay = true
             window?.invalidateCursorRects(for: self)
         }
@@ -785,6 +797,12 @@ final class AnnotationCanvasView: NSView, NSTextFieldDelegate {
     private var textAnchor: CGPoint?
     private var textFontPx: CGFloat = 36
     private let textFieldFontSize: CGFloat = 18
+    private var selectedIndex: Int?
+    private var moveIndex: Int?
+    private var moveStart: CGPoint?
+    private var moveOriginal: ScreenshotMarkup.Annotation?
+    private var moveSnapshot: [ScreenshotMarkup.Annotation]?
+    private var moveChanged = false
 
     var isEditingText: Bool { activeField != nil }
     var canUndo: Bool { !undoStack.isEmpty }
@@ -804,7 +822,7 @@ final class AnnotationCanvasView: NSView, NSTextFieldDelegate {
     override var isOpaque: Bool { false }
 
     override func resetCursorRects() {
-        addCursorRect(bounds, cursor: tool == nil ? .arrow : .crosshair)
+        addCursorRect(bounds, cursor: tool == .move ? .arrow : .crosshair)
     }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -818,6 +836,9 @@ final class AnnotationCanvasView: NSView, NSTextFieldDelegate {
         }
         if let draft {
             ScreenshotMarkup.draw(draft, in: ctx, scale: displayScale)
+        }
+        if tool == .move, let selectedIndex {
+            drawSelectionOutline(index: selectedIndex, in: ctx)
         }
     }
 
@@ -841,8 +862,13 @@ final class AnnotationCanvasView: NSView, NSTextFieldDelegate {
             return
         }
         window?.makeFirstResponder(self)
-        guard let activeTool = tool else { return }
+        let activeTool = tool
         let anchorPoint = clamped(imagePoint(for: event))
+        if activeTool == .move {
+            beginMove(at: anchorPoint)
+            return
+        }
+        selectedIndex = nil
         if activeTool == .text {
             beginText(at: anchorPoint)
             return
@@ -864,6 +890,30 @@ final class AnnotationCanvasView: NSView, NSTextFieldDelegate {
     }
 
     override func mouseDragged(with event: NSEvent) {
+        if tool == .move {
+            guard let index = moveIndex, let start = moveStart, let original = moveOriginal else { return }
+            let point = clamped(imagePoint(for: event))
+            var dx = point.x - start.x
+            var dy = point.y - start.y
+            let scale = max(0.0001, displayScale)
+            if !moveChanged {
+                guard hypot(dx, dy) * scale >= 1.5 else { return }
+                if let snapshot = moveSnapshot {
+                    undoStack.append(snapshot)
+                }
+                moveChanged = true
+            }
+            let box = boundingBox(of: original)
+            let minDx = -box.minX
+            let maxDx = max(minDx, CGFloat(cgImage.width) - box.maxX)
+            dx = min(max(dx, minDx), maxDx)
+            let minDy = -box.minY
+            let maxDy = max(minDy, CGFloat(cgImage.height) - box.maxY)
+            dy = min(max(dy, minDy), maxDy)
+            annotations[index] = translated(original, dx: dx, dy: dy)
+            needsDisplay = true
+            return
+        }
         guard var annotation = draft else { return }
         let point = clamped(imagePoint(for: event))
         if annotation.kind == .pen {
@@ -879,6 +929,15 @@ final class AnnotationCanvasView: NSView, NSTextFieldDelegate {
     }
 
     override func mouseUp(with event: NSEvent) {
+        if moveIndex != nil {
+            moveIndex = nil
+            moveStart = nil
+            moveOriginal = nil
+            moveSnapshot = nil
+            moveChanged = false
+            needsDisplay = true
+            return
+        }
         guard var annotation = draft else { return }
         let point = clamped(imagePoint(for: event))
         if annotation.kind == .pen {
@@ -907,6 +966,141 @@ final class AnnotationCanvasView: NSView, NSTextFieldDelegate {
             onChange?()
         }
         needsDisplay = true
+    }
+
+    private func beginMove(at point: CGPoint) {
+        guard let index = hitIndex(at: point) else {
+            if selectedIndex != nil {
+                selectedIndex = nil
+                needsDisplay = true
+            }
+            return
+        }
+        selectedIndex = index
+        moveIndex = index
+        moveStart = point
+        moveOriginal = annotations[index]
+        moveSnapshot = annotations
+        moveChanged = false
+        needsDisplay = true
+    }
+
+    private func rectBetween(_ a: CGPoint, _ b: CGPoint) -> CGRect {
+        CGRect(x: min(a.x, b.x), y: min(a.y, b.y), width: abs(b.x - a.x), height: abs(b.y - a.y))
+    }
+
+    private func textAttributes(fontSize: CGFloat) -> [NSAttributedString.Key: Any] {
+        [.font: NSFont.systemFont(ofSize: fontSize, weight: .semibold)]
+    }
+
+    private func boundingBox(of annotation: ScreenshotMarkup.Annotation) -> CGRect {
+        let scale = max(0.0001, displayScale)
+        switch annotation.kind {
+        case .rectangle, .ellipse:
+            return rectBetween(annotation.start, annotation.end)
+                .insetBy(dx: -annotation.lineWidth / 2, dy: -annotation.lineWidth / 2)
+        case .arrow:
+            let head = max(annotation.lineWidth * 3.4, 11 / scale)
+            let pad = max(annotation.lineWidth / 2, head * 0.6)
+            return rectBetween(annotation.start, annotation.end).insetBy(dx: -pad, dy: -pad)
+        case .pen:
+            guard let first = annotation.points.first else { return .zero }
+            var minX = first.x, maxX = first.x, minY = first.y, maxY = first.y
+            for point in annotation.points {
+                minX = min(minX, point.x)
+                maxX = max(maxX, point.x)
+                minY = min(minY, point.y)
+                maxY = max(maxY, point.y)
+            }
+            let pad = annotation.lineWidth / 2
+            return CGRect(x: minX - pad, y: minY - pad, width: maxX - minX + pad * 2, height: maxY - minY + pad * 2)
+        case .text:
+            let size = (annotation.text as NSString).size(withAttributes: textAttributes(fontSize: annotation.fontSize))
+            return CGRect(origin: annotation.start, size: size)
+        }
+    }
+
+    private func distance(from point: CGPoint, toSegment a: CGPoint, _ b: CGPoint) -> CGFloat {
+        let dx = b.x - a.x
+        let dy = b.y - a.y
+        let lengthSquared = dx * dx + dy * dy
+        if lengthSquared <= 0.0001 {
+            return hypot(point.x - a.x, point.y - a.y)
+        }
+        let t = max(0, min(1, ((point.x - a.x) * dx + (point.y - a.y) * dy) / lengthSquared))
+        let projected = CGPoint(x: a.x + dx * t, y: a.y + dy * t)
+        return hypot(point.x - projected.x, point.y - projected.y)
+    }
+
+    private func hitIndex(at point: CGPoint) -> Int? {
+        let scale = max(0.0001, displayScale)
+        let slop = 9 / scale
+        for index in annotations.indices.reversed() {
+            let annotation = annotations[index]
+            switch annotation.kind {
+            case .rectangle, .ellipse:
+                let box = rectBetween(annotation.start, annotation.end)
+                    .insetBy(dx: -max(slop, annotation.lineWidth / 2), dy: -max(slop, annotation.lineWidth / 2))
+                if box.contains(point) { return index }
+            case .arrow:
+                let tolerance = max(slop, annotation.lineWidth / 2 + 4 / scale)
+                let head = max(annotation.lineWidth * 3.4, 11 / scale)
+                let angle = atan2(annotation.end.y - annotation.start.y, annotation.end.x - annotation.start.x)
+                let left = CGPoint(x: annotation.end.x - head * cos(angle - 0.5), y: annotation.end.y - head * sin(angle - 0.5))
+                let right = CGPoint(x: annotation.end.x - head * cos(angle + 0.5), y: annotation.end.y - head * sin(angle + 0.5))
+                if distance(from: point, toSegment: annotation.start, annotation.end) <= tolerance
+                    || distance(from: point, toSegment: annotation.end, left) <= tolerance
+                    || distance(from: point, toSegment: annotation.end, right) <= tolerance {
+                    return index
+                }
+            case .pen:
+                guard let first = annotation.points.first else { continue }
+                let tolerance = max(slop, annotation.lineWidth / 2 + 3 / scale)
+                if annotation.points.count == 1 {
+                    if hypot(point.x - first.x, point.y - first.y) <= tolerance { return index }
+                } else {
+                    for i in 0..<(annotation.points.count - 1) {
+                        if distance(from: point, toSegment: annotation.points[i], annotation.points[i + 1]) <= tolerance {
+                            return index
+                        }
+                    }
+                }
+            case .text:
+                let box = boundingBox(of: annotation).insetBy(dx: -6 / scale, dy: -6 / scale)
+                if box.contains(point) { return index }
+            }
+        }
+        return nil
+    }
+
+    private func translated(_ annotation: ScreenshotMarkup.Annotation, dx: CGFloat, dy: CGFloat) -> ScreenshotMarkup.Annotation {
+        var copy = annotation
+        copy.start.x += dx
+        copy.start.y += dy
+        copy.end.x += dx
+        copy.end.y += dy
+        if !copy.points.isEmpty {
+            copy.points = copy.points.map { CGPoint(x: $0.x + dx, y: $0.y + dy) }
+        }
+        return copy
+    }
+
+    private func drawSelectionOutline(index: Int, in ctx: CGContext) {
+        guard annotations.indices.contains(index) else { return }
+        let box = boundingBox(of: annotations[index])
+        let scale = max(0.0001, displayScale)
+        let rect = CGRect(
+            x: box.minX * scale,
+            y: box.minY * scale,
+            width: box.width * scale,
+            height: box.height * scale
+        ).insetBy(dx: -4, dy: -4)
+        ctx.saveGState()
+        ctx.setStrokeColor(NSColor.controlAccentColor.cgColor)
+        ctx.setLineWidth(1.5)
+        ctx.setLineDash(phase: 0, lengths: [5, 4])
+        ctx.stroke(rect)
+        ctx.restoreGState()
     }
 
     private func beginText(at imagePoint: CGPoint) {
@@ -995,11 +1189,26 @@ final class AnnotationCanvasView: NSView, NSTextFieldDelegate {
     func undo() {
         guard let previous = undoStack.popLast() else { return }
         annotations = previous
+        selectedIndex = nil
+        moveIndex = nil
+        moveStart = nil
+        moveOriginal = nil
+        moveSnapshot = nil
+        moveChanged = false
         needsDisplay = true
         onChange?()
     }
 
     func deleteLast() {
+        if let index = selectedIndex, annotations.indices.contains(index) {
+            undoStack.append(annotations)
+            annotations.remove(at: index)
+            selectedIndex = nil
+            moveIndex = nil
+            needsDisplay = true
+            onChange?()
+            return
+        }
         guard !annotations.isEmpty else { return }
         undoStack.append(annotations)
         annotations.removeLast()

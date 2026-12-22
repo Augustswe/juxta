@@ -254,26 +254,6 @@ private final class ScreenshotPickerView: NSView {
     private var dragging = false
     private var mouseLocal: NSPoint = .zero
 
-    private static let cameraCursor: NSCursor = {
-        let size = NSSize(width: 28, height: 28)
-        let image = NSImage(size: size, flipped: false) { rect in
-            guard let base = NSImage(systemSymbolName: "camera.fill", accessibilityDescription: nil) else { return false }
-            let configuration = NSImage.SymbolConfiguration(pointSize: 17, weight: .semibold)
-            let black = base.withSymbolConfiguration(configuration.applying(NSImage.SymbolConfiguration(paletteColors: [.black]))) ?? base
-            let white = base.withSymbolConfiguration(configuration.applying(NSImage.SymbolConfiguration(paletteColors: [.white]))) ?? base
-            let symbolSize = white.size
-            let origin = NSPoint(x: (rect.width - symbolSize.width) / 2, y: (rect.height - symbolSize.height) / 2)
-            for dx in [-1.5, 0, 1.5] {
-                for dy in [-1.5, 0, 1.5] where dx != 0 || dy != 0 {
-                    black.draw(at: NSPoint(x: origin.x + dx, y: origin.y + dy), from: .zero, operation: .sourceOver, fraction: 1)
-                }
-            }
-            white.draw(at: origin, from: .zero, operation: .sourceOver, fraction: 1)
-            return true
-        }
-        return NSCursor(image: image, hotSpot: NSPoint(x: 14, y: 12))
-    }()
-
     init(frame: NSRect, targets: [ScreenshotTarget], contentOrigin: CGPoint, shots: [ScreenshotScreenShot]) {
         self.targets = targets
         self.contentOrigin = contentOrigin
@@ -319,13 +299,7 @@ private final class ScreenshotPickerView: NSView {
     }
 
     private func updateCursor() {
-        if dragging {
-            NSCursor.crosshair.set()
-        } else if hovered != nil {
-            Self.cameraCursor.set()
-        } else {
-            NSCursor.crosshair.set()
-        }
+        NSCursor.crosshair.set()
     }
 
     private func target(atCG point: CGPoint) -> ScreenshotTarget? {

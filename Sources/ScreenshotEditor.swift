@@ -208,6 +208,8 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
     private let canvas: AnnotationCanvasView
     private let bar: CompactBarView
     private var keyMonitor: Any?
+    private var magnifyMonitor: Any?
+    private var scrollMonitor: Any?
     private var previousApp: NSRunningApplication?
 
     private let palette: [NSColor] = [
@@ -289,7 +291,7 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
 
         root = OverlayRootView(frame: NSRect(origin: .zero, size: panelFrame.size))
         canvas = AnnotationCanvasView(cgImage: cgImage, frame: canvasFrame)
-        canvas.displayScale = displayScale
+        canvas.configureZoom(baseScale: displayScale)
         bar = CompactBarView(frame: barFrame)
         super.init()
 
@@ -331,10 +333,12 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
     }
 
     func windowWillClose(_ notification: Notification) {
-        if let keyMonitor {
-            NSEvent.removeMonitor(keyMonitor)
-            self.keyMonitor = nil
+        for monitor in [keyMonitor, magnifyMonitor, scrollMonitor].compactMap({ $0 }) {
+            NSEvent.removeMonitor(monitor)
         }
+        keyMonitor = nil
+        magnifyMonitor = nil
+        scrollMonitor = nil
         canvas.cancelText()
         restorePreviousApp()
         onClose?()
@@ -431,6 +435,43 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
             }
         }
         if let monitor { keyMonitor = monitor }
+
+        let magnify = NSEvent.addLocalMonitorForEvents(matching: .magnify) { [weak self] event in
+            MainActor.assumeIsolated {
+                guard let self, event.window === self.panel else { return event }
+                let anchor = self.canvas.convert(event.locationInWindow, from: nil)
+                self.canvas.zoom(by: max(0.5, min(2, 1 + event.magnification)), anchor: anchor)
+                self.showZoomHUD()
+                return nil
+            }
+        }
+        if let magnify { magnifyMonitor = magnify }
+
+        let scroll = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
+            MainActor.assumeIsolated {
+                guard let self, event.window === self.panel else { return event }
+                if event.modifierFlags.contains(.control) {
+                    let rawDelta = event.hasPreciseScrollingDeltas ? event.scrollingDeltaY : event.scrollingDeltaY * 10
+                    let anchor = self.canvas.convert(event.locationInWindow, from: nil)
+                    self.canvas.zoom(by: exp(rawDelta * 0.015), anchor: anchor)
+                    self.showZoomHUD()
+                } else {
+                    self.canvas.pan(by: CGSize(width: event.scrollingDeltaX, height: -event.scrollingDeltaY))
+                }
+                return nil
+            }
+        }
+        if let scroll { scrollMonitor = scroll }
+    }
+
+    private func zoomCanvas(by factor: CGFloat) {
+        let anchor = CGPoint(x: canvas.bounds.midX, y: canvas.bounds.midY)
+        canvas.zoom(by: factor, anchor: anchor)
+        showZoomHUD()
+    }
+
+    private func showZoomHUD() {
+        HUD.shared.show("缩放 \(canvas.zoomPercent)%")
     }
 
     private func handleKey(_ event: NSEvent) -> NSEvent? {
@@ -464,6 +505,16 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
                     return nil
                 }
                 return event
+            case "=", "+":
+                zoomCanvas(by: 1.25)
+                return nil
+            case "-", "_":
+                zoomCanvas(by: 0.8)
+                return nil
+            case "0":
+                canvas.resetZoom()
+                showZoomHUD()
+                return nil
             default:
                 return event
             }
@@ -811,6 +862,8 @@ final class AnnotationCanvasView: NSView, NSTextFieldDelegate {
     var displayScale: CGFloat = 1 {
         didSet { needsDisplay = true }
     }
+    private var baseScale: CGFloat = 1
+    private var imageOrigin: CGPoint = .zero
 
     private var undoStack: [[ScreenshotMarkup.Annotation]] = []
     private var draft: ScreenshotMarkup.Annotation?
@@ -832,6 +885,61 @@ final class AnnotationCanvasView: NSView, NSTextFieldDelegate {
 
     var isEditingText: Bool { activeField != nil }
     var canUndo: Bool { !undoStack.isEmpty }
+    var zoomPercent: Int { Int(((displayScale / max(0.0001, baseScale)) * 100).rounded()) }
+
+    func configureZoom(baseScale: CGFloat) {
+        self.baseScale = max(0.0001, baseScale)
+        displayScale = self.baseScale
+        centerImage()
+    }
+
+    func zoom(by factor: CGFloat, anchor: CGPoint) {
+        guard factor.isFinite, factor > 0 else { return }
+        commitText()
+        let scale = max(0.0001, displayScale)
+        let newScale = min(max(scale * factor, baseScale * 0.2), baseScale * 10)
+        let imageX = (anchor.x - imageOrigin.x) / scale
+        let imageY = (anchor.y - imageOrigin.y) / scale
+        displayScale = newScale
+        imageOrigin = CGPoint(x: anchor.x - imageX * newScale, y: anchor.y - imageY * newScale)
+        clampOrigin()
+        needsDisplay = true
+    }
+
+    func resetZoom() {
+        commitText()
+        displayScale = baseScale
+        centerImage()
+        needsDisplay = true
+    }
+
+    func pan(by delta: CGSize) {
+        imageOrigin.x += delta.width
+        imageOrigin.y += delta.height
+        clampOrigin()
+        needsDisplay = true
+    }
+
+    private func centerImage() {
+        let width = CGFloat(cgImage.width) * displayScale
+        let height = CGFloat(cgImage.height) * displayScale
+        imageOrigin = CGPoint(x: (bounds.width - width) / 2, y: (bounds.height - height) / 2)
+    }
+
+    private func clampOrigin() {
+        let width = CGFloat(cgImage.width) * displayScale
+        let height = CGFloat(cgImage.height) * displayScale
+        if width <= bounds.width {
+            imageOrigin.x = (bounds.width - width) / 2
+        } else {
+            imageOrigin.x = min(0, max(bounds.width - width, imageOrigin.x))
+        }
+        if height <= bounds.height {
+            imageOrigin.y = (bounds.height - height) / 2
+        } else {
+            imageOrigin.y = min(0, max(bounds.height - height, imageOrigin.y))
+        }
+    }
 
     init(cgImage: CGImage, frame: NSRect) {
         self.cgImage = cgImage
@@ -854,9 +962,15 @@ final class AnnotationCanvasView: NSView, NSTextFieldDelegate {
     override func draw(_ dirtyRect: NSRect) {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
         ctx.saveGState()
+        ctx.clip(to: bounds)
+        ctx.translateBy(x: imageOrigin.x, y: imageOrigin.y)
         ctx.interpolationQuality = .high
-        ctx.draw(cgImage, in: bounds)
-        ctx.restoreGState()
+        ctx.draw(cgImage, in: CGRect(
+            x: 0,
+            y: 0,
+            width: CGFloat(cgImage.width) * displayScale,
+            height: CGFloat(cgImage.height) * displayScale
+        ))
         for annotation in annotations {
             ScreenshotMarkup.draw(annotation, in: ctx, scale: displayScale)
         }
@@ -866,12 +980,16 @@ final class AnnotationCanvasView: NSView, NSTextFieldDelegate {
         if let selectedIndex {
             drawSelectionOutline(index: selectedIndex, in: ctx)
         }
+        ctx.restoreGState()
     }
 
     private func imagePoint(for event: NSEvent) -> CGPoint {
         let point = convert(event.locationInWindow, from: nil)
         let scale = max(0.0001, displayScale)
-        return CGPoint(x: point.x / scale, y: point.y / scale)
+        return CGPoint(
+            x: (point.x - imageOrigin.x) / scale,
+            y: (point.y - imageOrigin.y) / scale
+        )
     }
 
     private func clamped(_ point: CGPoint) -> CGPoint {
@@ -1300,8 +1418,8 @@ final class AnnotationCanvasView: NSView, NSTextFieldDelegate {
         commitText()
         textAnchor = imagePoint
         textFontPx = textFieldFontSize / max(0.0001, displayScale)
-        let originX = imagePoint.x * displayScale
-        let originY = imagePoint.y * displayScale
+        let originX = imageOrigin.x + imagePoint.x * displayScale
+        let originY = imageOrigin.y + imagePoint.y * displayScale
         let width = max(90, min(260, bounds.width - originX - 4))
         let height = ceil(textFieldFontSize * 1.5)
         let field = NSTextField(frame: NSRect(x: max(0, originX), y: max(0, originY - 2), width: width, height: height))

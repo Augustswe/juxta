@@ -192,6 +192,7 @@ final class PinManager {
     @discardableResult
     func applyMagnify(at point: NSPoint, factor: CGFloat) -> Bool {
         guard factor.isFinite, abs(factor - 1) > 0.0001 else { return false }
+        if let key = NSApp.keyWindow, key.isVisible, !(key is KeyPanel) { return false }
         guard let pin = pinAcceptingPinch(at: point) else { return false }
         let now = Date()
         if abs(factor - lastMagnifyFactor) < 0.00001, now.timeIntervalSince(lastMagnifyAt) < 0.012 {

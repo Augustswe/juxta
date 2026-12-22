@@ -177,7 +177,7 @@ final class CaptureHub {
                     let item = self.ingestClipboard(policy: .force)
                     if !intoNote {
                         if let item {
-                            ScreenshotEditor.shared.open(cgImage: item.cgImage)
+                            ScreenshotEditor.shared.open(cgImage: item.cgImage, fullScreen: false)
                         } else {
                             HUD.shared.show(self.screenshotHint("已截图"))
                         }
@@ -215,7 +215,7 @@ final class CaptureHub {
             HUD.shared.show("无法读取截图")
             return
         }
-        ScreenshotEditor.shared.open(cgImage: item.cgImage)
+        ScreenshotEditor.shared.open(cgImage: item.cgImage, fullScreen: true)
     }
 
     static func mediaFolder(pictures: Bool) -> URL {

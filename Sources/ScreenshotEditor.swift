@@ -1,14 +1,18 @@
 import AppKit
 import QuartzCore
 
-/// 截图后打开的编辑窗口：框选、箭头、画笔、文字都画在原图的像素坐标上，最后合成整张图片。
+/// 截图完成后把图片直接浮在屏幕上，旁边跟一条小工具栏，直接在图上标注。
 @MainActor
 final class ScreenshotEditor {
     static let shared = ScreenshotEditor()
-    private var controllers: [ScreenshotEditorController] = []
+    private var controllers: [ScreenshotOverlayController] = []
 
-    func open(cgImage: CGImage) {
-        let controller = ScreenshotEditorController(cgImage: cgImage)
+    func open(cgImage: CGImage, fullScreen: Bool = false) {
+        for existing in controllers {
+            existing.close()
+        }
+        controllers.removeAll()
+        let controller = ScreenshotOverlayController(cgImage: cgImage, fullScreen: fullScreen)
         controller.onClose = { [weak self, weak controller] in
             guard let self, let controller else { return }
             self.controllers.removeAll { $0 === controller }
@@ -194,15 +198,17 @@ enum EditorTool: Int, CaseIterable {
 }
 
 @MainActor
-final class ScreenshotEditorController: NSObject, NSWindowDelegate {
+final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
     var onClose: (() -> Void)?
 
     private let cgImage: CGImage
-    private let window: NSWindow
-    private let toolbar: EditorToolbarView
-    private let container: CanvasContainerView
+    private let fullScreen: Bool
+    private let panel: OverlayPanel
+    private let root: OverlayRootView
     private let canvas: AnnotationCanvasView
+    private let bar: CompactBarView
     private var keyMonitor: Any?
+    private var previousApp: NSRunningApplication?
 
     private let palette: [NSColor] = [
         .systemRed, .systemOrange, .systemYellow, .systemGreen,
@@ -212,51 +218,99 @@ final class ScreenshotEditorController: NSObject, NSWindowDelegate {
     private var toolButtons: [EditorIconButton] = []
     private var undoButton: EditorIconButton!
     private var colorWell: NSColorWell!
-    private var savedURL: URL?
 
-    init(cgImage: CGImage) {
+    private static let barSize = NSSize(width: 620, height: 38)
+    private static let barGap: CGFloat = 6
+
+    init(cgImage: CGImage, fullScreen: Bool) {
         self.cgImage = cgImage
-        let pixelSize = NSSize(width: cgImage.width, height: cgImage.height)
+        self.fullScreen = fullScreen
         let screen = ScreenLocator.underMouse() ?? NSScreen.main ?? NSScreen.screens[0]
-        let visible = screen.visibleFrame
-        let toolbarHeight: CGFloat = 54
-        let chromeHeight = toolbarHeight + 1 + 28
-        let maxCanvasWidth = max(320, visible.width - 72)
-        let maxCanvasHeight = max(240, visible.height - chromeHeight - 96)
         let backing = max(1, screen.backingScaleFactor)
-        let fit = min(1 / backing, maxCanvasWidth / pixelSize.width, maxCanvasHeight / pixelSize.height)
-        let shown = NSSize(width: pixelSize.width * fit, height: pixelSize.height * fit)
-        let windowWidth = min(max(820, shown.width + 56), visible.width - 32)
-        let contentHeight = toolbarHeight + 1 + max(shown.height + 56, 200)
-        let contentRect = NSRect(x: 0, y: 0, width: windowWidth, height: contentHeight)
+        let visible = screen.visibleFrame
+        let barSize = Self.barSize
+        let gap = Self.barGap
+        let pixelWidth = max(1, CGFloat(cgImage.width))
+        let pixelHeight = max(1, CGFloat(cgImage.height))
 
-        window = NSWindow(
-            contentRect: contentRect,
-            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+        let panelFrame: NSRect
+        let canvasFrame: NSRect
+        let barFrame: NSRect
+        let displayScale: CGFloat
+        if fullScreen {
+            panelFrame = screen.frame
+            canvasFrame = NSRect(origin: .zero, size: panelFrame.size)
+            barFrame = NSRect(
+                x: ((panelFrame.width - barSize.width) / 2).rounded(),
+                y: 28,
+                width: barSize.width,
+                height: barSize.height
+            )
+            displayScale = min(panelFrame.width / pixelWidth, panelFrame.height / pixelHeight)
+        } else {
+            let maxWidth = max(200, visible.width - 80)
+            let maxHeight = max(160, visible.height - barSize.height - gap - 96)
+            let fit = min(1, maxWidth / (pixelWidth / backing), maxHeight / (pixelHeight / backing))
+            let shown = NSSize(width: (pixelWidth * fit / backing).rounded(), height: (pixelHeight * fit / backing).rounded())
+            let panelWidth = max(shown.width, barSize.width)
+            let panelHeight = shown.height + gap + barSize.height
+            let originX = min(max(visible.minX + 8, visible.midX - panelWidth / 2), visible.maxX - panelWidth - 8)
+            let originY = min(max(visible.minY + 8, visible.midY - panelHeight / 2), visible.maxY - panelHeight - 8)
+            panelFrame = NSRect(x: originX.rounded(), y: originY.rounded(), width: panelWidth, height: panelHeight)
+            canvasFrame = NSRect(
+                x: ((panelWidth - shown.width) / 2).rounded(),
+                y: barSize.height + gap,
+                width: shown.width,
+                height: shown.height
+            )
+            barFrame = NSRect(
+                x: ((panelWidth - barSize.width) / 2).rounded(),
+                y: 0,
+                width: barSize.width,
+                height: barSize.height
+            )
+            displayScale = fit / backing
+        }
+
+        panel = OverlayPanel(
+            contentRect: panelFrame,
+            styleMask: [.borderless],
             backing: .buffered,
             defer: false
         )
-        window.title = "编辑截图"
-        window.isReleasedWhenClosed = false
-        window.tabbingMode = .disallowed
-        window.contentMinSize = NSSize(width: 820, height: toolbarHeight + 1 + 140)
+        panel.level = .statusBar
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = !fullScreen
+        panel.isReleasedWhenClosed = false
+        panel.hidesOnDeactivate = false
+        panel.isMovable = false
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
 
-        toolbar = EditorToolbarView(frame: NSRect(x: 0, y: contentHeight - toolbarHeight, width: windowWidth, height: toolbarHeight))
-        container = CanvasContainerView(frame: NSRect(x: 0, y: 0, width: windowWidth, height: contentHeight - toolbarHeight - 1))
-        canvas = AnnotationCanvasView(cgImage: cgImage, frame: .zero)
+        root = OverlayRootView(frame: NSRect(origin: .zero, size: panelFrame.size))
+        canvas = AnnotationCanvasView(cgImage: cgImage, frame: canvasFrame)
+        canvas.displayScale = displayScale
+        bar = CompactBarView(frame: barFrame)
         super.init()
 
-        window.delegate = self
-        let root = EditorRootView(frame: contentRect)
-        root.toolbar = toolbar
-        root.container = container
-        root.addSubview(container)
-        root.addSubview(toolbar)
-        window.contentView = root
+        previousApp = NSWorkspace.shared.frontmostApplication
+        panel.delegate = self
+        panel.contentView = root
+        root.addSubview(canvas)
+        root.addSubview(bar)
 
-        container.maxScale = 1 / backing
-        container.canvas = canvas
-        container.addSubview(canvas)
+        canvas.wantsLayer = true
+        if fullScreen {
+            canvas.layer?.borderWidth = 0
+        } else {
+            canvas.layer?.borderWidth = 0.5
+            canvas.layer?.borderColor = NSColor.separatorColor.cgColor
+            let shadow = NSShadow()
+            shadow.shadowColor = NSColor.black.withAlphaComponent(0.35)
+            shadow.shadowBlurRadius = 14
+            shadow.shadowOffset = NSSize(width: 0, height: -4)
+            canvas.shadow = shadow
+        }
         canvas.currentColor = ScreenshotMarkup.staticColor(palette[0])
         canvas.onChange = { [weak self] in
             self?.refreshControls()
@@ -264,27 +318,21 @@ final class ScreenshotEditorController: NSObject, NSWindowDelegate {
         canvas.onClose = { [weak self] in
             self?.close()
         }
-        buildToolbar()
-        root.needsLayout = true
-        root.layoutSubtreeIfNeeded()
-
-        let origin = NSPoint(
-            x: visible.midX - windowWidth / 2,
-            y: visible.midY - (contentHeight + 28) / 2
-        )
-        window.setFrameOrigin(NSPoint(x: origin.x.rounded(), y: origin.y.rounded()))
+        buildBar()
+        bar.needsLayout = true
+        bar.layoutSubtreeIfNeeded()
     }
 
     func show() {
         activateApp()
-        window.makeKeyAndOrderFront(nil)
-        window.makeFirstResponder(canvas)
+        panel.makeKeyAndOrderFront(nil)
+        panel.makeFirstResponder(canvas)
         installKeyMonitor()
         refreshControls()
     }
 
     func close() {
-        window.close()
+        panel.close()
     }
 
     func windowDidResignKey(_ notification: Notification) {
@@ -296,11 +344,23 @@ final class ScreenshotEditorController: NSObject, NSWindowDelegate {
             NSEvent.removeMonitor(keyMonitor)
             self.keyMonitor = nil
         }
-        canvas.commitText()
+        canvas.cancelText()
+        restorePreviousApp()
         onClose?()
     }
 
-    private func buildToolbar() {
+    private func restorePreviousApp() {
+        guard let app = previousApp else { return }
+        previousApp = nil
+        guard app.processIdentifier != ProcessInfo.processInfo.processIdentifier, !app.isTerminated else { return }
+        if #available(macOS 14.0, *) {
+            app.activate()
+        } else {
+            app.activate(options: [.activateIgnoringOtherApps])
+        }
+    }
+
+    private func buildBar() {
         for tool in EditorTool.allCases {
             let button = EditorIconButton(symbolName: tool.symbolName, tooltip: tool.title)
             button.tag = tool.rawValue
@@ -308,9 +368,8 @@ final class ScreenshotEditorController: NSObject, NSWindowDelegate {
             button.action = #selector(toolClicked(_:))
             toolButtons.append(button)
         }
-        for (index, color) in palette.enumerated() {
+        for color in palette {
             let swatch = ColorSwatchButton(color: ScreenshotMarkup.staticColor(color), tooltip: "颜色")
-            swatch.tag = index
             swatch.target = self
             swatch.action = #selector(swatchClicked(_:))
             swatches.append(swatch)
@@ -350,7 +409,7 @@ final class ScreenshotEditorController: NSObject, NSWindowDelegate {
         closeButton.target = self
         closeButton.action = #selector(closeClicked)
 
-        toolbar.configure(
+        bar.configure(
             tools: toolButtons,
             swatches: swatches,
             colorWell: colorWell,
@@ -366,7 +425,7 @@ final class ScreenshotEditorController: NSObject, NSWindowDelegate {
     private func installKeyMonitor() {
         let monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             MainActor.assumeIsolated {
-                guard let self, event.window === self.window else { return event }
+                guard let self, event.window === self.panel else { return event }
                 return self.handleKey(event)
             }
         }
@@ -419,7 +478,7 @@ final class ScreenshotEditorController: NSObject, NSWindowDelegate {
     private func select(tool: EditorTool) {
         canvas.commitText()
         canvas.tool = tool
-        window.makeFirstResponder(canvas)
+        panel.makeFirstResponder(canvas)
         refreshControls()
     }
 
@@ -448,7 +507,7 @@ final class ScreenshotEditorController: NSObject, NSWindowDelegate {
 
     @objc private func swatchClicked(_ sender: ColorSwatchButton) {
         setColor(sender.color)
-        window.makeFirstResponder(canvas)
+        panel.makeFirstResponder(canvas)
     }
 
     @objc private func colorWellChanged(_ sender: NSColorWell) {
@@ -459,7 +518,7 @@ final class ScreenshotEditorController: NSObject, NSWindowDelegate {
         let widths: [CGFloat] = [2.5, 4.5, 8]
         let index = max(0, min(widths.count - 1, sender.selectedSegment))
         canvas.currentLineWidth = widths[index]
-        window.makeFirstResponder(canvas)
+        panel.makeFirstResponder(canvas)
     }
 
     @objc private func undoClicked() {
@@ -506,6 +565,7 @@ final class ScreenshotEditorController: NSObject, NSWindowDelegate {
         pasteboard.writeObjects([image])
         _ = rememberEdited(image, title: "编辑后的截图")
         HUD.shared.show("已复制编辑后的图片")
+        close()
     }
 
     private func pinImage() {
@@ -519,6 +579,7 @@ final class ScreenshotEditorController: NSObject, NSWindowDelegate {
         }
         PinManager.shared.pin(item, automatic: false)
         HUD.shared.show("已贴到屏幕上")
+        close()
     }
 
     private func saveImage() {
@@ -533,16 +594,16 @@ final class ScreenshotEditorController: NSObject, NSWindowDelegate {
             return
         }
         let folder = CaptureHub.mediaFolder(pictures: true)
-        let url = savedURL ?? uniqueSaveURL(in: folder)
+        let url = uniqueSaveURL(in: folder)
         do {
             try data.write(to: url)
         } catch {
             HUD.shared.show("无法保存图片")
             return
         }
-        savedURL = url
         _ = rememberEdited(image, title: url.lastPathComponent)
         HUD.shared.show("已保存到「图片/贴图工具」")
+        close()
     }
 
     private func uniqueSaveURL(in folder: URL) -> URL {
@@ -557,40 +618,18 @@ final class ScreenshotEditorController: NSObject, NSWindowDelegate {
     }
 }
 
-private final class EditorRootView: NSView {
-    weak var toolbar: EditorToolbarView?
-    weak var container: CanvasContainerView?
+@MainActor
+private final class OverlayPanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
+}
 
-    override func setFrameSize(_ newSize: NSSize) {
-        super.setFrameSize(newSize)
-        needsLayout = true
-    }
-
-    override func layout() {
-        super.layout()
-        guard let toolbar, let container else { return }
-        let height = toolbar.bounds.height
-        toolbar.frame = NSRect(x: 0, y: bounds.height - height, width: bounds.width, height: height)
-        container.frame = NSRect(x: 0, y: 0, width: bounds.width, height: bounds.height - height - 1)
-        toolbar.needsLayout = true
-        container.needsLayout = true
-        toolbar.layoutSubtreeIfNeeded()
-        container.layoutSubtreeIfNeeded()
-        needsDisplay = true
-    }
-
-    override func draw(_ dirtyRect: NSRect) {
-        super.draw(dirtyRect)
-        NSColor.underPageBackgroundColor.setFill()
-        bounds.fill()
-        NSColor.separatorColor.setFill()
-        let height = toolbar?.bounds.height ?? 54
-        NSRect(x: 0, y: bounds.height - height - 1, width: bounds.width, height: 1).fill()
-    }
+private final class OverlayRootView: NSView {
+    override var isOpaque: Bool { false }
 }
 
 @MainActor
-final class EditorToolbarView: NSVisualEffectView {
+final class CompactBarView: NSVisualEffectView {
     private var tools: [NSView] = []
     private var swatches: [NSView] = []
     private var colorWell: NSColorWell?
@@ -604,10 +643,14 @@ final class EditorToolbarView: NSVisualEffectView {
 
     override init(frame: NSRect) {
         super.init(frame: frame)
-        material = .headerView
-        blendingMode = .withinWindow
+        material = .popover
+        blendingMode = .behindWindow
         state = .active
         wantsLayer = true
+        layer?.cornerRadius = frame.height / 2
+        layer?.masksToBounds = true
+        layer?.borderWidth = 0.5
+        layer?.borderColor = NSColor.labelColor.withAlphaComponent(0.14).cgColor
         for _ in 0..<3 {
             let line = EditorSeparatorLine()
             separators.append(line)
@@ -647,35 +690,35 @@ final class EditorToolbarView: NSVisualEffectView {
 
     override func layout() {
         super.layout()
+        layer?.cornerRadius = bounds.height / 2
         let centerY = bounds.height / 2
-        var x: CGFloat = 14
+        var x: CGFloat = 10
         for button in tools {
-            button.frame = NSRect(x: x, y: centerY - 16, width: 32, height: 32)
-            x += 36
+            button.frame = NSRect(x: x, y: centerY - 14, width: 28, height: 28)
+            x += 30
         }
-        x += 3
-        separators[0].frame = NSRect(x: x, y: 14, width: 1, height: bounds.height - 28)
-        x += 13
+        x += 1
+        separators[0].frame = NSRect(x: x, y: 10, width: 1, height: bounds.height - 20)
+        x += 9
         for swatch in swatches {
-            swatch.frame = NSRect(x: x, y: centerY - 11, width: 22, height: 22)
-            x += 25
+            swatch.frame = NSRect(x: x, y: centerY - 8, width: 16, height: 16)
+            x += 18
         }
         if let colorWell {
-            colorWell.frame = NSRect(x: x + 2, y: centerY - 12, width: 30, height: 24)
-            x += 42
+            colorWell.frame = NSRect(x: x + 2, y: centerY - 10, width: 22, height: 20)
+            x += 28
         }
-        separators[1].frame = NSRect(x: x, y: 14, width: 1, height: bounds.height - 28)
-        x += 13
-        widthControl?.frame = NSRect(x: x, y: centerY - 11, width: 104, height: 22)
+        separators[1].frame = NSRect(x: x, y: 10, width: 1, height: bounds.height - 20)
+        x += 9
+        widthControl?.frame = NSRect(x: x, y: centerY - 10, width: 86, height: 20)
 
-        var right = bounds.width - 14
+        var right = bounds.width - 10
         for button in [closeButton, saveButton, pinButton, copyButton].compactMap({ $0 }) {
-            button.frame = NSRect(x: right - 32, y: centerY - 16, width: 32, height: 32)
-            right -= 36
+            button.frame = NSRect(x: right - 28, y: centerY - 14, width: 28, height: 28)
+            right -= 30
         }
-        right -= 4
-        undoButton?.frame = NSRect(x: right - 32, y: centerY - 16, width: 32, height: 32)
-        separators[2].frame = NSRect(x: right - 44, y: 14, width: 1, height: bounds.height - 28)
+        undoButton?.frame = NSRect(x: right - 28, y: centerY - 14, width: 28, height: 28)
+        separators[2].frame = NSRect(x: right - 8, y: 10, width: 1, height: bounds.height - 20)
     }
 }
 
@@ -683,42 +726,6 @@ private final class EditorSeparatorLine: NSView {
     override func draw(_ dirtyRect: NSRect) {
         NSColor.separatorColor.setFill()
         bounds.fill()
-    }
-}
-
-private final class CanvasContainerView: NSView {
-    weak var canvas: AnnotationCanvasView?
-    var maxScale: CGFloat = 1
-
-    override var isOpaque: Bool { true }
-
-    override func setFrameSize(_ newSize: NSSize) {
-        super.setFrameSize(newSize)
-        needsLayout = true
-    }
-
-    override func layout() {
-        super.layout()
-        guard let canvas else { return }
-        let padding: CGFloat = 24
-        let availableWidth = max(1, bounds.width - padding * 2)
-        let availableHeight = max(1, bounds.height - padding * 2)
-        let pixelWidth = CGFloat(canvas.cgImage.width)
-        let pixelHeight = CGFloat(canvas.cgImage.height)
-        let scale = min(availableWidth / pixelWidth, availableHeight / pixelHeight, maxScale)
-        let size = NSSize(width: pixelWidth * scale, height: pixelHeight * scale)
-        canvas.frame = NSRect(
-            x: ((bounds.width - size.width) / 2).rounded(),
-            y: ((bounds.height - size.height) / 2).rounded(),
-            width: size.width,
-            height: size.height
-        )
-        canvas.displayScale = scale
-    }
-
-    override func draw(_ dirtyRect: NSRect) {
-        NSColor.underPageBackgroundColor.setFill()
-        dirtyRect.fill()
     }
 }
 
@@ -753,8 +760,6 @@ final class AnnotationCanvasView: NSView, NSTextFieldDelegate {
         self.cgImage = cgImage
         super.init(frame: frame)
         wantsLayer = true
-        layer?.borderWidth = 0.5
-        layer?.borderColor = NSColor.separatorColor.cgColor
     }
 
     required init?(coder: NSCoder) {
@@ -1035,10 +1040,10 @@ final class EditorIconButton: NSButton {
     override func draw(_ dirtyRect: NSRect) {
         if selected {
             NSColor.controlAccentColor.withAlphaComponent(0.18).setFill()
-            NSBezierPath(roundedRect: bounds.insetBy(dx: 1, dy: 1), xRadius: 8, yRadius: 8).fill()
+            NSBezierPath(roundedRect: bounds.insetBy(dx: 1, dy: 1), xRadius: 6, yRadius: 6).fill()
         } else if hovering || isHighlighted {
             NSColor.labelColor.withAlphaComponent(0.10).setFill()
-            NSBezierPath(roundedRect: bounds.insetBy(dx: 1, dy: 1), xRadius: 8, yRadius: 8).fill()
+            NSBezierPath(roundedRect: bounds.insetBy(dx: 1, dy: 1), xRadius: 6, yRadius: 6).fill()
         }
         guard let base = NSImage(systemSymbolName: symbolName, accessibilityDescription: tooltipText) else { return }
         let tint: NSColor
@@ -1051,7 +1056,7 @@ final class EditorIconButton: NSButton {
         } else {
             tint = .labelColor
         }
-        let configuration = NSImage.SymbolConfiguration(pointSize: 15, weight: .medium)
+        let configuration = NSImage.SymbolConfiguration(pointSize: 14, weight: .medium)
             .applying(NSImage.SymbolConfiguration(paletteColors: [tint]))
         let image = base.withSymbolConfiguration(configuration) ?? base
         let size = image.size
@@ -1105,11 +1110,12 @@ final class ColorSwatchButton: NSButton {
 
     override func draw(_ dirtyRect: NSRect) {
         let center = NSPoint(x: bounds.midX, y: bounds.midY)
-        let radius: CGFloat = 8
+        let radius = max(4, min(bounds.width, bounds.height) / 2 - 3)
         if selected || hovering {
-            let ring = NSBezierPath(ovalIn: NSRect(x: center.x - radius - 3, y: center.y - radius - 3, width: (radius + 3) * 2, height: (radius + 3) * 2))
+            let ringRadius = radius + 2
+            let ring = NSBezierPath(ovalIn: NSRect(x: center.x - ringRadius, y: center.y - ringRadius, width: ringRadius * 2, height: ringRadius * 2))
             (selected ? NSColor.controlAccentColor : NSColor.labelColor.withAlphaComponent(0.22)).setStroke()
-            ring.lineWidth = selected ? 2 : 1.2
+            ring.lineWidth = selected ? 1.6 : 1
             ring.stroke()
         }
         let circle = NSBezierPath(ovalIn: NSRect(x: center.x - radius, y: center.y - radius, width: radius * 2, height: radius * 2))

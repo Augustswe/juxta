@@ -1024,9 +1024,8 @@ final class AnnotationCanvasView: NSView, NSTextFieldDelegate {
     var isEditingText: Bool { activeField != nil }
     var hasEditableText: Bool {
         if activeField != nil { return true }
-        return selectedIndex >= 0
-            && annotations.indices.contains(selectedIndex)
-            && annotations[selectedIndex].kind == .text
+        guard let index = selectedIndex, annotations.indices.contains(index) else { return false }
+        return annotations[index].kind == .text
     }
     var canUndo: Bool { !undoStack.isEmpty }
     var zoomPercent: Int { Int(((displayScale / max(0.0001, baseScale)) * 100).rounded()) }

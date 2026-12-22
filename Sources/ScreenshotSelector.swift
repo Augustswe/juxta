@@ -1,4 +1,5 @@
 import AppKit
+import ApplicationServices
 import ScreenCaptureKit
 
 struct ScreenshotScreenShot {
@@ -7,15 +8,25 @@ struct ScreenshotScreenShot {
     let image: CGImage
 }
 
+struct ScreenshotTarget {
+    let window: SCWindow
+    let windowFrame: CGRect
+    let hitFrame: CGRect
+    let windowTitle: String
+    let regionTitle: String?
+}
+
 /// 截图选择界面：鼠标移到窗口上会高亮，单击直接截这个窗口；按住拖动则框选区域；Esc 或右键取消。
+/// 浏览器窗口会拆成标签栏、地址栏、书签栏、信息栏、网页内容等区域，悬停哪块截哪块，按住 ⌥ 截整个窗口。
 @MainActor
 final class ScreenshotSelector: NSObject {
     enum Result {
-        case window(SCWindow, String)
+        case window(SCWindow, String, CGRect?)
         case region(CGImage)
     }
 
     private static var active: ScreenshotSelector?
+    private static var promptedBrowserAccessibility = false
 
     private var panel: ScreenshotPickerPanel?
     private var keyMonitor: Any?
@@ -42,6 +53,36 @@ final class ScreenshotSelector: NSObject {
             let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
             guard ScreenshotSelector.active === self else { return }
             let candidates = content.map { ScreenRecorder.windowCandidates(in: $0) } ?? []
+            if !AXIsProcessTrusted(), !ScreenshotSelector.promptedBrowserAccessibility,
+               candidates.contains(where: { candidate in
+                   guard let bundle = candidate.window.owningApplication?.bundleIdentifier else { return false }
+                   return BrowserRegionDetector.isBrowserBundle(bundle)
+               }) {
+                ScreenshotSelector.promptedBrowserAccessibility = true
+                FocusContext.requestAccessibilityPrompt()
+            }
+            var targets: [ScreenshotTarget] = []
+            for candidate in candidates {
+                if let regions = BrowserRegionDetector.regions(for: candidate.window), !regions.isEmpty {
+                    for region in regions {
+                        targets.append(ScreenshotTarget(
+                            window: candidate.window,
+                            windowFrame: candidate.frame,
+                            hitFrame: region.frame,
+                            windowTitle: candidate.title,
+                            regionTitle: region.title
+                        ))
+                    }
+                }
+                targets.append(ScreenshotTarget(
+                    window: candidate.window,
+                    windowFrame: candidate.frame,
+                    hitFrame: candidate.frame,
+                    windowTitle: candidate.title,
+                    regionTitle: nil
+                ))
+            }
+            guard ScreenshotSelector.active === self else { return }
             var shots: [ScreenshotScreenShot] = []
             for screen in NSScreen.screens {
                 guard let displayID = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID,
@@ -53,11 +94,11 @@ final class ScreenshotSelector: NSObject {
                 ))
             }
             guard ScreenshotSelector.active === self, self.completion != nil, self.panel == nil else { return }
-            self.show(candidates: candidates, shots: shots)
+            self.show(targets: targets, shots: shots)
         }
     }
 
-    private func show(candidates: [RecordingWindowSelector.Candidate], shots: [ScreenshotScreenShot]) {
+    private func show(targets: [ScreenshotTarget], shots: [ScreenshotScreenShot]) {
         let cgBounds = NSScreen.screens.reduce(CGRect.null) { $0.union(ScreenGeometry.cgRect(fromAppKit: $1.frame)) }
         let frame = ScreenGeometry.appKitRect(fromCG: cgBounds)
 
@@ -79,7 +120,7 @@ final class ScreenshotSelector: NSObject {
 
         let view = ScreenshotPickerView(
             frame: NSRect(origin: .zero, size: frame.size),
-            candidates: candidates,
+            targets: targets,
             contentOrigin: cgBounds.origin,
             shots: shots
         )
@@ -118,8 +159,8 @@ final class ScreenshotSelector: NSObject {
         callback?(result)
     }
 
-    /// 按窗口自身清晰度抓取这个窗口，不受被别的窗口遮挡影响。
-    static func captureWindow(_ window: SCWindow) async -> CGImage? {
+    /// 按窗口自身清晰度抓取这个窗口，不受被别的窗口遮挡影响。crop 是窗口本地坐标（左上角原点，单位点）。
+    static func captureWindow(_ window: SCWindow, crop: CGRect? = nil) async -> CGImage? {
         if #available(macOS 14.0, *) {
             let scale = windowScale(for: window)
             let width = max(2, Int((window.frame.width * scale).rounded()) & ~1)
@@ -132,10 +173,26 @@ final class ScreenshotSelector: NSObject {
             configuration.queueDepth = 1
             let filter = SCContentFilter(desktopIndependentWindow: window)
             if let image = try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration) {
-                return image
+                return croppingWindow(image, windowFrame: window.frame, localCrop: crop)
             }
         }
-        return captureWindowFromScreen(window)
+        guard let full = captureWindowFromScreen(window) else { return nil }
+        return croppingWindow(full, windowFrame: window.frame, localCrop: crop)
+    }
+
+    private static func croppingWindow(_ image: CGImage, windowFrame: CGRect, localCrop: CGRect?) -> CGImage? {
+        guard let localCrop else { return image }
+        guard windowFrame.width > 0, windowFrame.height > 0 else { return image }
+        let scaleX = CGFloat(image.width) / windowFrame.width
+        let scaleY = CGFloat(image.height) / windowFrame.height
+        let pixels = CGRect(
+            x: localCrop.minX * scaleX,
+            y: localCrop.minY * scaleY,
+            width: localCrop.width * scaleX,
+            height: localCrop.height * scaleY
+        ).integral.intersection(CGRect(x: 0, y: 0, width: CGFloat(image.width), height: CGFloat(image.height)))
+        guard pixels.width >= 1, pixels.height >= 1 else { return image }
+        return image.cropping(to: pixels) ?? image
     }
 
     private static func windowScale(for window: SCWindow) -> CGFloat {
@@ -187,10 +244,10 @@ private final class ScreenshotPickerView: NSView {
     var onPick: ((ScreenshotSelector.Result) -> Void)?
     var onCancel: (() -> Void)?
 
-    private let candidates: [RecordingWindowSelector.Candidate]
+    private let targets: [ScreenshotTarget]
     private let contentOrigin: CGPoint
     private let shots: [ScreenshotScreenShot]
-    private var hovered: RecordingWindowSelector.Candidate?
+    private var hovered: ScreenshotTarget?
     private var trackingAreaRef: NSTrackingArea?
     private var anchorLocal: NSPoint?
     private var dragRect: NSRect?
@@ -217,8 +274,8 @@ private final class ScreenshotPickerView: NSView {
         return NSCursor(image: image, hotSpot: NSPoint(x: 14, y: 12))
     }()
 
-    init(frame: NSRect, candidates: [RecordingWindowSelector.Candidate], contentOrigin: CGPoint, shots: [ScreenshotScreenShot]) {
-        self.candidates = candidates
+    init(frame: NSRect, targets: [ScreenshotTarget], contentOrigin: CGPoint, shots: [ScreenshotScreenShot]) {
+        self.targets = targets
         self.contentOrigin = contentOrigin
         self.shots = shots
         super.init(frame: frame)
@@ -252,9 +309,13 @@ private final class ScreenshotPickerView: NSView {
     func refreshHover() {
         let cg = ScreenGeometry.cgPoint(fromAppKit: NSEvent.mouseLocation)
         mouseLocal = NSPoint(x: cg.x - contentOrigin.x, y: cg.y - contentOrigin.y)
-        hovered = candidate(atCG: cg)
+        hovered = target(atCG: cg)
         updateCursor()
         needsDisplay = true
+    }
+
+    private var optionHeld: Bool {
+        NSEvent.modifierFlags.contains(.option)
     }
 
     private func updateCursor() {
@@ -267,13 +328,20 @@ private final class ScreenshotPickerView: NSView {
         }
     }
 
-    private func candidate(atCG point: CGPoint) -> RecordingWindowSelector.Candidate? {
-        candidates.first { $0.frame.contains(point) }
+    private func target(atCG point: CGPoint) -> ScreenshotTarget? {
+        targets.first { $0.hitFrame.contains(point) }
     }
 
-    private func candidate(at event: NSEvent) -> RecordingWindowSelector.Candidate? {
+    private func target(at event: NSEvent) -> ScreenshotTarget? {
         let local = convert(event.locationInWindow, from: nil)
-        return candidate(atCG: CGPoint(x: local.x + contentOrigin.x, y: local.y + contentOrigin.y))
+        return target(atCG: CGPoint(x: local.x + contentOrigin.x, y: local.y + contentOrigin.y))
+    }
+
+    private func highlightFrame(for target: ScreenshotTarget) -> CGRect {
+        if optionHeld, target.regionTitle != nil {
+            return target.windowFrame
+        }
+        return target.hitFrame
     }
 
     private func viewRect(for cgRect: CGRect) -> NSRect {
@@ -353,7 +421,7 @@ private final class ScreenshotPickerView: NSView {
         }
 
         if let hovered {
-            let rect = viewRect(for: hovered.frame)
+            let rect = viewRect(for: highlightFrame(for: hovered))
             if !rect.isEmpty {
                 context.saveGState()
                 context.setBlendMode(.clear)
@@ -370,7 +438,18 @@ private final class ScreenshotPickerView: NSView {
     }
 
     private func drawHint(in context: CGContext) {
-        let hint = hovered != nil ? "单击截窗口，拖动框选区域" : "拖动框选区域，Esc 取消"
+        let hint: String
+        if let hovered {
+            if optionHeld, hovered.regionTitle != nil {
+                hint = "单击截取整个窗口，拖动框选"
+            } else if let region = hovered.regionTitle {
+                hint = "单击截取\(region)，拖动框选 · ⌥ 截整窗"
+            } else {
+                hint = "单击截窗口，拖动框选区域"
+            }
+        } else {
+            hint = "拖动框选区域，Esc 取消"
+        }
         let attributes: [NSAttributedString.Key: Any] = [
             .font: NSFont.systemFont(ofSize: 12, weight: .medium),
             .foregroundColor: NSColor.white,
@@ -393,9 +472,12 @@ private final class ScreenshotPickerView: NSView {
     override func mouseMoved(with event: NSEvent) {
         guard anchorLocal == nil else { return }
         mouseLocal = convert(event.locationInWindow, from: nil)
-        let next = candidate(at: event)
-        hovered = next
+        hovered = target(at: event)
         updateCursor()
+        needsDisplay = true
+    }
+
+    override func flagsChanged(with event: NSEvent) {
         needsDisplay = true
     }
 
@@ -459,10 +541,24 @@ private final class ScreenshotPickerView: NSView {
             }
             return
         }
-        if let target = candidate(at: event) {
-            onPick?(.window(target.window, target.title))
-        } else {
+        guard let target = target(at: event) else {
             onCancel?()
+            return
+        }
+        if optionHeld, target.regionTitle != nil {
+            onPick?(.window(target.window, target.windowTitle, nil))
+            return
+        }
+        if let region = target.regionTitle {
+            let crop = CGRect(
+                x: target.hitFrame.minX - target.windowFrame.minX,
+                y: target.hitFrame.minY - target.windowFrame.minY,
+                width: target.hitFrame.width,
+                height: target.hitFrame.height
+            )
+            onPick?(.window(target.window, "\(target.windowTitle) · \(region)", crop))
+        } else {
+            onPick?(.window(target.window, target.windowTitle, nil))
         }
     }
 

@@ -141,10 +141,10 @@ final class CaptureHub {
             switch result {
             case .region(let image):
                 self.finishScreenshot(cgImage: image, title: "截图", intoNote: intoNote)
-            case .window(let window, let title):
+            case .window(let window, let title, let crop):
                 Task { @MainActor [weak self] in
                     guard let self else { return }
-                    if let image = await ScreenshotSelector.captureWindow(window) {
+                    if let image = await ScreenshotSelector.captureWindow(window, crop: crop) {
                         self.finishScreenshot(cgImage: image, title: title, intoNote: intoNote)
                     } else {
                         HUD.shared.show("无法截取这个窗口")

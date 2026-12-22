@@ -474,7 +474,7 @@ final class NoteWindowController: NSObject, NSWindowDelegate, NSToolbarDelegate,
         case ToolbarID.image:
             return button(itemIdentifier, "photo", "插入图片文件", #selector(insertImageAction))
         case ToolbarID.capture:
-            return button(itemIdentifier, "camera.viewfinder", "框选截图，放进速记", #selector(captureAction))
+            return button(itemIdentifier, "camera.viewfinder", "截图（点窗口或框选），放进速记", #selector(captureAction))
         case ToolbarID.collect:
             let control = toggleButton("doc.on.clipboard", #selector(collectAction))
             collectButton = control

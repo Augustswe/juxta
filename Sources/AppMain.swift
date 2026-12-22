@@ -208,7 +208,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let note = NSMenu(title: "速记")
         note.addItem(entry("写字", #selector(NoteWindow.noteAddText(_:)), "\r", [.command]))
         note.addItem(entry("插入图片…", #selector(NoteWindow.noteInsertImage(_:)), "i", [.command, .shift]))
-        note.addItem(entry("框选截图放进速记", #selector(NoteWindow.noteCapture(_:)), "s", [.command, .shift]))
+        note.addItem(entry("截图放进速记", #selector(NoteWindow.noteCapture(_:)), "s", [.command, .shift]))
         note.addItem(.separator())
         note.addItem(entry("AI 整理…", #selector(NoteWindow.noteOrganize(_:)), "e"))
         addSubmenu(note, title: "速记", to: main)
@@ -232,7 +232,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func rebuildMenu() {
         menu.removeAllItems()
         add(labeled("贴上最近的图片", .pin), action: #selector(pinLatest))
-        add(labeled("框选截图", .capture), action: #selector(capture))
+        add(labeled("截图", .capture), action: #selector(capture))
         add(labeled("截取整个屏幕", .captureScreen), action: #selector(captureScreen))
         let recordTitle = ScreenRecorder.shared.isRecording ? "停止录制屏幕" : "开始录制…"
         add(labeled(recordTitle, .record), action: #selector(toggleRecording))
@@ -463,7 +463,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         alert.informativeText = """
         菜单栏右上角的图钉就是它。截图之后，可以把图片浮在任何窗口上对照。
 
-        1. 用任意方式截图。复制到剪贴板的、以及系统截图文件夹里的新图，都会被记住。也可以按 \(key(capture, "菜单里的框选")) 自己框选，框选时按空格可改为截整个窗口。按 \(key(full, "截取整个屏幕")) 会截下鼠标所在的整块屏幕。自己截的图不会直接贴上，而是留在屏幕上，底下跟一条小工具栏，可以直接在图上框选、画椭圆和箭头、涂画、写入文字，选择颜色和粗细，撤销后复制、贴上或保存。复制完想贴的时候再按 \(key(pin, "贴上最近的图片"))。
+        1. 用任意方式截图。复制到剪贴板的、以及系统截图文件夹里的新图，都会被记住。也可以按 \(key(capture, "菜单里的截图"))：鼠标移到哪个窗口就高亮哪个，单击直接截这个窗口；按住拖动则框选一块区域；按 Esc 或右键取消。按 \(key(full, "截取整个屏幕")) 会截下鼠标所在的整块屏幕。自己截的图不会直接贴上，而是留在屏幕上，底下跟一条小工具栏，可以直接在图上框选、画椭圆和箭头、涂画、写入文字，选择颜色和粗细，撤销后复制、贴上或保存。复制完想贴的时候再按 \(key(pin, "贴上最近的图片"))。
         按 \(key(record, "开始录制")) 可以选录整块屏幕、某个窗口或框选一块区域，按 Esc、再按一次快捷键，或点菜单栏上的「停止」结束。选窗口时像系统自带截图一样，鼠标移到哪个窗口就高亮哪个，单击即可开始录制。录制时打开的速记画板会一起录进视频。视频在「影片/贴图工具」，不含麦克风。
         2. 按 \(key(pin, "贴上最近的图片")) 把最近一张图贴到屏幕上。如果光标在输入框里，图片会贴进这个输入框；否则贴到鼠标所在的窗口上，一直浮在上面。
         3. 拖动移动。鼠标按住 Control 再滚动滚轮来缩放，触控板用两指捏合。点一下图片后，方向键按 1 个屏幕像素微调，按住 Shift 是 10 像素。再按 Esc 关闭这张贴图。

@@ -1,0 +1,459 @@
+import AppKit
+import ScreenCaptureKit
+
+struct ScreenshotScreenShot {
+    let frame: CGRect
+    let scale: CGFloat
+    let image: CGImage
+}
+
+/// 截图选择界面：鼠标移到窗口上会高亮，单击直接截这个窗口；按住拖动则框选区域；Esc 或右键取消。
+@MainActor
+final class ScreenshotSelector: NSObject {
+    enum Result {
+        case window(SCWindow, String)
+        case region(CGImage)
+    }
+
+    private static var active: ScreenshotSelector?
+
+    private var panel: ScreenshotPickerPanel?
+    private var keyMonitor: Any?
+    private var completion: (@MainActor (Result?) -> Void)?
+
+    static func begin(completion: @escaping @MainActor (Result?) -> Void) {
+        active?.finish(nil)
+        let selector = ScreenshotSelector()
+        active = selector
+        selector.prepare(completion: completion)
+    }
+
+    @discardableResult
+    static func cancelActive() -> Bool {
+        guard let active else { return false }
+        active.finish(nil)
+        return true
+    }
+
+    private func prepare(completion: @escaping @MainActor (Result?) -> Void) {
+        self.completion = completion
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            guard ScreenshotSelector.active === self else { return }
+            let candidates = content.map { ScreenRecorder.windowCandidates(in: $0) } ?? []
+            var shots: [ScreenshotScreenShot] = []
+            for screen in NSScreen.screens {
+                guard let displayID = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID,
+                      let image = CGDisplayCreateImage(displayID) else { continue }
+                shots.append(ScreenshotScreenShot(
+                    frame: ScreenGeometry.cgRect(fromAppKit: screen.frame),
+                    scale: max(1, screen.backingScaleFactor),
+                    image: image
+                ))
+            }
+            guard ScreenshotSelector.active === self, self.completion != nil, self.panel == nil else { return }
+            self.show(candidates: candidates, shots: shots)
+        }
+    }
+
+    private func show(candidates: [RecordingWindowSelector.Candidate], shots: [ScreenshotScreenShot]) {
+        let cgBounds = NSScreen.screens.reduce(CGRect.null) { $0.union(ScreenGeometry.cgRect(fromAppKit: $1.frame)) }
+        let frame = ScreenGeometry.appKitRect(fromCG: cgBounds)
+
+        let panel = ScreenshotPickerPanel(
+            contentRect: frame,
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        panel.level = .screenSaver
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = false
+        panel.ignoresMouseEvents = false
+        panel.acceptsMouseMovedEvents = true
+        panel.hidesOnDeactivate = false
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+        panel.isReleasedWhenClosed = false
+
+        let view = ScreenshotPickerView(
+            frame: NSRect(origin: .zero, size: frame.size),
+            candidates: candidates,
+            contentOrigin: cgBounds.origin,
+            shots: shots
+        )
+        view.onPick = { [weak self] result in self?.finish(result) }
+        view.onCancel = { [weak self] in self?.finish(nil) }
+        panel.contentView = view
+        self.panel = panel
+
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            if event.keyCode == 53 {
+                MainActor.assumeIsolated { self?.finish(nil) }
+                return nil
+            }
+            return event
+        }
+
+        activateApp()
+        panel.makeKeyAndOrderFront(nil)
+        panel.makeFirstResponder(view)
+        view.refreshHover()
+    }
+
+    private func finish(_ result: Result?) {
+        let callback = completion
+        completion = nil
+        if let keyMonitor {
+            NSEvent.removeMonitor(keyMonitor)
+            self.keyMonitor = nil
+        }
+        panel?.orderOut(nil)
+        panel?.close()
+        panel = nil
+        if ScreenshotSelector.active === self {
+            ScreenshotSelector.active = nil
+        }
+        callback?(result)
+    }
+
+    /// 按窗口自身清晰度抓取这个窗口，不受被别的窗口遮挡影响。
+    static func captureWindow(_ window: SCWindow) async -> CGImage? {
+        if #available(macOS 14.0, *) {
+            let scale = windowScale(for: window)
+            let width = max(2, Int((window.frame.width * scale).rounded()) & ~1)
+            let height = max(2, Int((window.frame.height * scale).rounded()) & ~1)
+            let configuration = SCStreamConfiguration()
+            configuration.width = width
+            configuration.height = height
+            configuration.pixelFormat = kCVPixelFormatType_32BGRA
+            configuration.showsCursor = false
+            configuration.queueDepth = 1
+            let filter = SCContentFilter(desktopIndependentWindow: window)
+            if let image = try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration) {
+                return image
+            }
+        }
+        return captureWindowFromScreen(window)
+    }
+
+    private static func windowScale(for window: SCWindow) -> CGFloat {
+        var best: (scale: CGFloat, area: CGFloat)?
+        for screen in NSScreen.screens {
+            let overlap = ScreenGeometry.cgRect(fromAppKit: screen.frame).intersection(window.frame)
+            guard !overlap.isNull, overlap.width > 0, overlap.height > 0 else { continue }
+            let area = overlap.width * overlap.height
+            if best == nil || area > best!.area {
+                best = (screen.backingScaleFactor, area)
+            }
+        }
+        return best?.scale ?? NSScreen.main?.backingScaleFactor ?? 1
+    }
+
+    private static func captureWindowFromScreen(_ window: SCWindow) -> CGImage? {
+        guard let screen = NSScreen.screens.max(by: { a, b in
+            ScreenGeometry.cgRect(fromAppKit: a.frame).intersection(window.frame).width
+                < ScreenGeometry.cgRect(fromAppKit: b.frame).intersection(window.frame).width
+        }) else { return nil }
+        guard let displayID = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID,
+              let full = CGDisplayCreateImage(displayID) else { return nil }
+        let screenCG = ScreenGeometry.cgRect(fromAppKit: screen.frame)
+        let scale = max(1, screen.backingScaleFactor)
+        let local = CGRect(
+            x: window.frame.minX - screenCG.minX,
+            y: window.frame.minY - screenCG.minY,
+            width: window.frame.width,
+            height: window.frame.height
+        )
+        let pixels = CGRect(
+            x: local.minX * scale,
+            y: local.minY * scale,
+            width: local.width * scale,
+            height: local.height * scale
+        ).integral.intersection(CGRect(x: 0, y: 0, width: CGFloat(full.width), height: CGFloat(full.height)))
+        guard !pixels.isEmpty else { return nil }
+        return full.cropping(to: pixels)
+    }
+}
+
+private final class ScreenshotPickerPanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
+}
+
+@MainActor
+private final class ScreenshotPickerView: NSView {
+    var onPick: ((ScreenshotSelector.Result) -> Void)?
+    var onCancel: (() -> Void)?
+
+    private let candidates: [RecordingWindowSelector.Candidate]
+    private let contentOrigin: CGPoint
+    private let shots: [ScreenshotScreenShot]
+    private var hovered: RecordingWindowSelector.Candidate?
+    private var trackingAreaRef: NSTrackingArea?
+    private var anchorLocal: NSPoint?
+    private var dragRect: NSRect?
+    private var dragging = false
+
+    private static let cameraCursor: NSCursor = {
+        let size = NSSize(width: 28, height: 28)
+        let image = NSImage(size: size, flipped: false) { rect in
+            guard let base = NSImage(systemSymbolName: "camera.fill", accessibilityDescription: nil) else { return false }
+            let configuration = NSImage.SymbolConfiguration(pointSize: 17, weight: .semibold)
+            let black = base.withSymbolConfiguration(configuration.applying(NSImage.SymbolConfiguration(paletteColors: [.black]))) ?? base
+            let white = base.withSymbolConfiguration(configuration.applying(NSImage.SymbolConfiguration(paletteColors: [.white]))) ?? base
+            let symbolSize = white.size
+            let origin = NSPoint(x: (rect.width - symbolSize.width) / 2, y: (rect.height - symbolSize.height) / 2)
+            for dx in [-1.5, 0, 1.5] {
+                for dy in [-1.5, 0, 1.5] where dx != 0 || dy != 0 {
+                    black.draw(at: NSPoint(x: origin.x + dx, y: origin.y + dy), from: .zero, operation: .sourceOver, fraction: 1)
+                }
+            }
+            white.draw(at: origin, from: .zero, operation: .sourceOver, fraction: 1)
+            return true
+        }
+        return NSCursor(image: image, hotSpot: NSPoint(x: 14, y: 12))
+    }()
+
+    init(frame: NSRect, candidates: [RecordingWindowSelector.Candidate], contentOrigin: CGPoint, shots: [ScreenshotScreenShot]) {
+        self.candidates = candidates
+        self.contentOrigin = contentOrigin
+        self.shots = shots
+        super.init(frame: frame)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override var isFlipped: Bool { true }
+    override var acceptsFirstResponder: Bool { true }
+    override var isOpaque: Bool { false }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let trackingAreaRef { removeTrackingArea(trackingAreaRef) }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseMoved, .mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingAreaRef = area
+    }
+
+    override func resetCursorRects() {
+        addCursorRect(bounds, cursor: .crosshair)
+    }
+
+    func refreshHover() {
+        hovered = candidate(atCG: ScreenGeometry.cgPoint(fromAppKit: NSEvent.mouseLocation))
+        updateCursor()
+        needsDisplay = true
+    }
+
+    private func updateCursor() {
+        if dragging {
+            NSCursor.crosshair.set()
+        } else if hovered != nil {
+            Self.cameraCursor.set()
+        } else {
+            NSCursor.crosshair.set()
+        }
+    }
+
+    private func candidate(atCG point: CGPoint) -> RecordingWindowSelector.Candidate? {
+        candidates.first { $0.frame.contains(point) }
+    }
+
+    private func candidate(at event: NSEvent) -> RecordingWindowSelector.Candidate? {
+        let local = convert(event.locationInWindow, from: nil)
+        return candidate(atCG: CGPoint(x: local.x + contentOrigin.x, y: local.y + contentOrigin.y))
+    }
+
+    private func viewRect(for cgRect: CGRect) -> NSRect {
+        NSRect(
+            x: cgRect.minX - contentOrigin.x,
+            y: cgRect.minY - contentOrigin.y,
+            width: cgRect.width,
+            height: cgRect.height
+        ).integral
+    }
+
+    private func shot(at localRect: NSRect) -> ScreenshotScreenShot? {
+        let center = CGPoint(
+            x: localRect.midX + contentOrigin.x,
+            y: localRect.midY + contentOrigin.y
+        )
+        if let match = shots.first(where: { $0.frame.contains(center) }) {
+            return match
+        }
+        return shots.max { a, b in
+            a.frame.intersection(localRect.offsetBy(dx: contentOrigin.x, dy: contentOrigin.y)).size.areaValue
+                < b.frame.intersection(localRect.offsetBy(dx: contentOrigin.x, dy: contentOrigin.y)).size.areaValue
+        }
+    }
+
+    private func cropRegion(localRect: NSRect) -> CGImage? {
+        guard let shot = shot(at: localRect) else { return nil }
+        let globalX = localRect.minX + contentOrigin.x
+        let globalY = localRect.minY + contentOrigin.y
+        let localX = globalX - shot.frame.minX
+        let localY = globalY - shot.frame.minY
+        let pixels = CGRect(
+            x: (localX * shot.scale).rounded(),
+            y: (localY * shot.scale).rounded(),
+            width: (localRect.width * shot.scale).rounded(),
+            height: (localRect.height * shot.scale).rounded()
+        ).intersection(CGRect(x: 0, y: 0, width: CGFloat(shot.image.width), height: CGFloat(shot.image.height)))
+        guard pixels.width >= 1, pixels.height >= 1 else { return nil }
+        return shot.image.cropping(to: pixels)
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let context = NSGraphicsContext.current?.cgContext else { return }
+        context.setFillColor(NSColor.black.withAlphaComponent(0.18).cgColor)
+        context.fill(bounds)
+
+        if dragging, let rect = dragRect {
+            let selection = rect.intersection(bounds)
+            guard selection.width > 1, selection.height > 1 else { return }
+            context.saveGState()
+            context.setBlendMode(.clear)
+            context.fill(selection)
+            context.restoreGState()
+            context.setStrokeColor(NSColor.white.cgColor)
+            context.setLineWidth(1.5)
+            context.stroke(selection.insetBy(dx: 0.75, dy: 0.75))
+
+            let scale = shot(at: selection)?.scale ?? 1
+            let size = "\(Int((selection.width * scale).rounded())) × \(Int((selection.height * scale).rounded()))"
+            let attributes: [NSAttributedString.Key: Any] = [
+                .font: NSFont.monospacedDigitSystemFont(ofSize: 13, weight: .semibold),
+                .foregroundColor: NSColor.white,
+            ]
+            let textSize = (size as NSString).size(withAttributes: attributes)
+            let labelX = min(bounds.maxX - textSize.width - 8, selection.minX + 8)
+            let labelY: CGFloat
+            if selection.minY - textSize.height - 12 >= 4 {
+                labelY = selection.minY - textSize.height - 8
+            } else {
+                labelY = selection.minY + 8
+            }
+            let background = NSRect(x: labelX, y: labelY, width: textSize.width, height: textSize.height).insetBy(dx: -6, dy: -3)
+            context.setFillColor(NSColor.black.withAlphaComponent(0.65).cgColor)
+            context.fill(background)
+            (size as NSString).draw(at: NSPoint(x: labelX, y: labelY), withAttributes: attributes)
+            return
+        }
+
+        if let hovered {
+            let rect = viewRect(for: hovered.frame)
+            if !rect.isEmpty {
+                context.saveGState()
+                context.setBlendMode(.clear)
+                context.fill(rect)
+                context.restoreGState()
+                context.setFillColor(NSColor.controlAccentColor.withAlphaComponent(0.16).cgColor)
+                context.fill(rect)
+                context.setStrokeColor(NSColor.controlAccentColor.cgColor)
+                context.setLineWidth(3)
+                context.stroke(rect.insetBy(dx: 1.5, dy: 1.5))
+            }
+        }
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        guard anchorLocal == nil else { return }
+        let next = candidate(at: event)
+        if next?.window.windowID != hovered?.window.windowID {
+            hovered = next
+            needsDisplay = true
+        }
+        updateCursor()
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        guard anchorLocal == nil else { return }
+        if hovered != nil {
+            hovered = nil
+            needsDisplay = true
+        }
+        NSCursor.crosshair.set()
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        window?.makeFirstResponder(self)
+        let point = convert(event.locationInWindow, from: nil)
+        anchorLocal = point
+        dragRect = NSRect(origin: point, size: .zero)
+        dragging = false
+        needsDisplay = true
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard let anchor = anchorLocal else { return }
+        let point = convert(event.locationInWindow, from: nil)
+        let rect = NSRect(
+            x: min(anchor.x, point.x),
+            y: min(anchor.y, point.y),
+            width: abs(point.x - anchor.x),
+            height: abs(point.y - anchor.y)
+        )
+        dragRect = rect
+        if rect.width >= 4 || rect.height >= 4 {
+            dragging = true
+            hovered = nil
+        }
+        updateCursor()
+        needsDisplay = true
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        guard let anchor = anchorLocal else { return }
+        anchorLocal = nil
+        let point = convert(event.locationInWindow, from: nil)
+        let rect = NSRect(
+            x: min(anchor.x, point.x),
+            y: min(anchor.y, point.y),
+            width: abs(point.x - anchor.x),
+            height: abs(point.y - anchor.y)
+        )
+        let wasDragging = dragging && rect.width >= 8 && rect.height >= 8
+        dragging = false
+        dragRect = nil
+        needsDisplay = true
+
+        if wasDragging {
+            if let image = cropRegion(localRect: rect) {
+                onPick?(.region(image))
+            } else {
+                onCancel?()
+            }
+            return
+        }
+        if let target = candidate(at: event) {
+            onPick?(.window(target.window, target.title))
+        } else {
+            onCancel?()
+        }
+    }
+
+    override func rightMouseDown(with event: NSEvent) {
+        onCancel?()
+    }
+
+    override func keyDown(with event: NSEvent) {
+        if event.keyCode == 53 {
+            onCancel?()
+        } else {
+            super.keyDown(with: event)
+        }
+    }
+}
+
+private extension CGSize {
+    var areaValue: CGFloat { width * height }
+}

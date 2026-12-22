@@ -45,6 +45,7 @@ final class ScreenRecorder: NSObject {
 
     func start() {
         guard !isRecording, !stopping, !choosing else { return }
+        ScreenshotSelector.cancelActive()
         guard CaptureHub.shared.prepareScreenCapture(feature: "录制屏幕") else { return }
         guard let screen = ScreenLocator.underMouse() ?? NSScreen.main else {
             HUD.shared.show("找不到要录制的屏幕")

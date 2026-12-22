@@ -94,6 +94,9 @@ final class HotkeyCenter {
 
     private var records: [UInt32: Record] = [:]
     private var hotKeyRefs: [EventHotKeyRef] = []
+    private var recordingEscapeRef: EventHotKeyRef?
+    private var onRecordingEscape: (() -> Void)?
+    private let recordingEscapeID: UInt32 = 0xFFFF_FFFE
     private var handlerRef: EventHandlerRef?
     private var suspended = false
     private let defaultsKey = "hotkeyBindings"
@@ -131,10 +134,34 @@ final class HotkeyCenter {
 
     func unregister() {
         unregisterHotkeys()
+        unregisterRecordingEscape()
         if let handlerRef {
             RemoveEventHandler(handlerRef)
             self.handlerRef = nil
         }
+    }
+
+    /// 录屏期间临时接管 Esc：按下即结束录制。
+    func registerRecordingEscape(_ handler: @escaping () -> Void) {
+        unregisterRecordingEscape()
+        installHandlerIfNeeded()
+        onRecordingEscape = handler
+        var ref: EventHotKeyRef?
+        let hotKeyID = EventHotKeyID(signature: fourCharCode("PIN1"), id: recordingEscapeID)
+        let status = RegisterEventHotKey(53, 0, hotKeyID, GetApplicationEventTarget(), 0, &ref)
+        if status == noErr, let ref {
+            recordingEscapeRef = ref
+        } else {
+            onRecordingEscape = nil
+        }
+    }
+
+    func unregisterRecordingEscape() {
+        if let ref = recordingEscapeRef {
+            UnregisterEventHotKey(ref)
+            recordingEscapeRef = nil
+        }
+        onRecordingEscape = nil
     }
 
     /// 录制新快捷键时先卸下全局热键，按键才能进到设置窗口。
@@ -175,6 +202,10 @@ final class HotkeyCenter {
     }
 
     fileprivate func dispatch(_ id: UInt32) {
+        if id == recordingEscapeID {
+            onRecordingEscape?()
+            return
+        }
         onFire?(id)
     }
 

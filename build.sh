@@ -20,7 +20,13 @@ swiftc -swift-version 5 -O -parse-as-library -target "${ARCH}-apple-macosx13.0" 
 mkdir -p "$APP/Contents/Resources"
 cp "$ROOT/Info.plist" "$APP/Contents/Info.plist"
 cp "$ROOT/Resources/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
-codesign --force --sign - "$APP"
+SIGN_IDENTITY="Juxta Local Signing"
+if security find-identity -v -p codesigning 2>/dev/null | grep -q "\"$SIGN_IDENTITY\""; then
+  codesign --force --sign "$SIGN_IDENTITY" --keychain "$HOME/Library/Keychains/login.keychain-db" "$APP"
+else
+  codesign --force --sign - "$APP"
+  echo "提示：没找到签名证书「$SIGN_IDENTITY」，这次用临时签名。临时签名每次重新构建都会变，系统可能不认原来的录屏权限；运行一次 ./setup-signing.sh 可以生成固定证书。"
+fi
 "$BIN" --self-test
 echo "已构建：$APP"
 

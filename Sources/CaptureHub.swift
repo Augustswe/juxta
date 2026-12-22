@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import ScreenCaptureKit
 
 /// 记住剪贴板和系统截图文件夹里的新图片，供 ⌥⌘V 贴上。
 @MainActor
@@ -54,6 +55,7 @@ final class CaptureHub {
     private let historyLimit = 8
 
     func start() {
+        launchedWithScreenCapture = CGPreflightScreenCaptureAccess()
         seed()
         let timer = Timer(timeInterval: 0.45, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
@@ -216,8 +218,11 @@ final class CaptureHub {
     }
 
     private var didRequestScreenCapture = false
+    private var launchedWithScreenCapture = false
     private var avoidCaptureAPI = false
     private var showingPermissionHelp = false
+    private var relaunching = false
+    private var activationObserver: NSObjectProtocol?
 
     /// 当前这次启动还没有录屏权限时，不要反复调用截屏接口，否则系统权限框会一直出现。
     func prepareScreenCapture(feature: String) -> Bool {
@@ -225,21 +230,59 @@ final class CaptureHub {
             showScreenRecordingHelp(feature: feature)
             return false
         }
-        if CGPreflightScreenCaptureAccess() {
+        let granted = CGPreflightScreenCaptureAccess()
+        if granted && launchedWithScreenCapture {
             return true
+        }
+        if granted {
+            // 权限是这次运行期间才在系统设置里打开的，要重新打开程序才会生效。
+            relaunch()
+            return false
         }
         if !didRequestScreenCapture {
             didRequestScreenCapture = true
-            _ = CGRequestScreenCaptureAccess()
-            if CGPreflightScreenCaptureAccess() {
-                return true
-            }
+            requestScreenCaptureRegistration(feature: feature)
+            return false
         }
         showScreenRecordingHelp(feature: feature)
         return false
     }
 
+    /// 新版 macOS 里 CGRequestScreenCaptureAccess 不会弹出授权框，只会直接返回拒绝；
+    /// 调 ScreenCaptureKit 才会让系统把程序登记到「屏幕录制」列表里并弹出系统的授权提示。
+    private func requestScreenCaptureRegistration(feature: String) {
+        if activationObserver == nil {
+            activationObserver = NotificationCenter.default.addObserver(
+                forName: NSApplication.didBecomeActiveNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.screenCapturePermissionMayHaveChanged()
+                }
+            }
+        }
+        Task { [weak self] in
+            _ = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            await MainActor.run {
+                guard let self else { return }
+                if CGPreflightScreenCaptureAccess() {
+                    self.relaunch()
+                } else {
+                    self.showScreenRecordingHelp(feature: feature)
+                }
+            }
+        }
+    }
+
+    /// 用户从系统设置回来时，如果刚刚打开了录屏权限，自动重新打开程序让它生效。
+    private func screenCapturePermissionMayHaveChanged() {
+        guard didRequestScreenCapture, CGPreflightScreenCaptureAccess() else { return }
+        relaunch()
+    }
+
     func screenCaptureNeedsRelaunch(feature: String) {
+        didRequestScreenCapture = true
         avoidCaptureAPI = true
         showScreenRecordingHelp(feature: feature)
     }
@@ -251,29 +294,33 @@ final class CaptureHub {
         activateApp()
         let alert = NSAlert()
         alert.messageText = "还不能\(feature)"
-        alert.informativeText = "系统设置里就算已经允许「贴图工具」，现在正在运行的这个程序也还没拿到录屏权限。再去截图或录屏，系统就会再弹出那个框。\n\n请确认「隐私与安全性 → 屏幕录制」里的开关是打开的，然后退出并重新打开贴图工具。那个框写的是屏幕和音频，这里只录画面，不会开麦克风。"
-        alert.addButton(withTitle: "退出并重新打开")
+        alert.informativeText = "「贴图工具」还没有拿到屏幕录制权限。\n\n请在「系统设置 → 隐私与安全性 → 屏幕录制」里打开「贴图工具」的开关；如果列表里没有它，点「打开系统设置」，把「贴图工具」加进去。\n\n打开开关后回到贴图工具，程序会自动重新打开；也可以点「退出并重新打开」。那个框写的是屏幕和音频，这里只录画面，不会开麦克风。"
         alert.addButton(withTitle: "打开系统设置")
+        alert.addButton(withTitle: "退出并重新打开")
         alert.addButton(withTitle: "取消")
         switch alert.runModal() {
         case .alertFirstButtonReturn:
-            relaunch()
-        case .alertSecondButtonReturn:
             if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
                 NSWorkspace.shared.open(url)
             }
+        case .alertSecondButtonReturn:
+            relaunch()
         default:
             break
         }
     }
 
     private func relaunch() {
+        guard !relaunching else { return }
+        relaunching = true
         let configuration = NSWorkspace.OpenConfiguration()
         configuration.createsNewApplicationInstance = true
-        NSWorkspace.shared.openApplication(at: Bundle.main.bundleURL, configuration: configuration) { _, error in
+        NSWorkspace.shared.openApplication(at: Bundle.main.bundleURL, configuration: configuration) { [weak self] _, error in
             DispatchQueue.main.async {
                 if error == nil {
                     NSApp.terminate(nil)
+                } else {
+                    MainActor.assumeIsolated { self?.relaunching = false }
                 }
             }
         }

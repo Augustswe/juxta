@@ -234,7 +234,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         add(labeled("贴上最近的图片", .pin), action: #selector(pinLatest))
         add(labeled("框选截图并贴上", .capture), action: #selector(capture))
         add(labeled("截取整个屏幕并贴上", .captureScreen), action: #selector(captureScreen))
-        let recordTitle = ScreenRecorder.shared.isRecording ? "停止录制屏幕" : "开始录制屏幕"
+        let recordTitle = ScreenRecorder.shared.isRecording ? "停止录制屏幕" : "开始录制…"
         add(labeled(recordTitle, .record), action: #selector(toggleRecording))
         add("从文件贴上…", action: #selector(openFiles))
 
@@ -464,7 +464,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         菜单栏右上角的图钉就是它。截图之后，可以把图片浮在任何窗口上对照。
 
         1. 用任意方式截图。复制到剪贴板的、以及系统截图文件夹里的新图，都会被记住。也可以按 \(key(capture, "菜单里的框选")) 自己框选，框选时按空格可改为截整个窗口。按 \(key(full, "截取整个屏幕")) 会截下鼠标所在的整块屏幕并贴上，文件在「图片/贴图工具」。
-        按 \(key(record, "开始录制")) 录制这块屏幕，再按一次，或点菜单栏上的「停止」。视频在「影片/贴图工具」，不含麦克风。
+        按 \(key(record, "开始录制")) 可以选录整块屏幕、某个窗口或框选一块区域，按 Esc、再按一次快捷键，或点菜单栏上的「停止」结束。录制时打开的速记画板会一起录进视频。视频在「影片/贴图工具」，不含麦克风。
         2. 按 \(key(pin, "贴上最近的图片"))。如果光标在输入框里，图片会贴进这个输入框；否则贴到鼠标所在的窗口上，一直浮在上面。
         3. 拖动移动。鼠标按住 Control 再滚动滚轮来缩放，触控板用两指捏合。点一下图片后，方向键按 1 个屏幕像素微调，按住 Shift 是 10 像素。再按 Esc 关闭这张贴图。
         4. 拉低透明度，或按 \(key(down, "降低")) / \(key(up, "提高"))，就能同时看见图和下面的窗口。

@@ -8,6 +8,9 @@ final class HUD {
     private var label: NSTextField?
     private var hideWork: DispatchWorkItem?
 
+    /// 录屏时用来把提示条从画面里排除。
+    var windowNumber: Int? { panel?.windowNumber }
+
     func show(_ text: String) {
         let panel = ensurePanel()
         label?.stringValue = text
@@ -46,6 +49,7 @@ final class HUD {
         panel.backgroundColor = .clear
         panel.hasShadow = true
         panel.ignoresMouseEvents = true
+        panel.sharingType = .none
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
         panel.animationBehavior = .none
 

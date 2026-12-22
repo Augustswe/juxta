@@ -781,6 +781,16 @@ private final class EditorSeparatorLine: NSView {
     }
 }
 
+private enum ResizeHandleKind {
+    case topLeft, top, topRight, right, bottomRight, bottom, bottomLeft, left
+    case arrowStart, arrowEnd
+}
+
+private struct ResizeHandlePoint {
+    let kind: ResizeHandleKind
+    let point: CGPoint
+}
+
 @MainActor
 final class AnnotationCanvasView: NSView, NSTextFieldDelegate {
     let cgImage: CGImage
@@ -814,6 +824,11 @@ final class AnnotationCanvasView: NSView, NSTextFieldDelegate {
     private var moveOriginal: ScreenshotMarkup.Annotation?
     private var moveSnapshot: [ScreenshotMarkup.Annotation]?
     private var moveChanged = false
+    private var resizeIndex: Int?
+    private var resizeHandle: ResizeHandleKind?
+    private var resizeOriginal: ScreenshotMarkup.Annotation?
+    private var resizeSnapshot: [ScreenshotMarkup.Annotation]?
+    private var resizeChanged = false
 
     var isEditingText: Bool { activeField != nil }
     var canUndo: Bool { !undoStack.isEmpty }
@@ -874,11 +889,16 @@ final class AnnotationCanvasView: NSView, NSTextFieldDelegate {
         }
         window?.makeFirstResponder(self)
         let anchorPoint = clamped(imagePoint(for: event))
+        if let handle = handleHit(at: anchorPoint), let index = selectedIndex {
+            startResizing(index: index, handle: handle)
+            return
+        }
         if let index = hitIndex(at: anchorPoint) {
             startMoving(index: index, at: anchorPoint)
             return
         }
         selectedIndex = nil
+        activeResizeCleanup()
         guard let activeTool = tool else {
             needsDisplay = true
             return
@@ -904,6 +924,19 @@ final class AnnotationCanvasView: NSView, NSTextFieldDelegate {
     }
 
     override func mouseDragged(with event: NSEvent) {
+        if resizeIndex != nil {
+            guard let index = resizeIndex, let handle = resizeHandle, let original = resizeOriginal else { return }
+            let point = clamped(imagePoint(for: event))
+            if !resizeChanged {
+                if let snapshot = resizeSnapshot {
+                    undoStack.append(snapshot)
+                }
+                resizeChanged = true
+            }
+            annotations[index] = resized(original, handle: handle, to: point)
+            needsDisplay = true
+            return
+        }
         if moveIndex != nil {
             guard let index = moveIndex, let start = moveStart, let original = moveOriginal else { return }
             let point = clamped(imagePoint(for: event))
@@ -943,6 +976,11 @@ final class AnnotationCanvasView: NSView, NSTextFieldDelegate {
     }
 
     override func mouseUp(with event: NSEvent) {
+        if resizeIndex != nil {
+            activeResizeCleanup()
+            needsDisplay = true
+            return
+        }
         if moveIndex != nil {
             moveIndex = nil
             moveStart = nil
@@ -983,6 +1021,7 @@ final class AnnotationCanvasView: NSView, NSTextFieldDelegate {
     }
 
     private func startMoving(index: Int, at point: CGPoint) {
+        activeResizeCleanup()
         selectedIndex = index
         moveIndex = index
         moveStart = point
@@ -990,6 +1029,115 @@ final class AnnotationCanvasView: NSView, NSTextFieldDelegate {
         moveSnapshot = annotations
         moveChanged = false
         needsDisplay = true
+    }
+
+    private func startResizing(index: Int, handle: ResizeHandleKind) {
+        moveIndex = nil
+        moveStart = nil
+        moveOriginal = nil
+        moveSnapshot = nil
+        moveChanged = false
+        selectedIndex = index
+        resizeIndex = index
+        resizeHandle = handle
+        resizeOriginal = annotations[index]
+        resizeSnapshot = annotations
+        resizeChanged = false
+        needsDisplay = true
+    }
+
+    private func activeResizeCleanup() {
+        resizeIndex = nil
+        resizeHandle = nil
+        resizeOriginal = nil
+        resizeSnapshot = nil
+        resizeChanged = false
+    }
+
+    private func resizeHandles(for annotation: ScreenshotMarkup.Annotation) -> [ResizeHandlePoint] {
+        switch annotation.kind {
+        case .rectangle, .ellipse:
+            let rect = rectBetween(annotation.start, annotation.end)
+            let minX = rect.minX, maxX = rect.maxX, minY = rect.minY, maxY = rect.maxY
+            let midX = rect.midX, midY = rect.midY
+            return [
+                ResizeHandlePoint(kind: .topLeft, point: CGPoint(x: minX, y: maxY)),
+                ResizeHandlePoint(kind: .top, point: CGPoint(x: midX, y: maxY)),
+                ResizeHandlePoint(kind: .topRight, point: CGPoint(x: maxX, y: maxY)),
+                ResizeHandlePoint(kind: .right, point: CGPoint(x: maxX, y: midY)),
+                ResizeHandlePoint(kind: .bottomRight, point: CGPoint(x: maxX, y: minY)),
+                ResizeHandlePoint(kind: .bottom, point: CGPoint(x: midX, y: minY)),
+                ResizeHandlePoint(kind: .bottomLeft, point: CGPoint(x: minX, y: minY)),
+                ResizeHandlePoint(kind: .left, point: CGPoint(x: minX, y: midY)),
+            ]
+        case .arrow:
+            return [
+                ResizeHandlePoint(kind: .arrowStart, point: annotation.start),
+                ResizeHandlePoint(kind: .arrowEnd, point: annotation.end),
+            ]
+        case .pen, .text:
+            return []
+        }
+    }
+
+    private func handleHit(at point: CGPoint) -> ResizeHandleKind? {
+        guard let index = selectedIndex, annotations.indices.contains(index) else { return nil }
+        let scale = max(0.0001, displayScale)
+        let radius = 9 / scale
+        var best: (kind: ResizeHandleKind, distance: CGFloat)?
+        for handle in resizeHandles(for: annotations[index]) {
+            let distance = hypot(point.x - handle.point.x, point.y - handle.point.y)
+            if distance <= radius, best == nil || distance < best!.distance {
+                best = (handle.kind, distance)
+            }
+        }
+        return best?.kind
+    }
+
+    private func resized(_ annotation: ScreenshotMarkup.Annotation, handle: ResizeHandleKind, to point: CGPoint) -> ScreenshotMarkup.Annotation {
+        var copy = annotation
+        let minSide = max(2, 6 / max(0.0001, displayScale))
+        switch handle {
+        case .arrowStart:
+            copy.start = point
+        case .arrowEnd:
+            copy.end = point
+        default:
+            let rect = rectBetween(annotation.start, annotation.end)
+            var left = rect.minX
+            var right = rect.maxX
+            var bottom = rect.minY
+            var top = rect.maxY
+            let x = min(max(0, point.x), CGFloat(cgImage.width))
+            let y = min(max(0, point.y), CGFloat(cgImage.height))
+            switch handle {
+            case .topLeft:
+                left = min(x, right - minSide)
+                top = max(y, bottom + minSide)
+            case .top:
+                top = max(y, bottom + minSide)
+            case .topRight:
+                right = max(x, left + minSide)
+                top = max(y, bottom + minSide)
+            case .right:
+                right = max(x, left + minSide)
+            case .bottomRight:
+                right = max(x, left + minSide)
+                bottom = min(y, top - minSide)
+            case .bottom:
+                bottom = min(y, top - minSide)
+            case .bottomLeft:
+                left = min(x, right - minSide)
+                bottom = min(y, top - minSide)
+            case .left:
+                left = min(x, right - minSide)
+            case .arrowStart, .arrowEnd:
+                break
+            }
+            copy.start = CGPoint(x: left, y: bottom)
+            copy.end = CGPoint(x: right, y: top)
+        }
+        return copy
     }
 
     private func rectBetween(_ a: CGPoint, _ b: CGPoint) -> CGRect {
@@ -1116,7 +1264,8 @@ final class AnnotationCanvasView: NSView, NSTextFieldDelegate {
 
     private func drawSelectionOutline(index: Int, in ctx: CGContext) {
         guard annotations.indices.contains(index) else { return }
-        let box = boundingBox(of: annotations[index])
+        let annotation = annotations[index]
+        let box = boundingBox(of: annotation)
         let scale = max(0.0001, displayScale)
         let rect = CGRect(
             x: box.minX * scale,
@@ -1129,6 +1278,21 @@ final class AnnotationCanvasView: NSView, NSTextFieldDelegate {
         ctx.setLineWidth(1.5)
         ctx.setLineDash(phase: 0, lengths: [5, 4])
         ctx.stroke(rect)
+        ctx.restoreGState()
+
+        let handles = resizeHandles(for: annotation)
+        guard !handles.isEmpty else { return }
+        ctx.saveGState()
+        ctx.setFillColor(NSColor.white.cgColor)
+        ctx.setStrokeColor(NSColor.controlAccentColor.cgColor)
+        ctx.setLineWidth(1.5)
+        let size: CGFloat = 8
+        for handle in handles {
+            let point = CGPoint(x: handle.point.x * scale, y: handle.point.y * scale)
+            let handleRect = CGRect(x: point.x - size / 2, y: point.y - size / 2, width: size, height: size)
+            ctx.addPath(CGPath(roundedRect: handleRect, cornerWidth: 2, cornerHeight: 2, transform: nil))
+            ctx.drawPath(using: .fillStroke)
+        }
         ctx.restoreGState()
     }
 
@@ -1224,6 +1388,7 @@ final class AnnotationCanvasView: NSView, NSTextFieldDelegate {
         moveOriginal = nil
         moveSnapshot = nil
         moveChanged = false
+        activeResizeCleanup()
         needsDisplay = true
         onChange?()
     }
@@ -1234,6 +1399,7 @@ final class AnnotationCanvasView: NSView, NSTextFieldDelegate {
             annotations.remove(at: index)
             selectedIndex = nil
             moveIndex = nil
+            activeResizeCleanup()
             needsDisplay = true
             onChange?()
             return

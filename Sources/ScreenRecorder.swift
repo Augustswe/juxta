@@ -221,6 +221,13 @@ final class ScreenRecorder: NSObject, SCStreamDelegate {
         }
     }
 
+    /// 开始录制的提示。macOS 自己的「共享」提示关不掉，这里说明一下怎么停、不用管它。
+    private func recordingStartHint(_ target: String) -> String {
+        let key = HotkeyCenter.shared.symbol(for: .record)
+        let stop = key == "未设置" ? "按 Esc" : "按 Esc 或 \(key)"
+        return "正在录制\(target)。\(stop) 停止；系统「共享」提示可忽略"
+    }
+
     private func displayScale(for window: SCWindow) -> CGFloat {
         var best: (scale: CGFloat, area: CGFloat)?
         for screen in NSScreen.screens {
@@ -253,7 +260,7 @@ final class ScreenRecorder: NSObject, SCStreamDelegate {
                 filter = SCContentFilter(display: display, excludingWindows: ours)
                 width = max(2, Int(display.width) & ~1)
                 height = max(2, Int(display.height) & ~1)
-                startMessage = "正在录制这块屏幕。点菜单栏的「停止」、按 Esc，或再按一次快捷键。"
+                startMessage = recordingStartHint("这块屏幕")
 
             case .window(let window):
                 guard window.frame.width >= 2, window.frame.height >= 2 else {
@@ -265,7 +272,7 @@ final class ScreenRecorder: NSObject, SCStreamDelegate {
                 filter = SCContentFilter(desktopIndependentWindow: window)
                 width = max(2, Int((window.frame.width * scale).rounded()) & ~1)
                 height = max(2, Int((window.frame.height * scale).rounded()) & ~1)
-                startMessage = "正在录制所选窗口。点菜单栏的「停止」、按 Esc，或再按一次快捷键。"
+                startMessage = recordingStartHint("所选窗口")
 
             case .region(let screen, let rect):
                 guard let display = display(for: screen, in: content) else {
@@ -283,7 +290,7 @@ final class ScreenRecorder: NSObject, SCStreamDelegate {
                 let scale = screen.backingScaleFactor
                 width = max(2, Int((rect.width * scale).rounded()) & ~1)
                 height = max(2, Int((rect.height * scale).rounded()) & ~1)
-                startMessage = "正在录制所选区域。点菜单栏的「停止」、按 Esc，或再按一次快捷键。"
+                startMessage = recordingStartHint("所选区域")
             }
 
             let configuration = SCStreamConfiguration()

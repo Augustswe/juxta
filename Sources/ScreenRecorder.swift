@@ -22,6 +22,7 @@ final class ScreenRecorder: NSObject, SCStreamDelegate {
     private let sampleQueue = DispatchQueue(label: "local.tietu.pin.record")
     private var stopping = false
     private var choosing = false
+    private var previousApp: NSRunningApplication?
     var onRecordingChange: ((Bool) -> Void)?
 
     func toggle() {
@@ -40,6 +41,7 @@ final class ScreenRecorder: NSObject, SCStreamDelegate {
             return
         }
         choosing = true
+        previousApp = NSWorkspace.shared.frontmostApplication
         activateApp()
         let alert = NSAlert()
         alert.messageText = "录制什么？"
@@ -51,6 +53,7 @@ final class ScreenRecorder: NSObject, SCStreamDelegate {
         switch alert.runModal() {
         case .alertFirstButtonReturn:
             choosing = false
+            restorePreviousApp()
             begin(.display(screen))
         case .alertSecondButtonReturn:
             Task { [weak self] in
@@ -60,11 +63,13 @@ final class ScreenRecorder: NSObject, SCStreamDelegate {
             RecordingRegionSelector.select(on: screen) { [weak self] rect in
                 guard let self else { return }
                 self.choosing = false
+                self.restorePreviousApp()
                 guard let rect else { return }
                 self.begin(.region(screen, rect))
             }
         default:
             choosing = false
+            restorePreviousApp()
         }
     }
 
@@ -103,65 +108,82 @@ final class ScreenRecorder: NSObject, SCStreamDelegate {
             content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
         } catch {
             choosing = false
+            restorePreviousApp()
             HUD.shared.show("无法读取窗口列表")
             return
         }
 
-        let bundleID = Bundle.main.bundleIdentifier
-        let order = frontToBackOrder()
-        var candidates = content.windows.filter { window in
-            guard window.isOnScreen, window.windowLayer == 0 else { return false }
-            guard window.owningApplication?.bundleIdentifier != bundleID else { return false }
-            guard window.frame.width >= 80, window.frame.height >= 60 else { return false }
-            return true
-        }
-        candidates.sort { (order[$0.windowID] ?? Int.max) < (order[$1.windowID] ?? Int.max) }
-        if candidates.count > 30 {
-            candidates.removeLast(candidates.count - 30)
-        }
+        let candidates = Self.windowCandidates(in: content)
         guard !candidates.isEmpty else {
             choosing = false
+            restorePreviousApp()
             HUD.shared.show("没有找到可录制的窗口")
             return
         }
-
-        activateApp()
-        let popup = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 420, height: 28), pullsDown: false)
-        for window in candidates {
-            popup.addItem(withTitle: windowLabel(window))
+        RecordingWindowSelector.select(candidates: candidates) { [weak self] window in
+            guard let self else { return }
+            self.choosing = false
+            self.restorePreviousApp()
+            guard let window else { return }
+            self.begin(.window(window))
         }
-        let alert = NSAlert()
-        alert.messageText = "选择要录制的窗口"
-        alert.informativeText = "列出的是当前屏幕上的窗口，排在前面的通常在最前面。"
-        alert.accessoryView = popup
-        alert.addButton(withTitle: "开始录制")
-        alert.addButton(withTitle: "取消")
-        let response = alert.runModal()
-        choosing = false
-        guard response == .alertFirstButtonReturn else { return }
-        let index = popup.indexOfSelectedItem
-        guard index >= 0, index < candidates.count else { return }
-        begin(.window(candidates[index]))
     }
 
-    private func windowLabel(_ window: SCWindow) -> String {
-        let app = window.owningApplication?.applicationName ?? "窗口"
-        let title = window.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let full = title.isEmpty ? app : "\(app) — \(title)"
-        return full.count <= 60 ? full : String(full.prefix(60)) + "…"
-    }
-
-    private func frontToBackOrder() -> [CGWindowID: Int] {
+    /// 按屏幕上的前后顺序列出可录制的窗口（最前面的排最前），由鼠标指向的窗口决定选哪个。
+    static func windowCandidates(in content: SCShareableContent) -> [RecordingWindowSelector.Candidate] {
+        let ours = Bundle.main.bundleIdentifier
+        var byID: [CGWindowID: SCWindow] = [:]
+        for window in content.windows { byID[window.windowID] = window }
         guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
-            return [:]
+            return []
         }
-        var order: [CGWindowID: Int] = [:]
-        for (index, info) in list.enumerated() {
-            if let number = info[kCGWindowNumber as String] as? NSNumber {
-                order[CGWindowID(number.uint32Value)] = index
+        var candidates: [RecordingWindowSelector.Candidate] = []
+        var seen = Set<CGWindowID>()
+        for info in list {
+            guard let number = (info[kCGWindowNumber as String] as? NSNumber)?.uint32Value else { continue }
+            let id = CGWindowID(number)
+            guard seen.insert(id).inserted else { continue }
+            guard (info[kCGWindowLayer as String] as? NSNumber)?.intValue == 0 else { continue }
+            guard ((info[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1) > 0 else { continue }
+            guard let bounds = info[kCGWindowBounds as String] as? NSDictionary,
+                  let x = (bounds["X"] as? NSNumber)?.doubleValue,
+                  let y = (bounds["Y"] as? NSNumber)?.doubleValue,
+                  let width = (bounds["Width"] as? NSNumber)?.doubleValue,
+                  let height = (bounds["Height"] as? NSNumber)?.doubleValue else { continue }
+            let frame = CGRect(x: x, y: y, width: width, height: height)
+            guard frame.width >= 80, frame.height >= 60 else { continue }
+            guard let window = byID[id], window.isOnScreen,
+                  let owner = window.owningApplication,
+                  owner.bundleIdentifier != ours else { continue }
+            let app = owner.applicationName.trimmingCharacters(in: .whitespacesAndNewlines)
+            let title = window.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let label: String
+            if app.isEmpty {
+                label = title
+            } else if title.isEmpty {
+                label = app
+            } else {
+                label = "\(app) — \(title)"
             }
+            candidates.append(RecordingWindowSelector.Candidate(
+                window: window,
+                frame: frame,
+                title: label.isEmpty ? "窗口" : label
+            ))
         }
-        return order
+        return candidates
+    }
+
+    /// 选窗口或框选时程序被激活到了前台，选完把焦点还给原来那个应用。
+    private func restorePreviousApp() {
+        guard let app = previousApp else { return }
+        previousApp = nil
+        guard app.processIdentifier != ProcessInfo.processInfo.processIdentifier, !app.isTerminated else { return }
+        if #available(macOS 14.0, *) {
+            app.activate()
+        } else {
+            app.activate(options: [.activateIgnoringOtherApps])
+        }
     }
 
     private func begin(_ target: Target) {
@@ -189,10 +211,22 @@ final class ScreenRecorder: NSObject, SCStreamDelegate {
         }
     }
 
+    private func displayScale(for window: SCWindow) -> CGFloat {
+        var best: (scale: CGFloat, area: CGFloat)?
+        for screen in NSScreen.screens {
+            let overlap = ScreenGeometry.cgRect(fromAppKit: screen.frame).intersection(window.frame)
+            guard !overlap.isNull, overlap.width > 0, overlap.height > 0 else { continue }
+            let area = overlap.width * overlap.height
+            if best == nil || area > best!.area {
+                best = (screen.backingScaleFactor, area)
+            }
+        }
+        return best?.scale ?? NSScreen.main?.backingScaleFactor ?? 2
+    }
+
     private func beginCapture(_ target: Target) async {
         do {
             let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-            let bundleID = Bundle.main.bundleIdentifier
             let ours = excludedOurWindows(in: content)
             let filter: SCContentFilter
             let width: Int
@@ -216,34 +250,11 @@ final class ScreenRecorder: NSObject, SCStreamDelegate {
                     fail("窗口太小，无法录制")
                     return
                 }
-                if let targetApp = window.owningApplication,
-                   let ourApp = content.applications.first(where: { $0.bundleIdentifier == bundleID }),
-                   let display = content.displays.first(where: { !$0.frame.intersection(window.frame).isNull }) {
-                    var apps = [targetApp]
-                    if targetApp.bundleIdentifier != bundleID {
-                        apps.append(ourApp)
-                    }
-                    let visible = window.frame.intersection(display.frame)
-                    if visible.width >= 2, visible.height >= 2 {
-                        filter = SCContentFilter(display: display, including: apps, exceptingWindows: ours)
-                        sourceRect = CGRect(
-                            x: visible.minX - display.frame.minX,
-                            y: visible.minY - display.frame.minY,
-                            width: visible.width,
-                            height: visible.height
-                        )
-                        width = max(2, Int(visible.width) & ~1)
-                        height = max(2, Int(visible.height) & ~1)
-                    } else {
-                        filter = SCContentFilter(desktopIndependentWindow: window)
-                        width = max(2, Int(window.frame.width) & ~1)
-                        height = max(2, Int(window.frame.height) & ~1)
-                    }
-                } else {
-                    filter = SCContentFilter(desktopIndependentWindow: window)
-                    width = max(2, Int(window.frame.width) & ~1)
-                    height = max(2, Int(window.frame.height) & ~1)
-                }
+                // 只录这个窗口本身：被别的窗口挡住或移出屏幕一部分也照样完整录到，和系统自带录制一样。
+                let scale = displayScale(for: window)
+                filter = SCContentFilter(desktopIndependentWindow: window)
+                width = max(2, Int((window.frame.width * scale).rounded()) & ~1)
+                height = max(2, Int((window.frame.height * scale).rounded()) & ~1)
                 startMessage = "正在录制所选窗口。点菜单栏的「停止」、按 Esc，或再按一次快捷键。"
 
             case .region(let screen, let rect):
@@ -259,8 +270,9 @@ final class ScreenRecorder: NSObject, SCStreamDelegate {
                     height: rect.height
                 )
                 sourceRect = local
-                width = max(2, Int(rect.width) & ~1)
-                height = max(2, Int(rect.height) & ~1)
+                let scale = screen.backingScaleFactor
+                width = max(2, Int((rect.width * scale).rounded()) & ~1)
+                height = max(2, Int((rect.height * scale).rounded()) & ~1)
                 startMessage = "正在录制所选区域。点菜单栏的「停止」、按 Esc，或再按一次快捷键。"
             }
 

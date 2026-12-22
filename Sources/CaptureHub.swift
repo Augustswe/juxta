@@ -38,7 +38,8 @@ final class CaptureHub {
         set { UserDefaults.standard.set(newValue, forKey: "autoPinScreenshots") }
     }
 
-    var pinNextClipboard = false
+    /// 下一张从剪贴板进来的图是本工具刚截的图：记进列表，但不自动贴上（用户自己按快捷键贴）。
+    private var screenshotNextClipboard = false
     var suppressNextClipboardImage = false
     /// 从速记窗口发起的框选截图：图片放进速记，不贴到屏幕上。
     private var noteNextClipboard = false
@@ -99,7 +100,6 @@ final class CaptureHub {
 
     private func latestItem() -> Item? {
         let fresh = ingestClipboard(policy: .historyOnly)
-        pinNextClipboard = false
         return fresh ?? history.first
     }
 
@@ -145,12 +145,12 @@ final class CaptureHub {
         let errorPipe = Pipe()
         task.standardError = errorPipe
         let before = NSPasteboard.general.changeCount
-        pinNextClipboard = !intoNote
+        screenshotNextClipboard = !intoNote
         noteNextClipboard = intoNote
         do {
             try task.run()
         } catch {
-            pinNextClipboard = false
+            screenshotNextClipboard = false
             noteNextClipboard = false
             HUD.shared.show("无法启动系统截图")
             return
@@ -164,7 +164,7 @@ final class CaptureHub {
                 MainActor.assumeIsolated {
                     let changed = NSPasteboard.general.changeCount != before
                     if status != 0 || !changed {
-                        self.pinNextClipboard = false
+                        self.screenshotNextClipboard = false
                         self.noteNextClipboard = false
                         let lower = message.lowercased()
                         if lower.contains("perm") || lower.contains("author") || lower.contains("denied")
@@ -174,9 +174,19 @@ final class CaptureHub {
                         return
                     }
                     _ = self.ingestClipboard(policy: .force)
+                    if !intoNote {
+                        HUD.shared.show(self.screenshotHint("已截图"))
+                    }
                 }
             }
         }
+    }
+
+    /// 截图后不自动贴上，提示用户自己按贴上快捷键。
+    private func screenshotHint(_ prefix: String) -> String {
+        let pin = HotkeyCenter.shared.symbol(for: .pin)
+        if pin == "未设置" { return "\(prefix)，可从菜单「贴上最近的图片」贴上" }
+        return "\(prefix)，按 \(pin) 贴上"
     }
 
     func captureFullScreen() {
@@ -195,12 +205,11 @@ final class CaptureHub {
         if let data = rep.representation(using: .png, properties: [:]) {
             try? data.write(to: url)
         }
-        guard let item = remember(image: image, title: url.lastPathComponent, source: .screenshot, date: Date()) else {
+        guard remember(image: image, title: url.lastPathComponent, source: .screenshot, date: Date()) != nil else {
             HUD.shared.show("无法读取截图")
             return
         }
-        PinManager.shared.pin(item, automatic: false)
-        HUD.shared.show("已截取整个屏幕，保存在「图片/贴图工具」")
+        HUD.shared.show(screenshotHint("已截取整个屏幕，保存在「图片/贴图工具」"))
     }
 
     static func mediaFolder(pictures: Bool) -> URL {
@@ -349,7 +358,10 @@ final class CaptureHub {
         }
 
         guard let image = Self.readImage(from: pasteboard, preferFiles: false) else {
-            if changed { NoteCenter.shared.clipboardDidChange(pasteboard) }
+            if changed {
+                screenshotNextClipboard = false
+                NoteCenter.shared.clipboardDidChange(pasteboard)
+            }
             return nil
         }
         guard let item = remember(image: image, title: "剪贴板", source: .clipboard, date: Date()) else { return nil }
@@ -357,6 +369,7 @@ final class CaptureHub {
         // 截图结束时轮询和结束回调都会走到这里，记进速记的那张不要再贴一次。
         if noteNextClipboard {
             noteNextClipboard = false
+            screenshotNextClipboard = false
             notedFingerprint = item.fingerprint
             notedAt = ProcessInfo.processInfo.systemUptime
             NoteCenter.shared.collect(image: item.image, ocr: nil, announce: false)
@@ -365,19 +378,21 @@ final class CaptureHub {
         if policy == .force, item.fingerprint == notedFingerprint, ProcessInfo.processInfo.systemUptime - notedAt < 3 {
             return item
         }
+        let fromScreenshot = screenshotNextClipboard
+        screenshotNextClipboard = false
         if changed { NoteCenter.shared.clipboardDidChange(pasteboard) }
 
+        // 截图只记进列表，不自动贴上；剪贴板里别的图片仍按「剪贴板一有新图片就自动贴上」的设置处理。
         let shouldPin: Bool
         switch policy {
         case .historyOnly:
             shouldPin = false
         case .autoIfEnabled:
-            shouldPin = pinNextClipboard || autoPinClipboard
+            shouldPin = !fromScreenshot && autoPinClipboard
         case .force:
-            shouldPin = true
+            shouldPin = false
         }
         if shouldPin {
-            pinNextClipboard = false
             PinManager.shared.pin(item, automatic: true)
         }
         return item

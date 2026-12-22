@@ -59,8 +59,8 @@ final class HotkeyCenter {
         var title: String {
             switch self {
             case .pin: return "贴上最近的图片"
-            case .capture: return "框选截图并贴上"
-            case .captureScreen: return "截取整个屏幕并贴上"
+            case .capture: return "框选截图"
+            case .captureScreen: return "截取整个屏幕"
             case .record: return "开始或停止录制屏幕"
             case .passThrough: return "鼠标穿透"
             case .opacityDown: return "降低透明度"

@@ -558,6 +558,8 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
     private func confirmEdit() {
         canvas.commitText()
         guard !canvas.annotations.isEmpty else {
+            writeToPasteboard(ImageDecoding.stableImage(cgImage: cgImage))
+            HUD.shared.show("已确认并复制截图")
             close()
             return
         }
@@ -569,11 +571,12 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
             HUD.shared.show("无法保存编辑后的图片")
             return
         }
+        writeToPasteboard(image)
         let pin = HotkeyCenter.shared.symbol(for: .pin)
         if pin == "未设置" {
-            HUD.shared.show("已确认编辑后的图片，可从菜单贴上")
+            HUD.shared.show("已确认并复制编辑后的图片，可从菜单贴上")
         } else {
-            HUD.shared.show("已确认编辑后的图片，按 \(pin) 贴上")
+            HUD.shared.show("已确认并复制编辑后的图片，按 \(pin) 贴上")
         }
         close()
     }
@@ -590,15 +593,19 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
         CaptureHub.shared.remember(image: image, title: title, source: .screenshot, date: Date())
     }
 
+    private func writeToPasteboard(_ image: NSImage) {
+        CaptureHub.shared.suppressNextClipboardImage = true
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.writeObjects([image])
+    }
+
     private func copyImage() {
         guard let image = flattenedImage() else {
             HUD.shared.show("无法生成图片")
             return
         }
-        CaptureHub.shared.suppressNextClipboardImage = true
-        let pasteboard = NSPasteboard.general
-        pasteboard.clearContents()
-        pasteboard.writeObjects([image])
+        writeToPasteboard(image)
         _ = rememberEdited(image, title: "编辑后的截图")
         HUD.shared.show("已复制编辑后的图片")
         close()

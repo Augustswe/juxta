@@ -19,9 +19,9 @@ final class CaptureHub {
         var date: Date
         /// 先后顺序。系统时间可能被改（比如跨年演练），排序不能靠 date。
         var order: Int
-        let image: NSImage
-        let cgImage: CGImage
-        let thumbnail: NSImage
+        var image: NSImage
+        var cgImage: CGImage
+        var thumbnail: NSImage
         let source: Source
     }
 
@@ -423,8 +423,12 @@ final class CaptureHub {
             if order >= history[index].order {
                 history[index].order = order
                 history[index].date = date
+                history[index].title = title
+                // 同一张小图指纹可能分不出细微标注，以新的图片内容为准，保证贴出来的是编辑后的版本。
+                history[index].image = ImageDecoding.stableImage(cgImage: cgImage)
+                history[index].cgImage = cgImage
+                history[index].thumbnail = ImageDecoding.thumbnail(of: image)
             }
-            history[index].title = title
             let item = history[index]
             history.sort { $0.order > $1.order }
             onHistoryChange?()

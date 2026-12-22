@@ -195,6 +195,7 @@ private final class ScreenshotPickerView: NSView {
     private var anchorLocal: NSPoint?
     private var dragRect: NSRect?
     private var dragging = false
+    private var mouseLocal: NSPoint = .zero
 
     private static let cameraCursor: NSCursor = {
         let size = NSSize(width: 28, height: 28)
@@ -249,7 +250,9 @@ private final class ScreenshotPickerView: NSView {
     }
 
     func refreshHover() {
-        hovered = candidate(atCG: ScreenGeometry.cgPoint(fromAppKit: NSEvent.mouseLocation))
+        let cg = ScreenGeometry.cgPoint(fromAppKit: NSEvent.mouseLocation)
+        mouseLocal = NSPoint(x: cg.x - contentOrigin.x, y: cg.y - contentOrigin.y)
+        hovered = candidate(atCG: cg)
         updateCursor()
         needsDisplay = true
     }
@@ -363,16 +366,37 @@ private final class ScreenshotPickerView: NSView {
                 context.stroke(rect.insetBy(dx: 1.5, dy: 1.5))
             }
         }
+        drawHint(in: context)
+    }
+
+    private func drawHint(in context: CGContext) {
+        let hint = hovered != nil ? "单击截窗口，拖动框选区域" : "拖动框选区域，Esc 取消"
+        let attributes: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 12, weight: .medium),
+            .foregroundColor: NSColor.white,
+        ]
+        let textSize = (hint as NSString).size(withAttributes: attributes)
+        let pillSize = NSSize(width: textSize.width + 16, height: textSize.height + 8)
+        var x = mouseLocal.x + 16
+        var y = mouseLocal.y + 18
+        if x + pillSize.width > bounds.maxX - 8 { x = mouseLocal.x - pillSize.width - 16 }
+        if y + pillSize.height > bounds.maxY - 8 { y = mouseLocal.y - pillSize.height - 18 }
+        x = max(8, min(x, bounds.maxX - pillSize.width - 8))
+        y = max(8, min(y, bounds.maxY - pillSize.height - 8))
+        let pill = NSRect(origin: NSPoint(x: x, y: y), size: pillSize)
+        context.setFillColor(NSColor.black.withAlphaComponent(0.72).cgColor)
+        context.addPath(CGPath(roundedRect: pill, cornerWidth: 6, cornerHeight: 6, transform: nil))
+        context.fillPath()
+        (hint as NSString).draw(at: NSPoint(x: x + 8, y: y + 4), withAttributes: attributes)
     }
 
     override func mouseMoved(with event: NSEvent) {
         guard anchorLocal == nil else { return }
+        mouseLocal = convert(event.locationInWindow, from: nil)
         let next = candidate(at: event)
-        if next?.window.windowID != hovered?.window.windowID {
-            hovered = next
-            needsDisplay = true
-        }
+        hovered = next
         updateCursor()
+        needsDisplay = true
     }
 
     override func mouseExited(with event: NSEvent) {
@@ -387,6 +411,7 @@ private final class ScreenshotPickerView: NSView {
     override func mouseDown(with event: NSEvent) {
         window?.makeFirstResponder(self)
         let point = convert(event.locationInWindow, from: nil)
+        mouseLocal = point
         anchorLocal = point
         dragRect = NSRect(origin: point, size: .zero)
         dragging = false
@@ -403,7 +428,7 @@ private final class ScreenshotPickerView: NSView {
             height: abs(point.y - anchor.y)
         )
         dragRect = rect
-        if rect.width >= 4 || rect.height >= 4 {
+        if rect.width >= 3 || rect.height >= 3 {
             dragging = true
             hovered = nil
         }
@@ -421,7 +446,7 @@ private final class ScreenshotPickerView: NSView {
             width: abs(point.x - anchor.x),
             height: abs(point.y - anchor.y)
         )
-        let wasDragging = dragging && rect.width >= 8 && rect.height >= 8
+        let wasDragging = dragging && rect.width >= 4 && rect.height >= 4
         dragging = false
         dragRect = nil
         needsDisplay = true

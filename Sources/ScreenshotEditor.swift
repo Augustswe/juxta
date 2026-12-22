@@ -481,8 +481,14 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
         let magnify = NSEvent.addLocalMonitorForEvents(matching: .magnify) { [weak self] event in
             MainActor.assumeIsolated {
                 guard let self, event.window === self.panel else { return event }
+                let factor = max(0.5, min(2, 1 + event.magnification))
+                if event.modifierFlags.contains(.option),
+                   let size = self.canvas.adjustTextSize(by: max(0.8, min(1.25, factor))) {
+                    HUD.shared.show("字号 \(Int(size.rounded()))")
+                    return nil
+                }
                 let anchor = self.canvas.convert(event.locationInWindow, from: nil)
-                self.canvas.zoom(by: max(0.5, min(2, 1 + event.magnification)), anchor: anchor)
+                self.canvas.zoom(by: factor, anchor: anchor)
                 self.showZoomHUD()
                 return nil
             }
@@ -492,6 +498,14 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
         let scroll = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
             MainActor.assumeIsolated {
                 guard let self, event.window === self.panel else { return event }
+                if event.modifierFlags.contains(.option) {
+                    let rawDelta = event.hasPreciseScrollingDeltas ? event.scrollingDeltaY : event.scrollingDeltaY * 10
+                    let factor = max(0.75, min(1.3, exp(rawDelta * 0.008)))
+                    if let size = self.canvas.adjustTextSize(by: factor) {
+                        HUD.shared.show("字号 \(Int(size.rounded()))")
+                        return nil
+                    }
+                }
                 if event.modifierFlags.contains(.control) {
                     let rawDelta = event.hasPreciseScrollingDeltas ? event.scrollingDeltaY : event.scrollingDeltaY * 10
                     let anchor = self.canvas.convert(event.locationInWindow, from: nil)
@@ -993,9 +1007,10 @@ final class AnnotationCanvasView: NSView, NSTextFieldDelegate {
     private var activeField: NSTextField?
     private var textAnchor: CGPoint?
     private var textFontPx: CGFloat = 36
-    private let textFieldFontSize: CGFloat = 18
+    private var currentTextFontSize: CGFloat = 18
     private var editingTextIndex: Int?
     private var pendingTextEditIndex: Int?
+    private var textResizeUndoAt: Date?
     private var selectedIndex: Int?
     private var moveIndex: Int?
     private var moveStart: CGPoint?
@@ -1037,6 +1052,49 @@ final class AnnotationCanvasView: NSView, NSTextFieldDelegate {
         displayScale = baseScale
         centerImage()
         needsDisplay = true
+    }
+
+    func adjustTextSize(by factor: CGFloat) -> CGFloat? {
+        guard factor.isFinite, factor > 0 else { return nil }
+        let scale = max(0.0001, displayScale)
+        if let field = activeField {
+            let currentView = field.font?.pointSize ?? currentTextFontSize
+            let nextView = min(max(currentView * factor, 10), 240)
+            textFontPx = nextView / scale
+            let font = NSFont.systemFont(ofSize: nextView, weight: .semibold)
+            field.font = font
+            let lineHeight = ceil(("Ag" as NSString).size(withAttributes: [.font: font]).height)
+            var frame = field.frame
+            frame.size.height = lineHeight
+            frame.size.width = max(frame.width, min(max(90, bounds.width - frame.minX - 4), 320))
+            field.frame = frame
+            if editingTextIndex == nil {
+                currentTextFontSize = nextView
+            }
+            needsDisplay = true
+            return nextView
+        }
+        if let index = selectedIndex, annotations.indices.contains(index), annotations[index].kind == .text {
+            let original = annotations[index]
+            let currentView = original.fontSize * scale
+            let nextView = min(max(currentView * factor, 10), 240)
+            let now = Date()
+            if textResizeUndoAt == nil || now.timeIntervalSince(textResizeUndoAt!) > 0.6 {
+                undoStack.append(annotations)
+                textResizeUndoAt = now
+            }
+            annotations[index].fontSize = nextView / scale
+            currentTextFontSize = nextView
+            needsDisplay = true
+            onChange?()
+            return nextView
+        }
+        if tool == .text {
+            let nextView = min(max(currentTextFontSize * factor, 10), 240)
+            currentTextFontSize = nextView
+            return nextView
+        }
+        return nil
     }
 
     func pan(by delta: CGSize) {
@@ -1181,6 +1239,7 @@ final class AnnotationCanvasView: NSView, NSTextFieldDelegate {
         }
         window?.makeFirstResponder(self)
         pendingTextEditIndex = nil
+        textResizeUndoAt = nil
         let anchorPoint = clamped(imagePoint(for: event))
         if let handle = handleHit(at: anchorPoint), let index = selectedIndex {
             startResizing(index: index, handle: handle)
@@ -1391,7 +1450,21 @@ final class AnnotationCanvasView: NSView, NSTextFieldDelegate {
                 ResizeHandlePoint(kind: .arrowStart, point: annotation.start),
                 ResizeHandlePoint(kind: .arrowEnd, point: annotation.end),
             ]
-        case .pen, .text:
+        case .text:
+            let rect = boundingBox(of: annotation)
+            let minX = rect.minX, maxX = rect.maxX, minY = rect.minY, maxY = rect.maxY
+            let midX = rect.midX, midY = rect.midY
+            return [
+                ResizeHandlePoint(kind: .topLeft, point: CGPoint(x: minX, y: maxY)),
+                ResizeHandlePoint(kind: .top, point: CGPoint(x: midX, y: maxY)),
+                ResizeHandlePoint(kind: .topRight, point: CGPoint(x: maxX, y: maxY)),
+                ResizeHandlePoint(kind: .right, point: CGPoint(x: maxX, y: midY)),
+                ResizeHandlePoint(kind: .bottomRight, point: CGPoint(x: maxX, y: minY)),
+                ResizeHandlePoint(kind: .bottom, point: CGPoint(x: midX, y: minY)),
+                ResizeHandlePoint(kind: .bottomLeft, point: CGPoint(x: minX, y: minY)),
+                ResizeHandlePoint(kind: .left, point: CGPoint(x: minX, y: midY)),
+            ]
+        case .pen:
             return []
         }
     }
@@ -1412,7 +1485,76 @@ final class AnnotationCanvasView: NSView, NSTextFieldDelegate {
 
     private func resized(_ annotation: ScreenshotMarkup.Annotation, handle: ResizeHandleKind, to point: CGPoint) -> ScreenshotMarkup.Annotation {
         var copy = annotation
-        let minSide = max(2, 6 / max(0.0001, displayScale))
+        let scale = max(0.0001, displayScale)
+        if annotation.kind == .text, handle != .arrowStart, handle != .arrowEnd {
+            let box = boundingBox(of: annotation)
+            let minSide = max(4, 12 / scale)
+            var left = box.minX
+            var right = box.maxX
+            var bottom = box.minY
+            var top = box.maxY
+            let x = min(max(0, point.x), CGFloat(cgImage.width))
+            let y = min(max(0, point.y), CGFloat(cgImage.height))
+            switch handle {
+            case .topLeft:
+                left = min(x, right - minSide)
+                top = max(y, bottom + minSide)
+            case .top:
+                top = max(y, bottom + minSide)
+            case .topRight:
+                right = max(x, left + minSide)
+                top = max(y, bottom + minSide)
+            case .right:
+                right = max(x, left + minSide)
+            case .bottomRight:
+                right = max(x, left + minSide)
+                bottom = min(y, top - minSide)
+            case .bottom:
+                bottom = min(y, top - minSide)
+            case .bottomLeft:
+                left = min(x, right - minSide)
+                bottom = min(y, top - minSide)
+            case .left:
+                left = min(x, right - minSide)
+            default:
+                break
+            }
+            let widthRatio = max(minSide, right - left) / max(0.001, box.width)
+            let heightRatio = max(minSide, top - bottom) / max(0.001, box.height)
+            let factor: CGFloat
+            switch handle {
+            case .left, .right:
+                factor = widthRatio
+            case .top, .bottom:
+                factor = heightRatio
+            default:
+                factor = (widthRatio + heightRatio) / 2
+            }
+            let minFont = 10 / scale
+            let maxFont = 240 / scale
+            let newFont = min(max(annotation.fontSize * factor, minFont), maxFont)
+            let actual = newFont / max(0.001, annotation.fontSize)
+            let scaledWidth = box.width * actual
+            let scaledHeight = box.height * actual
+            var newLeft = box.minX
+            var newBottom = box.minY
+            switch handle {
+            case .left, .topLeft, .bottomLeft:
+                newLeft = box.maxX - scaledWidth
+            default:
+                break
+            }
+            switch handle {
+            case .bottom, .bottomLeft, .bottomRight:
+                newBottom = box.maxY - scaledHeight
+            default:
+                break
+            }
+            copy.fontSize = newFont
+            copy.start = CGPoint(x: newLeft, y: newBottom)
+            return copy
+        }
+        let minSide = max(2, 6 / scale)
         switch handle {
         case .arrowStart:
             copy.start = point
@@ -1617,8 +1759,8 @@ final class AnnotationCanvasView: NSView, NSTextFieldDelegate {
         presentTextEditor(
             anchor: imagePoint,
             initial: "",
-            fontPx: textFieldFontSize / max(0.0001, displayScale),
-            fieldFontSize: textFieldFontSize,
+            fontPx: currentTextFontSize / max(0.0001, displayScale),
+            fieldFontSize: currentTextFontSize,
             color: ScreenshotMarkup.staticColor(currentColor),
             editingIndex: nil
         )
@@ -1701,10 +1843,11 @@ final class AnnotationCanvasView: NSView, NSTextFieldDelegate {
                 undoStack.append(annotations)
                 annotations.remove(at: index)
                 selectedIndex = nil
-            } else if text != original.text || color != original.color {
+            } else if text != original.text || color != original.color || abs(fontPx - original.fontSize) > 0.001 {
                 undoStack.append(annotations)
                 annotations[index].text = text
                 annotations[index].color = color
+                annotations[index].fontSize = fontPx
             } else {
                 onChange?()
             }
@@ -1765,6 +1908,7 @@ final class AnnotationCanvasView: NSView, NSTextFieldDelegate {
         moveOriginal = nil
         moveSnapshot = nil
         moveChanged = false
+        textResizeUndoAt = nil
         activeResizeCleanup()
         needsDisplay = true
         onChange?()

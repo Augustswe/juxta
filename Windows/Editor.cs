@@ -158,6 +158,9 @@ sealed class ScreenshotEditor
     Color activeTextColor = Color.Red;
     int editingTextIndex = -1;
     int pendingTextEditIndex = -1;
+    float currentTextViewSize = TextFontView;
+    float activeTextFontViewSize = TextFontView;
+    DateTime lastTextResizeAt = DateTime.MinValue;
     IDisposable? activeEditFont;
 
     ScreenshotEditor(CaptureItem item, bool fullScreen, Rectangle anchor)
@@ -398,6 +401,54 @@ sealed class ScreenshotEditor
         displayScale = baseScale;
         CenterImage();
         Render();
+    }
+
+    float? AdjustTextSize(float factor)
+    {
+        if (!float.IsFinite(factor) || factor <= 0) return null;
+        float scale = Math.Max(0.0001f, displayScale);
+        if (activeEdit != default)
+        {
+            float currentView = activeTextFontViewSize > 0 ? activeTextFontViewSize : TextFontView;
+            float nextView = Math.Clamp(currentView * factor, 10f, 240f);
+            activeTextFontViewSize = nextView;
+            textFontPx = nextView / scale;
+            if (editingTextIndex < 0) currentTextViewSize = nextView;
+            try
+            {
+                var replacement = PInvoke.CreateFont(
+                    -(int)MathF.Round(nextView), 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 0, 0, "Microsoft YaHei UI");
+                var previous = activeEditFont;
+                activeEditFont = replacement;
+                PInvoke.SendMessage(activeEdit, WmSetFont, new WPARAM((nuint)(nint)replacement.DangerousGetHandle()), 1);
+                previous?.Dispose();
+            }
+            catch
+            {
+            }
+            return nextView;
+        }
+        if (selectedIndex >= 0 && selectedIndex < annotations.Count && annotations[selectedIndex].Kind == AnnotationKind.Text)
+        {
+            var annotation = annotations[selectedIndex];
+            float currentView = annotation.FontSize * scale;
+            float nextView = Math.Clamp(currentView * factor, 10f, 240f);
+            if ((DateTime.Now - lastTextResizeAt).TotalSeconds > 0.6)
+            {
+                undoStack.Add(CloneAnnotations(annotations));
+                lastTextResizeAt = DateTime.Now;
+            }
+            annotations[selectedIndex].FontSize = nextView / scale;
+            currentTextViewSize = nextView;
+            Render();
+            return nextView;
+        }
+        if (tool == AnnotationKind.Text)
+        {
+            currentTextViewSize = Math.Clamp(currentTextViewSize * factor, 10f, 240f);
+            return currentTextViewSize;
+        }
+        return null;
     }
 
     void PanBy(float dx, float dy)
@@ -1269,6 +1320,12 @@ sealed class ScreenshotEditor
         var screen = ScreenPoint(lParam);
         var view = new PointF(screen.X - windowX, screen.Y - windowY);
         bool ctrl = (PInvoke.GetKeyState(VkControl) & 0x8000) != 0;
+        bool alt = (PInvoke.GetKeyState(0x12) & 0x8000) != 0;
+        if (alt)
+        {
+            float factor = MathF.Pow(1.1f, delta / 120f);
+            if (AdjustTextSize(factor).HasValue) return;
+        }
         if (ctrl)
         {
             float factor = MathF.Pow(1.0015f, delta);
@@ -1440,6 +1497,20 @@ sealed class ScreenshotEditor
             list.Add(new HandlePoint(ResizeHandle.ArrowStart, a.Start));
             list.Add(new HandlePoint(ResizeHandle.ArrowEnd, a.End));
         }
+        else if (a.Kind == AnnotationKind.Text)
+        {
+            var r = BoundingBox(a);
+            float mx = r.X + r.Width / 2f;
+            float my = r.Y + r.Height / 2f;
+            list.Add(new HandlePoint(ResizeHandle.TopLeft, new PointF(r.Left, r.Top)));
+            list.Add(new HandlePoint(ResizeHandle.Top, new PointF(mx, r.Top)));
+            list.Add(new HandlePoint(ResizeHandle.TopRight, new PointF(r.Right, r.Top)));
+            list.Add(new HandlePoint(ResizeHandle.Right, new PointF(r.Right, my)));
+            list.Add(new HandlePoint(ResizeHandle.BottomRight, new PointF(r.Right, r.Bottom)));
+            list.Add(new HandlePoint(ResizeHandle.Bottom, new PointF(mx, r.Bottom)));
+            list.Add(new HandlePoint(ResizeHandle.BottomLeft, new PointF(r.Left, r.Bottom)));
+            list.Add(new HandlePoint(ResizeHandle.Left, new PointF(r.Left, my)));
+        }
         return list;
     }
 
@@ -1466,9 +1537,89 @@ sealed class ScreenshotEditor
     Annotation Resized(Annotation original, ResizeHandle handle, PointF point)
     {
         var copy = original.Clone();
-        float minSide = Math.Max(2f, 6f / Math.Max(0.0001f, displayScale));
+        float scale = Math.Max(0.0001f, displayScale);
         float x = Math.Clamp(point.X, 0, source.Width);
         float y = Math.Clamp(point.Y, 0, source.Height);
+        if (original.Kind == AnnotationKind.Text && handle != ResizeHandle.ArrowStart && handle != ResizeHandle.ArrowEnd)
+        {
+            var box = BoundingBox(original);
+            float textMinSide = Math.Max(4f, 12f / scale);
+            float tLeft = box.Left, tRight = box.Right, tTop = box.Top, tBottom = box.Bottom;
+            switch (handle)
+            {
+                case ResizeHandle.TopLeft:
+                    tLeft = Math.Min(x, tRight - textMinSide);
+                    tTop = Math.Min(y, tBottom - textMinSide);
+                    break;
+                case ResizeHandle.Top:
+                    tTop = Math.Min(y, tBottom - textMinSide);
+                    break;
+                case ResizeHandle.TopRight:
+                    tRight = Math.Max(x, tLeft + textMinSide);
+                    tTop = Math.Min(y, tBottom - textMinSide);
+                    break;
+                case ResizeHandle.Right:
+                    tRight = Math.Max(x, tLeft + textMinSide);
+                    break;
+                case ResizeHandle.BottomRight:
+                    tRight = Math.Max(x, tLeft + textMinSide);
+                    tBottom = Math.Max(y, tTop + textMinSide);
+                    break;
+                case ResizeHandle.Bottom:
+                    tBottom = Math.Max(y, tTop + textMinSide);
+                    break;
+                case ResizeHandle.BottomLeft:
+                    tLeft = Math.Min(x, tRight - textMinSide);
+                    tBottom = Math.Max(y, tTop + textMinSide);
+                    break;
+                case ResizeHandle.Left:
+                    tLeft = Math.Min(x, tRight - textMinSide);
+                    break;
+            }
+            float widthRatio = Math.Max(textMinSide, tRight - tLeft) / Math.Max(0.001f, box.Width);
+            float heightRatio = Math.Max(textMinSide, tBottom - tTop) / Math.Max(0.001f, box.Height);
+            float factor;
+            switch (handle)
+            {
+                case ResizeHandle.Left:
+                case ResizeHandle.Right:
+                    factor = widthRatio;
+                    break;
+                case ResizeHandle.Top:
+                case ResizeHandle.Bottom:
+                    factor = heightRatio;
+                    break;
+                default:
+                    factor = (widthRatio + heightRatio) / 2f;
+                    break;
+            }
+            float newFont = Math.Clamp(original.FontSize * factor, 10f / scale, 240f / scale);
+            float actual = newFont / Math.Max(0.001f, original.FontSize);
+            float scaledWidth = box.Width * actual;
+            float scaledHeight = box.Height * actual;
+            float newLeft = box.Left;
+            float newTop = box.Top;
+            switch (handle)
+            {
+                case ResizeHandle.Left:
+                case ResizeHandle.TopLeft:
+                case ResizeHandle.BottomLeft:
+                    newLeft = box.Right - scaledWidth;
+                    break;
+            }
+            switch (handle)
+            {
+                case ResizeHandle.Top:
+                case ResizeHandle.TopLeft:
+                case ResizeHandle.TopRight:
+                    newTop = box.Bottom - scaledHeight;
+                    break;
+            }
+            copy.FontSize = newFont;
+            copy.Start = new PointF(newLeft, newTop);
+            return copy;
+        }
+        float minSide = Math.Max(2f, 6f / scale);
         if (handle == ResizeHandle.ArrowStart)
         {
             copy.Start = point;
@@ -1631,8 +1782,8 @@ sealed class ScreenshotEditor
         OpenTextEditor(
             anchor,
             "",
-            TextFontView / Math.Max(0.0001f, displayScale),
-            TextFontView,
+            currentTextViewSize / Math.Max(0.0001f, displayScale),
+            currentTextViewSize,
             currentColor,
             -1);
     }
@@ -1657,6 +1808,7 @@ sealed class ScreenshotEditor
         textFontPx = fontPx;
         activeTextColor = color;
         editingTextIndex = editingIndex;
+        activeTextFontViewSize = fontViewSize;
         var view = ToView(anchor);
         int sx = windowX + (int)MathF.Round(view.X);
         int sy = windowY + (int)MathF.Round(view.Y) - 2;
@@ -1752,11 +1904,12 @@ sealed class ScreenshotEditor
                 if (selectedIndex == editingIndex || selectedIndex >= annotations.Count)
                     selectedIndex = -1;
             }
-            else if (text != original.Text || activeTextColor.ToArgb() != original.Color.ToArgb())
+            else if (text != original.Text || activeTextColor.ToArgb() != original.Color.ToArgb() || MathF.Abs(textFontPx - original.FontSize) > 0.001f)
             {
                 undoStack.Add(CloneAnnotations(annotations));
                 annotations[editingIndex].Text = text;
                 annotations[editingIndex].Color = activeTextColor;
+                annotations[editingIndex].FontSize = textFontPx;
             }
         }
         else if (!string.IsNullOrEmpty(text))

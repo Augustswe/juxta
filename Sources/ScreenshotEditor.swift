@@ -150,7 +150,6 @@ enum ScreenshotMarkup {
 }
 
 enum EditorTool: Int, CaseIterable {
-    case move
     case rectangle
     case ellipse
     case arrow
@@ -159,7 +158,6 @@ enum EditorTool: Int, CaseIterable {
 
     var symbolName: String {
         switch self {
-        case .move: return "cursorarrow"
         case .rectangle: return "rectangle"
         case .ellipse: return "circle"
         case .arrow: return "arrow.up.right"
@@ -170,7 +168,6 @@ enum EditorTool: Int, CaseIterable {
 
     var title: String {
         switch self {
-        case .move: return "移动/选择 (V)"
         case .rectangle: return "矩形框选 (R)"
         case .ellipse: return "椭圆框选 (O)"
         case .arrow: return "箭头 (A)"
@@ -181,7 +178,6 @@ enum EditorTool: Int, CaseIterable {
 
     var shortcut: String {
         switch self {
-        case .move: return "v"
         case .rectangle: return "r"
         case .ellipse: return "o"
         case .arrow: return "a"
@@ -192,7 +188,6 @@ enum EditorTool: Int, CaseIterable {
 
     var shapeKind: ScreenshotMarkup.ShapeKind {
         switch self {
-        case .move: return .rectangle
         case .rectangle: return .rectangle
         case .ellipse: return .ellipse
         case .arrow: return .arrow
@@ -224,7 +219,7 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
     private var undoButton: EditorIconButton!
     private var colorWell: NSColorWell!
 
-    private static let barSize = NSSize(width: 700, height: 38)
+    private static let barSize = NSSize(width: 660, height: 38)
     private static let barGap: CGFloat = 6
 
     init(cgImage: CGImage, fullScreen: Bool) {
@@ -468,10 +463,15 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
                 return event
             }
         }
-        if flags.isEmpty, let key = event.charactersIgnoringModifiers?.lowercased(),
-           let tool = EditorTool.allCases.first(where: { $0.shortcut == key }) {
-            select(tool: tool)
-            return nil
+        if flags.isEmpty, let key = event.charactersIgnoringModifiers?.lowercased() {
+            if key == "v" {
+                select(tool: nil)
+                return nil
+            }
+            if let tool = EditorTool.allCases.first(where: { $0.shortcut == key }) {
+                select(tool: tool)
+                return nil
+            }
         }
         if flags.isEmpty, event.keyCode == 51 || event.keyCode == 117 {
             canvas.deleteLast()
@@ -480,7 +480,7 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
         return event
     }
 
-    private func select(tool: EditorTool) {
+    private func select(tool: EditorTool?) {
         canvas.commitText()
         canvas.tool = tool
         panel.makeFirstResponder(canvas)
@@ -497,7 +497,7 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
 
     private func refreshControls() {
         for button in toolButtons {
-            button.selected = button.tag == canvas.tool.rawValue
+            button.selected = canvas.tool.map { button.tag == $0.rawValue } ?? false
         }
         for swatch in swatches {
             swatch.selected = swatch.color == canvas.currentColor
@@ -507,8 +507,8 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
 
     @objc private func toolClicked(_ sender: EditorIconButton) {
         guard let tool = EditorTool(rawValue: sender.tag) else { return }
-        if tool == canvas.tool, tool != .move {
-            select(tool: .move)
+        if tool == canvas.tool {
+            select(tool: nil)
         } else {
             select(tool: tool)
         }
@@ -783,9 +783,9 @@ final class AnnotationCanvasView: NSView, NSTextFieldDelegate {
     var annotations: [ScreenshotMarkup.Annotation] = [] {
         didSet { onChange?() }
     }
-    var tool: EditorTool = .move {
+    var tool: EditorTool? {
         didSet {
-            if tool != .move { selectedIndex = nil }
+            if tool != nil { selectedIndex = nil }
             needsDisplay = true
             window?.invalidateCursorRects(for: self)
         }
@@ -829,7 +829,7 @@ final class AnnotationCanvasView: NSView, NSTextFieldDelegate {
     override var isOpaque: Bool { false }
 
     override func resetCursorRects() {
-        addCursorRect(bounds, cursor: tool == .move ? .arrow : .crosshair)
+        addCursorRect(bounds, cursor: tool == nil ? .arrow : .crosshair)
     }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -844,7 +844,7 @@ final class AnnotationCanvasView: NSView, NSTextFieldDelegate {
         if let draft {
             ScreenshotMarkup.draw(draft, in: ctx, scale: displayScale)
         }
-        if tool == .move, let selectedIndex {
+        if let selectedIndex {
             drawSelectionOutline(index: selectedIndex, in: ctx)
         }
     }
@@ -869,13 +869,16 @@ final class AnnotationCanvasView: NSView, NSTextFieldDelegate {
             return
         }
         window?.makeFirstResponder(self)
-        let activeTool = tool
         let anchorPoint = clamped(imagePoint(for: event))
-        if activeTool == .move {
-            beginMove(at: anchorPoint)
+        if let index = hitIndex(at: anchorPoint) {
+            startMoving(index: index, at: anchorPoint)
             return
         }
         selectedIndex = nil
+        guard let activeTool = tool else {
+            needsDisplay = true
+            return
+        }
         if activeTool == .text {
             beginText(at: anchorPoint)
             return
@@ -897,7 +900,7 @@ final class AnnotationCanvasView: NSView, NSTextFieldDelegate {
     }
 
     override func mouseDragged(with event: NSEvent) {
-        if tool == .move {
+        if moveIndex != nil {
             guard let index = moveIndex, let start = moveStart, let original = moveOriginal else { return }
             let point = clamped(imagePoint(for: event))
             var dx = point.x - start.x
@@ -975,14 +978,7 @@ final class AnnotationCanvasView: NSView, NSTextFieldDelegate {
         needsDisplay = true
     }
 
-    private func beginMove(at point: CGPoint) {
-        guard let index = hitIndex(at: point) else {
-            if selectedIndex != nil {
-                selectedIndex = nil
-                needsDisplay = true
-            }
-            return
-        }
+    private func startMoving(index: Int, at point: CGPoint) {
         selectedIndex = index
         moveIndex = index
         moveStart = point
@@ -1046,9 +1042,31 @@ final class AnnotationCanvasView: NSView, NSTextFieldDelegate {
             let annotation = annotations[index]
             switch annotation.kind {
             case .rectangle, .ellipse:
-                let box = rectBetween(annotation.start, annotation.end)
-                    .insetBy(dx: -max(slop, annotation.lineWidth / 2), dy: -max(slop, annotation.lineWidth / 2))
-                if box.contains(point) { return index }
+                let rect = rectBetween(annotation.start, annotation.end)
+                let tolerance = max(slop, annotation.lineWidth / 2 + 5 / scale)
+                let distanceToOutline: CGFloat
+                if annotation.kind == .ellipse {
+                    let rx = max(rect.width / 2, 0.001)
+                    let ry = max(rect.height / 2, 0.001)
+                    let nx = (point.x - rect.midX) / rx
+                    let ny = (point.y - rect.midY) / ry
+                    distanceToOutline = abs(sqrt(nx * nx + ny * ny) - 1) * min(rx, ry)
+                } else {
+                    let dx = max(rect.minX - point.x, 0, point.x - rect.maxX)
+                    let dy = max(rect.minY - point.y, 0, point.y - rect.maxY)
+                    let outside = hypot(dx, dy)
+                    if outside > 0 {
+                        distanceToOutline = outside
+                    } else {
+                        distanceToOutline = min(
+                            point.x - rect.minX,
+                            rect.maxX - point.x,
+                            point.y - rect.minY,
+                            rect.maxY - point.y
+                        )
+                    }
+                }
+                if distanceToOutline <= tolerance { return index }
             case .arrow:
                 let tolerance = max(slop, annotation.lineWidth / 2 + 4 / scale)
                 let head = max(annotation.lineWidth * 3.4, 11 / scale)

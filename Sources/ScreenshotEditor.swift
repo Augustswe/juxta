@@ -40,6 +40,7 @@ enum ScreenshotMarkup {
         var points: [CGPoint] = []
         var text: String = ""
         var fontSize: CGFloat = 36
+        var filled: Bool = true
     }
 
     static func staticColor(_ color: NSColor) -> NSColor {
@@ -61,7 +62,6 @@ enum ScreenshotMarkup {
                 height: abs(end.y - start.y)
             )
             ctx.saveGState()
-            ctx.setFillColor(color.withAlphaComponent(0.16).cgColor)
             ctx.setStrokeColor(color.cgColor)
             ctx.setLineWidth(lineWidth)
             if annotation.kind == .rectangle {
@@ -69,7 +69,12 @@ enum ScreenshotMarkup {
             } else {
                 ctx.addEllipse(in: rect)
             }
-            ctx.drawPath(using: .fillStroke)
+            if annotation.filled {
+                ctx.setFillColor(color.withAlphaComponent(0.16).cgColor)
+                ctx.drawPath(using: .fillStroke)
+            } else {
+                ctx.strokePath()
+            }
             ctx.restoreGState()
 
         case .arrow:
@@ -218,10 +223,11 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
     ]
     private var swatches: [ColorSwatchButton] = []
     private var toolButtons: [EditorIconButton] = []
+    private var fillButton: EditorIconButton!
     private var undoButton: EditorIconButton!
     private var colorWell: NSColorWell!
 
-    private static let barSize = NSSize(width: 660, height: 38)
+    private static let barSize = NSSize(width: 696, height: 38)
     private static let barGap: CGFloat = 6
 
     init(cgImage: CGImage, fullScreen: Bool) {
@@ -391,6 +397,11 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
         widthSlider.controlSize = .small
         widthSlider.toolTip = "线条粗细：\(String(format: "%.1f", canvas.currentLineWidth))"
 
+        let fill = EditorIconButton(symbolName: "square.fill", tooltip: "框线填充：有填充（点击改为无填充）(F)")
+        fill.target = self
+        fill.action = #selector(fillClicked)
+        fillButton = fill
+
         let undo = EditorIconButton(symbolName: "arrow.uturn.backward", tooltip: "撤销 (⌘Z)")
         undo.target = self
         undo.action = #selector(undoClicked)
@@ -421,6 +432,7 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
             swatches: swatches,
             colorWell: colorWell,
             widthSlider: widthSlider,
+            fill: fill,
             undo: undo,
             copy: copy,
             pin: pin,
@@ -527,6 +539,10 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
                 select(tool: nil)
                 return nil
             }
+            if key == "f" {
+                toggleFill()
+                return nil
+            }
             if let tool = EditorTool.allCases.first(where: { $0.shortcut == key }) {
                 select(tool: tool)
                 return nil
@@ -561,7 +577,23 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
         for swatch in swatches {
             swatch.selected = swatch.color == canvas.currentColor
         }
+        fillButton.selected = canvas.fillEnabled
+        fillButton.update(
+            symbolName: canvas.fillEnabled ? "square.fill" : "square",
+            tooltip: canvas.fillEnabled ? "框线填充：有填充（点击改为无填充）(F)" : "框线填充：无填充（点击改为有填充）(F)"
+        )
         undoButton.isEnabled = canvas.canUndo
+    }
+
+    private func toggleFill() {
+        canvas.commitText()
+        canvas.fillEnabled.toggle()
+        refreshControls()
+    }
+
+    @objc private func fillClicked() {
+        toggleFill()
+        panel.makeFirstResponder(canvas)
     }
 
     @objc private func toolClicked(_ sender: EditorIconButton) {
@@ -770,6 +802,7 @@ final class CompactBarView: NSVisualEffectView {
     private var swatches: [NSView] = []
     private var colorWell: NSColorWell?
     private var widthSlider: NSSlider?
+    private var fillButton: NSView?
     private var undoButton: NSView?
     private var copyButton: NSView?
     private var pinButton: NSView?
@@ -820,6 +853,7 @@ final class CompactBarView: NSVisualEffectView {
         swatches: [NSView],
         colorWell: NSColorWell,
         widthSlider: NSSlider,
+        fill: NSView,
         undo: NSView,
         copy: NSView,
         pin: NSView,
@@ -831,13 +865,14 @@ final class CompactBarView: NSVisualEffectView {
         self.swatches = swatches
         self.colorWell = colorWell
         self.widthSlider = widthSlider
+        self.fillButton = fill
         self.undoButton = undo
         self.copyButton = copy
         self.pinButton = pin
         self.saveButton = save
         self.closeButton = close
         self.confirmButton = confirm
-        for view in tools + swatches + [colorWell, widthSlider, undo, copy, pin, save, close, confirm] {
+        for view in tools + swatches + [colorWell, widthSlider, fill, undo, copy, pin, save, close, confirm] {
             super.addSubview(view)
         }
         needsLayout = true
@@ -866,6 +901,7 @@ final class CompactBarView: NSVisualEffectView {
         separators[1].frame = NSRect(x: x, y: 10, width: 1, height: bounds.height - 20)
         x += 9
         widthSlider?.frame = NSRect(x: x, y: centerY - 10, width: 96, height: 20)
+        fillButton?.frame = NSRect(x: x + 96 + 6, y: centerY - 14, width: 28, height: 28)
 
         var right = bounds.width - 10
         for button in [confirmButton, closeButton, saveButton, pinButton, copyButton].compactMap({ $0 }) {
@@ -911,6 +947,7 @@ final class AnnotationCanvasView: NSView, NSTextFieldDelegate {
     }
     var currentColor: NSColor = .systemRed
     var currentLineWidth: CGFloat = 4.5
+    var fillEnabled = true
     var allowsWindowDrag = false
     var onChange: (() -> Void)?
     var onClose: (() -> Void)?
@@ -1092,6 +1129,7 @@ final class AnnotationCanvasView: NSView, NSTextFieldDelegate {
             start: anchorPoint,
             end: anchorPoint
         )
+        annotation.filled = fillEnabled
         undoStack.append(annotations)
         if activeTool == .pen {
             annotation.points = [anchorPoint]
@@ -1619,8 +1657,8 @@ final class AnnotationCanvasView: NSView, NSTextFieldDelegate {
 
 @MainActor
 final class EditorIconButton: NSButton {
-    private let symbolName: String
-    private let tooltipText: String
+    private var symbolName: String
+    private var tooltipText: String
     private let secondary: Bool
     private let primary: Bool
     private var hovering = false
@@ -1647,6 +1685,14 @@ final class EditorIconButton: NSButton {
 
     override var acceptsFirstResponder: Bool { false }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    func update(symbolName: String, tooltip: String) {
+        guard self.symbolName != symbolName || tooltipText != tooltip else { return }
+        self.symbolName = symbolName
+        tooltipText = tooltip
+        toolTip = tooltip
+        needsDisplay = true
+    }
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()

@@ -463,7 +463,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         alert.informativeText = """
         菜单栏右上角的图钉就是它。截图之后，可以把图片浮在任何窗口上对照。
 
-        1. 用任意方式截图。复制到剪贴板的、以及系统截图文件夹里的新图，都会被记住。也可以按 \(key(capture, "菜单里的框选")) 自己框选，框选时按空格可改为截整个窗口。按 \(key(full, "截取整个屏幕")) 会截下鼠标所在的整块屏幕，文件在「图片/贴图工具」。截图后不会自动贴上，想贴的时候再按 \(key(pin, "贴上最近的图片"))。
+        1. 用任意方式截图。复制到剪贴板的、以及系统截图文件夹里的新图，都会被记住。也可以按 \(key(capture, "菜单里的框选")) 自己框选，框选时按空格可改为截整个窗口。按 \(key(full, "截取整个屏幕")) 会截下鼠标所在的整块屏幕。自己截的图不会直接贴上，而是打开编辑窗口：可以框选、画椭圆和箭头、涂画、写入文字，选择颜色和粗细，撤销后复制、贴上或保存。复制完想贴的时候再按 \(key(pin, "贴上最近的图片"))。
         按 \(key(record, "开始录制")) 可以选录整块屏幕、某个窗口或框选一块区域，按 Esc、再按一次快捷键，或点菜单栏上的「停止」结束。选窗口时像系统自带截图一样，鼠标移到哪个窗口就高亮哪个，单击即可开始录制。录制时打开的速记画板会一起录进视频。视频在「影片/贴图工具」，不含麦克风。
         2. 按 \(key(pin, "贴上最近的图片")) 把最近一张图贴到屏幕上。如果光标在输入框里，图片会贴进这个输入框；否则贴到鼠标所在的窗口上，一直浮在上面。
         3. 拖动移动。鼠标按住 Control 再滚动滚轮来缩放，触控板用两指捏合。点一下图片后，方向键按 1 个屏幕像素微调，按住 Shift 是 10 像素。再按 Esc 关闭这张贴图。
@@ -518,6 +518,32 @@ private func runSelfTest() -> Int32 {
         fputs("ocr failed\n", stderr)
         return 1
     }
+    let blank = NSImage(size: NSSize(width: 100, height: 100), flipped: false) { rect in
+        NSColor.white.setFill()
+        rect.fill()
+        return true
+    }
+    guard let blankCG = ImageDecoding.cgImage(from: blank) else {
+        fputs("editor base image failed\n", stderr)
+        return 1
+    }
+    let testWidth = blankCG.width
+    let testHeight = blankCG.height
+    guard let marked = ScreenshotMarkup.flatten(cgImage: blankCG, annotations: [
+              .init(kind: .rectangle, color: .systemRed, lineWidth: 10, start: .zero, end: CGPoint(x: testWidth, y: testHeight)),
+              .init(kind: .text, color: .black, lineWidth: 4, start: CGPoint(x: 20, y: 30), end: CGPoint(x: 20, y: 30), text: "编辑测试", fontSize: 24),
+          ]),
+          marked.width == testWidth, marked.height == testHeight else {
+        fputs("editor flatten failed\n", stderr)
+        return 1
+    }
+    let sampled = NSBitmapImageRep(cgImage: marked)
+    if let center = sampled.colorAt(x: testWidth / 2, y: testHeight / 2)?.usingColorSpace(.sRGB),
+       center.blueComponent > 0.95 {
+        fputs("editor annotation not drawn\n", stderr)
+        return 1
+    }
+
     let failures = MainActor.assumeIsolated { NoteSelfTest.run() }
     for failure in failures {
         fputs("note self-test failed: \(failure)\n", stderr)

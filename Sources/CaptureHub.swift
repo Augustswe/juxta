@@ -174,9 +174,13 @@ final class CaptureHub {
                         }
                         return
                     }
-                    _ = self.ingestClipboard(policy: .force)
+                    let item = self.ingestClipboard(policy: .force)
                     if !intoNote {
-                        HUD.shared.show(self.screenshotHint("已截图"))
+                        if let item {
+                            ScreenshotEditor.shared.open(cgImage: item.cgImage)
+                        } else {
+                            HUD.shared.show(self.screenshotHint("已截图"))
+                        }
                     }
                 }
             }
@@ -207,11 +211,11 @@ final class CaptureHub {
         if let data = rep.representation(using: .png, properties: [:]) {
             try? data.write(to: url)
         }
-        guard remember(image: image, title: url.lastPathComponent, source: .screenshot, date: Date()) != nil else {
+        guard let item = remember(image: image, title: url.lastPathComponent, source: .screenshot, date: Date()) else {
             HUD.shared.show("无法读取截图")
             return
         }
-        HUD.shared.show(screenshotHint("已截取整个屏幕，保存在「图片/贴图工具」"))
+        ScreenshotEditor.shared.open(cgImage: item.cgImage)
     }
 
     static func mediaFolder(pictures: Bool) -> URL {

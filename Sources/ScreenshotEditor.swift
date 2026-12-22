@@ -1656,8 +1656,9 @@ final class AnnotationCanvasView: NSView, NSTextFieldDelegate {
         let measured = (initial as NSString).size(withAttributes: [.font: font]).width
         let available = max(90, bounds.width - max(0, originX) - 4)
         let width = max(90, min(available, max(120, min(320, measured + 24))))
-        let height = ceil(fieldFontSize * 1.5)
-        let field = NSTextField(frame: NSRect(x: max(0, originX), y: max(0, originY - 2), width: width, height: height))
+        // 输入框的单元格会按行高居中文字，并与注释的 draw(at:) 有约 2pt 左边距差；按同样行高和偏移摆放，编辑与提交后的文字位置保持一致。
+        let lineHeight = ceil(("Ag" as NSString).size(withAttributes: [.font: font]).height)
+        let field = NSTextField(frame: NSRect(x: max(0, originX - 2), y: max(0, originY), width: width, height: lineHeight))
         field.isBordered = false
         field.drawsBackground = false
         field.isEditable = true
@@ -1673,6 +1674,8 @@ final class AnnotationCanvasView: NSView, NSTextFieldDelegate {
         field.delegate = self
         addSubview(field)
         activeField = field
+        needsDisplay = true
+        displayIfNeeded()
         window?.makeFirstResponder(field)
         if let editor = field.currentEditor() {
             let length = (initial as NSString).length

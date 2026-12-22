@@ -1,4 +1,5 @@
 import AppKit
+import ServiceManagement
 import UniformTypeIdentifiers
 
 @main
@@ -29,6 +30,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem!
     private let menu = NSMenu()
     private var hotkeySettings: HotkeySettingsController?
+    private let helpController = HelpWindowController()
     private let timeFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.dateFormat = "HH:mm:ss"
@@ -41,16 +43,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             exit(status)
         }
 
+        AppInfo.migrateLegacyDataIfNeeded()
         NSApp.setActivationPolicy(.accessory)
         NSWindow.allowsAutomaticWindowTabbing = false
         installMainMenu()
+        helpController.onOpenHotkeys = { [weak self] in
+            self?.showHotkeySettings()
+        }
 
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         if let button = statusItem.button {
-            let image = NSImage(systemSymbolName: "pin.fill", accessibilityDescription: "贴图工具")
+            let image = NSImage(systemSymbolName: "photo.on.rectangle.angled", accessibilityDescription: AppInfo.name)
             image?.isTemplate = true
             button.image = image
-            button.toolTip = "贴图工具"
+            button.toolTip = AppInfo.name
         }
         menu.delegate = self
         statusItem.menu = menu
@@ -107,7 +113,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if !CommandLine.arguments.contains("--no-welcome"),
            !UserDefaults.standard.bool(forKey: "didShowWelcome") {
             UserDefaults.standard.set(true, forKey: "didShowWelcome")
-            showHelp(firstLaunch: true)
+            showHelp(firstLaunch: true, launch: true)
         }
     }
 
@@ -142,8 +148,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         settings.target = self
         appMenu.addItem(settings)
         appMenu.addItem(.separator())
-        appMenu.addItem(NSMenuItem(title: "退出贴图工具", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
-        addSubmenu(appMenu, title: "贴图工具", to: main)
+        appMenu.addItem(NSMenuItem(title: "退出\(AppInfo.name)", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
+        addSubmenu(appMenu, title: AppInfo.name, to: main)
 
         let file = NSMenu(title: "文件")
         file.addItem(entry("新建画板", #selector(NoteWindow.noteNewBoard(_:)), "n"))
@@ -273,6 +279,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         clipboard.state = CaptureHub.shared.autoPinClipboard ? .on : .off
         let shots = add("系统新截图自动贴上", action: #selector(toggleAutoShots))
         shots.state = CaptureHub.shared.autoPinScreenshots ? .on : .off
+        let launchAtLogin = add("开机自动启动", action: #selector(toggleLaunchAtLogin))
+        launchAtLogin.state = SMAppService.mainApp.status == .enabled ? .on : .off
 
         menu.addItem(.separator())
         let hideName = PinManager.shared.allHidden ? "显示所有贴图" : "暂时隐藏所有贴图"
@@ -291,7 +299,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         add("辅助功能权限…", action: #selector(openAccessibilitySettings))
         add("怎么使用", action: #selector(showHelpFromMenu))
         menu.addItem(.separator())
-        add("退出贴图工具", action: #selector(quit))
+        add("退出\(AppInfo.name)", action: #selector(quit))
     }
 
     @discardableResult
@@ -313,9 +321,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let symbol = HotkeyCenter.shared.symbol(for: .pin)
         let key = symbol == "未设置" ? "" : "  \(symbol)"
         if let title = CaptureHub.shared.history.first?.title {
-            statusItem.button?.toolTip = "贴图工具\(key) 贴上「\(short(title))」"
+            statusItem.button?.toolTip = "\(AppInfo.name)\(key) 贴上「\(short(title))」"
         } else {
-            statusItem.button?.toolTip = "贴图工具\(key) 贴上最近的截图"
+            statusItem.button?.toolTip = "\(AppInfo.name)\(key) 贴上最近的截图"
         }
     }
 
@@ -345,7 +353,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             button.imagePosition = .imageOnly
             button.font = nil
             statusItem.length = NSStatusItem.squareLength
-            let image = NSImage(systemSymbolName: "pin.fill", accessibilityDescription: "贴图工具")
+            let image = NSImage(systemSymbolName: "photo.on.rectangle.angled", accessibilityDescription: AppInfo.name)
             image?.isTemplate = true
             button.image = image
             statusItem.menu = menu
@@ -406,6 +414,50 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         CaptureHub.shared.autoPinScreenshots.toggle()
     }
 
+    @objc private func toggleLaunchAtLogin() {
+        let service = SMAppService.mainApp
+        do {
+            if service.status == .enabled || service.status == .requiresApproval {
+                try service.unregister()
+                HUD.shared.show("已关闭开机自启")
+            } else {
+                try service.register()
+                if service.status == .requiresApproval {
+                    showLoginItemsApprovalHelp()
+                } else {
+                    HUD.shared.show("已开启开机自启")
+                }
+            }
+        } catch {
+            let alert = NSAlert()
+            alert.messageText = "无法设置开机自启"
+            alert.informativeText = "\(error.localizedDescription)\n\n请在「系统设置 → 通用 → 登录项与扩展」里允许\(AppInfo.name)。"
+            alert.addButton(withTitle: "打开系统设置")
+            alert.addButton(withTitle: "知道了")
+            if alert.runModal() == .alertFirstButtonReturn {
+                openLoginItemsSettings()
+            }
+        }
+        rebuildMenu()
+    }
+
+    private func showLoginItemsApprovalHelp() {
+        let alert = NSAlert()
+        alert.messageText = "已添加到登录项"
+        alert.informativeText = "请在「系统设置 → 通用 → 登录项与扩展」里允许\(AppInfo.name)开机自动启动。"
+        alert.addButton(withTitle: "打开系统设置")
+        alert.addButton(withTitle: "知道了")
+        if alert.runModal() == .alertFirstButtonReturn {
+            openLoginItemsSettings()
+        }
+    }
+
+    private func openLoginItemsSettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.LoginItems-Settings.extension") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
     @objc private func pinHistory(_ sender: NSMenuItem) {
         guard let fingerprint = sender.representedObject as? String,
               let item = CaptureHub.shared.history.first(where: { $0.fingerprint == fingerprint }) else { return }
@@ -450,41 +502,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         showHelp(firstLaunch: false)
     }
 
-    private func showHelp(firstLaunch: Bool) {
-        activateApp()
-        let alert = NSAlert()
-        alert.messageText = firstLaunch ? "贴图工具已在菜单栏" : "贴图工具怎么用"
-        let pin = HotkeyCenter.shared.symbol(for: .pin)
-        let capture = HotkeyCenter.shared.symbol(for: .capture)
-        let full = HotkeyCenter.shared.symbol(for: .captureScreen)
-        let record = HotkeyCenter.shared.symbol(for: .record)
-        let pass = HotkeyCenter.shared.symbol(for: .passThrough)
-        let down = HotkeyCenter.shared.symbol(for: .opacityDown)
-        let up = HotkeyCenter.shared.symbol(for: .opacityUp)
-        let hide = HotkeyCenter.shared.symbol(for: .toggleHidden)
-        let note = HotkeyCenter.shared.symbol(for: .quickNote)
-        let collect = HotkeyCenter.shared.symbol(for: .collectToNote)
-        func key(_ symbol: String, _ fallback: String) -> String {
-            symbol == "未设置" ? fallback : symbol
-        }
-        alert.informativeText = """
-        菜单栏右上角的图钉就是它。截图之后，可以把图片浮在任何窗口上对照。
-
-        1. 用任意方式截图。复制到剪贴板的、以及系统截图文件夹里的新图，都会被记住。也可以按 \(key(capture, "菜单里的截图"))：鼠标移到哪个窗口就高亮哪个，单击直接截这个窗口；浏览器窗口会拆成标签栏、地址栏、书签栏、信息栏和网页内容，悬停哪块截哪块，按住 ⌥ 单击截整个窗口（在「辅助功能」里允许贴图工具后可用）；按住拖动则框选一块区域；按 Esc 或右键取消。按 \(key(full, "截取整个屏幕")) 会截下鼠标所在的整块屏幕。自己截的图不会直接贴上，编辑浮层会出现在刚截取的窗口或框选区域原位，截图四周有一条很窄的彩色渐变分界线方便区分，底下跟一条小工具栏：先点工具，再在图上框选、画椭圆和箭头、涂画或写入文字，选好颜色和粗细，矩形和椭圆可以通过粗细滑块右侧的方形按钮或按 F 切换浅色填充与无填充，可以撤销。直接点已经画好的框线、箭头、画笔线或文字就能选中并拖动位置；选中文字后再次单击可以原地编辑内容，回车保存、Esc 取消（按住拖动仍是移动文字）；选中文字后拖四角/四边手柄，或者直接滚动滚轮、触控板捏合可以调整字号（不选中文字时滚轮平移、捏合缩放截图）；选中矩形或椭圆后四角和四边中点会出现拖动手柄，按住手柄可以调整大小，选中箭头后两端也有控制点可以调起点和终点；按 Delete 删除选中的标注。如果当前正拿着绘图工具，点已有标注也会先选中它，点空白处才继续画，再点一次当前工具或按 V 可以放下工具。不选绘图工具时，拖动图片空白处、工具栏空白处或截图旁空白处可以移动整个截图窗口。编辑时可以用触控板两指捏合、按住 Control 滚动滚轮，或者按 ⌘+ / ⌘- 放大缩小，⌘0 恢复原始大小，放大后可以滚动平移。编辑完点右下角的 ✓ 确认，编辑后的图片会复制到剪贴板并成为最近一张，之后按 \(key(pin, "贴上最近的图片")) 贴上的或直接粘贴的都是编辑后的图片；也可以直接复制、贴上或保存，按 Esc 放弃。
-        按 \(key(record, "开始录制")) 可以选录整块屏幕、某个窗口或框选一块区域，按 Esc、再按一次快捷键，或点菜单栏上的「停止」结束。选窗口时像系统自带截图一样，鼠标移到哪个窗口就高亮哪个，单击即可开始录制。录制时打开的速记画板会一起录进视频。视频在「影片/贴图工具」，不含麦克风。
-        2. 按 \(key(pin, "贴上最近的图片")) 把最近一张图贴到屏幕上。如果光标在输入框里，图片会贴进这个输入框；否则贴到鼠标所在的窗口上，一直浮在上面。
-        3. 拖动移动。鼠标按住 Control 再滚动滚轮来缩放，触控板用两指捏合。点一下图片后，方向键按 1 个屏幕像素微调，按住 Shift 是 10 像素。再按 Esc 关闭这张贴图。
-        4. 拉低透明度，或按 \(key(down, "降低")) / \(key(up, "提高"))，就能同时看见图和下面的窗口。
-        5. 按 \(key(pass, "穿透")) 开启穿透：鼠标会点到下面的窗口，图片仍留在上面。要移动图片，拖「拖动移动」。
-        6. 点「文字」识别图中的字。点一行就复制，拖选可以复制多行；右侧文字也可以随便选中再复制。
-        7. 按 \(key(note, "菜单里的打开速记")) 打开速记：点空白处就能写字，⌘V 贴图片或文字，内容可以随意摆放，可以置顶。在别的应用里选中内容后按 \(key(collect, "菜单里的记到速记")) 直接记进来。填好接口后，点「AI 整理」把画板整理成笔记。
-
-        鼠标移到贴图上边缘会唤出工具条。\(key(hide, "菜单里的隐藏")) 可以暂时隐藏全部贴图。
-        快捷键都可以在菜单「快捷键设置」里修改。
-        如果某个截图软件既不复制、也不存进系统截图文件夹，用「从文件贴上」，或把图片拖到贴图上。
-        """
-        alert.addButton(withTitle: firstLaunch ? "开始使用" : "知道了")
-        alert.runModal()
+    private func showHelp(firstLaunch: Bool, launch: Bool = false) {
+        helpController.show(firstLaunch: firstLaunch, launch: launch)
     }
 }
 

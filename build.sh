@@ -1,8 +1,8 @@
 #!/bin/zsh
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")" && pwd)"
-APP="$ROOT/贴图工具.app"
-BIN="$APP/Contents/MacOS/贴图工具"
+APP="$ROOT/浮图.app"
+BIN="$APP/Contents/MacOS/浮图"
 
 if [[ -d "$APP" ]]; then
   pkill -f "$BIN" >/dev/null 2>&1 || true

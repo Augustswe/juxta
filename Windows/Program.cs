@@ -1,9 +1,11 @@
 using System.Collections.Concurrent;
 using System.Drawing;
+using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text.Json;
+using Microsoft.Win32;
 using Windows.Win32;
 using Windows.Win32.Foundation;
 using Windows.Win32.Graphics.Gdi;
@@ -37,6 +39,7 @@ sealed class AppSettings
 {
     public bool AutoPinClipboard { get; set; }
     public bool AutoPinScreenshots { get; set; }
+    public bool DidShowWelcome { get; set; }
     public string AiEndpoint { get; set; } = "";
     public string AiKey { get; set; } = "";
     public string AiModel { get; set; } = "";
@@ -44,6 +47,7 @@ sealed class AppSettings
 
 static class Program
 {
+    public const string AppName = "浮图";
     const uint WmHotkey = 0x0312;
     const uint WmClipboard = 0x031D;
     const uint WmUser = 0x0400;
@@ -88,6 +92,7 @@ static class Program
     [STAThread]
     static void Main()
     {
+        MigrateLegacyData();
         var instance = PInvoke.GetModuleHandle((PCWSTR)null);
         unsafe
         {
@@ -108,7 +113,7 @@ static class Program
         messageWindow = CreateRawWindow(
             WINDOW_EX_STYLE.WS_EX_TOOLWINDOW,
             "TietuWindow",
-            "贴图工具",
+            AppName,
             WINDOW_STYLE.WS_POPUP,
             0, 0, 0, 0,
             HWND.Null);
@@ -117,6 +122,12 @@ static class Program
         AddTrayIcon();
         RememberClipboard();
         StartScreenshotWatcher();
+        if (!Environment.GetCommandLineArgs().Contains("--no-welcome") && !settings.DidShowWelcome)
+        {
+            settings.DidShowWelcome = true;
+            SaveSettings();
+            ShowHelp();
+        }
 
         while (PInvoke.GetMessage(out var msg, HWND.Null, 0, 0))
         {
@@ -517,9 +528,35 @@ static class Program
         var root = Environment.GetFolderPath(pictures
             ? Environment.SpecialFolder.MyPictures
             : Environment.SpecialFolder.MyVideos);
-        var folder = Path.Combine(root, "贴图工具");
+        var folder = Path.Combine(root, AppName);
         Directory.CreateDirectory(folder);
         return folder;
+    }
+
+    static void MigrateLegacyData()
+    {
+        foreach (var special in new[]
+        {
+            Environment.SpecialFolder.MyPictures,
+            Environment.SpecialFolder.MyVideos,
+            Environment.SpecialFolder.MyDocuments,
+        })
+        {
+            var root = Environment.GetFolderPath(special);
+            if (string.IsNullOrEmpty(root)) continue;
+            var old = Path.Combine(root, "贴图工具");
+            var next = Path.Combine(root, AppName);
+            if (Directory.Exists(old) && !Directory.Exists(next))
+            {
+                try
+                {
+                    Directory.Move(old, next);
+                }
+                catch
+                {
+                }
+            }
+        }
     }
 
     static string TrySavePng(Bitmap bitmap, bool pictures)
@@ -540,7 +577,7 @@ static class Program
     static string SettingsPath()
     {
         var root = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
-        return Path.Combine(root, "贴图工具", "settings.json");
+        return Path.Combine(root, AppName, "settings.json");
     }
 
     static AppSettings LoadSettings()
@@ -548,6 +585,12 @@ static class Program
         try
         {
             var path = SettingsPath();
+            if (!File.Exists(path))
+            {
+                var root = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+                var legacy = Path.Combine(root, "贴图工具", "settings.json");
+                if (File.Exists(legacy)) path = legacy;
+            }
             if (File.Exists(path))
             {
                 return JsonSerializer.Deserialize<AppSettings>(File.ReadAllText(path)) ?? new AppSettings();
@@ -642,15 +685,76 @@ static class Program
         }
     }
 
+    // ---------- launch at login ----------
+
+    const string RunKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
+
+    static bool LaunchAtLoginEnabled()
+    {
+        try
+        {
+            using var key = Registry.CurrentUser.OpenSubKey(RunKeyPath);
+            return !string.IsNullOrEmpty(key?.GetValue(AppName) as string);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    static void SetLaunchAtLogin(bool enabled)
+    {
+        try
+        {
+            using var key = Registry.CurrentUser.CreateSubKey(RunKeyPath);
+            if (enabled)
+            {
+                var path = Environment.ProcessPath;
+                if (!string.IsNullOrEmpty(path))
+                {
+                    key.SetValue(AppName, $"\"{path}\"");
+                }
+            }
+            else
+            {
+                key.DeleteValue(AppName, throwOnMissingValue: false);
+            }
+        }
+        catch
+        {
+        }
+    }
+
     // ---------- tray ----------
+
+    static GraphicsPath RoundedRect(RectangleF rect, float radius)
+    {
+        var path = new GraphicsPath();
+        float d = radius * 2;
+        path.AddArc(rect.X, rect.Y, d, d, 180, 90);
+        path.AddArc(rect.Right - d, rect.Y, d, d, 270, 90);
+        path.AddArc(rect.Right - d, rect.Bottom - d, d, d, 0, 90);
+        path.AddArc(rect.X, rect.Bottom - d, d, d, 90, 90);
+        path.CloseFigure();
+        return path;
+    }
 
     static void AddTrayIcon()
     {
         using var bitmap = new Bitmap(32, 32);
         using (var g = Graphics.FromImage(bitmap))
         {
-            g.Clear(Color.Teal);
-            g.FillEllipse(Brushes.OrangeRed, 10, 4, 12, 12);
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.Clear(Color.Transparent);
+            using var bg = RoundedRect(new RectangleF(1, 1, 30, 30), 8);
+            using var bgBrush = new LinearGradientBrush(new PointF(2, 2), new PointF(30, 30), Color.FromArgb(74, 93, 255), Color.FromArgb(20, 26, 82));
+            g.FillPath(bgBrush, bg);
+            using var card = RoundedRect(new RectangleF(7, 8, 19, 15), 4);
+            g.FillPath(Brushes.White, card);
+            using var red = new Pen(Color.FromArgb(255, 59, 48), 2.4f) { LineJoin = LineJoin.Round, StartCap = LineCap.Round, EndCap = LineCap.Round };
+            using var mark = RoundedRect(new RectangleF(9.5f, 11.5f, 9.5f, 7.5f), 2);
+            g.DrawPath(red, mark);
+            g.DrawLine(red, 24f, 22.5f, 19.5f, 19.5f);
         }
         trayIcon = (HICON)bitmap.GetHicon();
         var data = new NOTIFYICONDATAW
@@ -661,7 +765,7 @@ static class Program
             uFlags = NOTIFY_ICON_DATA_FLAGS.NIF_MESSAGE | NOTIFY_ICON_DATA_FLAGS.NIF_ICON | NOTIFY_ICON_DATA_FLAGS.NIF_TIP,
             uCallbackMessage = TrayMessage,
             hIcon = trayIcon,
-            szTip = "贴图工具",
+            szTip = AppName,
         };
         PInvoke.Shell_NotifyIcon(NOTIFY_ICON_MESSAGE.NIM_ADD, data);
     }
@@ -700,6 +804,8 @@ static class Program
         PInvoke.CheckMenuItem(menu, 20, (uint)(settings.AutoPinClipboard ? 8 : 0));
         AddMenuItem(menu, MENU_ITEM_FLAGS.MF_STRING, 21, "系统新截图自动贴上");
         PInvoke.CheckMenuItem(menu, 21, (uint)(settings.AutoPinScreenshots ? 8 : 0));
+        AddMenuItem(menu, MENU_ITEM_FLAGS.MF_STRING, 22, "开机自动启动");
+        PInvoke.CheckMenuItem(menu, 22, (uint)(LaunchAtLoginEnabled() ? 8 : 0));
         AddMenuItem(menu, MENU_ITEM_FLAGS.MF_SEPARATOR, 0, null);
         AddMenuItem(menu, MENU_ITEM_FLAGS.MF_STRING, 50, "打开速记\tCtrl+Shift+N");
         AddMenuItem(menu, MENU_ITEM_FLAGS.MF_STRING, 51, "AI 整理速记…");
@@ -735,6 +841,9 @@ static class Program
             case 21:
                 settings.AutoPinScreenshots = !settings.AutoPinScreenshots;
                 SaveSettings();
+                break;
+            case 22:
+                SetLaunchAtLogin(!LaunchAtLoginEnabled());
                 break;
             case 50: NoteWindow.Toggle(); break;
             case 51: OrganizeNote(); break;
@@ -861,16 +970,17 @@ static class Program
     static unsafe void ShowHelp()
     {
         const string text =
-            "菜单栏右下角的图钉就是它。截图之后可以直接在图上标注，确认后会复制到剪贴板并成为最近一张。\n\n" +
-            "截图（Ctrl+Shift+A）：鼠标移到窗口上会高亮，单击截取这个窗口；按住拖动框选区域；Esc 或右键取消。\n" +
-            "标注工具栏：矩形 R、椭圆 O、箭头 A、画笔 P、文字 T、放下工具 V、填充开关 F；\n" +
-            "选中标注后可以拖动位置，选中文字后再次单击可原地编辑（回车保存、Esc 取消），选中文字后拖四角/四边手柄或滚动滚轮可调整字号，矩形/椭圆四角和四边中点可拖手柄调整大小，箭头两端可调端点，Delete 删除，Ctrl+Z 撤销；\n" +
-            "拖空白处可以移动整个截图窗口；Ctrl+滚轮或 Ctrl+= / Ctrl+- 放大缩小，Ctrl+0 恢复，滚轮或按住中键拖动平移；\n" +
-            "Enter 确认并复制，Ctrl+C 复制，Ctrl+S 保存，Esc 放弃。\n\n" +
-            "贴上最近的图片（Ctrl+Shift+V）会把最近一张图贴到屏幕上，光标在输入框里时则直接粘贴进去。\n" +
-            "录屏（Ctrl+Shift+R）：单击窗口录制该窗口，拖动框选录制区域；也可以在托盘菜单选择录制整个屏幕。\n" +
-            "录屏文件保存在「视频/贴图工具」，截图保存在「图片/贴图工具」。";
-        PInvoke.MessageBox(messageWindow, text, "操作说明", MESSAGEBOX_STYLE.MB_OK | MESSAGEBOX_STYLE.MB_ICONINFORMATION);
+            "浮图已启动：右下角托盘图标就是它，右键可打开菜单。\n\n" +
+            "浮图 · 三步上手\n\n" +
+            "开机自动启动：在托盘右键菜单里勾选「开机自动启动」。\n" +
+            "1. 截图：Ctrl+Shift+A 点窗口或拖动框选，Ctrl+Shift+3 截整屏。\n" +
+            "2. 标注：R 矩形 · O 椭圆 · A 箭头 · P 画笔 · T 文字 · F 填充 · V 放下工具。\n" +
+            "   选中可拖动，拖手柄缩放；文字再点一次可编辑；Delete 删除，Ctrl+Z 撤销；Enter 确认，Esc 放弃。\n" +
+            "3. 贴图：Ctrl+Shift+V 贴到屏幕；光标在输入框里会直接粘贴。拖动移动，Ctrl+滚轮缩放，Esc 关闭。\n\n" +
+            "录屏：Ctrl+Shift+R 选择窗口或区域。\n" +
+            "速记：Ctrl+Shift+N 打开画板。\n" +
+            "文件保存在「图片/浮图」「视频/浮图」「文稿/浮图」。";
+        PInvoke.MessageBox(messageWindow, text, "浮图怎么用", MESSAGEBOX_STYLE.MB_OK | MESSAGEBOX_STYLE.MB_ICONINFORMATION);
     }
 
     static unsafe void AppendSubmenu(HMENU menu, HMENU submenu, string label)

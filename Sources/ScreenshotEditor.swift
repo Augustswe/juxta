@@ -442,7 +442,7 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
         pin.target = self
         pin.action = #selector(pinClicked)
 
-        let save = EditorIconButton(symbolName: "square.and.arrow.down", tooltip: "保存到「图片/贴图工具」(⌘S)")
+        let save = EditorIconButton(symbolName: "square.and.arrow.down", tooltip: "保存到「图片/\(AppInfo.name)」(⌘S)")
         save.target = self
         save.action = #selector(saveClicked)
 
@@ -777,7 +777,7 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
             return
         }
         _ = rememberEdited(image, title: url.lastPathComponent)
-        HUD.shared.show("已保存到「图片/贴图工具」")
+        HUD.shared.show("已保存到「图片/\(AppInfo.name)」")
         close()
     }
 

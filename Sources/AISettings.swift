@@ -30,7 +30,7 @@ enum KeychainStore {
         guard status == errSecItemNotFound else { return status }
         var item = query(account)
         item[kSecValueData as String] = data
-        item[kSecAttrLabel as String] = "贴图工具 AI 整理"
+        item[kSecAttrLabel as String] = "\(AppInfo.name) AI 整理"
         return SecItemAdd(item as CFDictionary, nil)
     }
 

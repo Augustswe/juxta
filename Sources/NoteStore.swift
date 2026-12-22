@@ -54,7 +54,7 @@ final class NoteStore {
         let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
             ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Documents", isDirectory: true)
         return documents
-            .appendingPathComponent("贴图工具", isDirectory: true)
+            .appendingPathComponent(AppInfo.name, isDirectory: true)
             .appendingPathComponent("速记", isDirectory: true)
     }
 

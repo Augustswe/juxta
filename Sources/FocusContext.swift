@@ -32,7 +32,7 @@ enum FocusContext {
         up.post(tap: .cghidEventTap)
     }
 
-    static func trusted(prompt message: String = "要在输入框里贴图，请在「辅助功能」中允许贴图工具。这次先贴到窗口上。") -> Bool {
+    static func trusted(prompt message: String = "要在输入框里贴图，请在「辅助功能」中允许\(AppInfo.name)。这次先贴到窗口上。") -> Bool {
         if AXIsProcessTrusted() { return true }
         let key = "didPromptAccessibility"
         if !UserDefaults.standard.bool(forKey: key) {

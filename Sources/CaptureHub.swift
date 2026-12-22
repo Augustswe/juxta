@@ -205,7 +205,7 @@ final class CaptureHub {
     static func mediaFolder(pictures: Bool) -> URL {
         let base = FileManager.default.urls(for: pictures ? .picturesDirectory : .moviesDirectory, in: .userDomainMask).first
             ?? URL(fileURLWithPath: NSHomeDirectory())
-        let folder = base.appendingPathComponent("贴图工具", isDirectory: true)
+        let folder = base.appendingPathComponent(AppInfo.name, isDirectory: true)
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         return folder
     }
@@ -293,7 +293,7 @@ final class CaptureHub {
         activateApp()
         let alert = NSAlert()
         alert.messageText = "还不能\(feature)"
-        alert.informativeText = "「贴图工具」还没有拿到屏幕录制权限。\n\n请在「系统设置 → 隐私与安全性 → 屏幕录制」里打开「贴图工具」的开关；如果列表里没有它，点「打开系统设置」，把「贴图工具」加进去。\n\n打开开关后回到贴图工具，程序会自动重新打开；也可以点「退出并重新打开」。那个框写的是屏幕和音频，这里只录画面，不会开麦克风。"
+        alert.informativeText = "「\(AppInfo.name)」还没有拿到屏幕录制权限。\n\n请在「系统设置 → 隐私与安全性 → 屏幕录制」里打开「\(AppInfo.name)」的开关；如果列表里没有它，点「打开系统设置」，把「\(AppInfo.name)」加进去。\n\n打开开关后回到\(AppInfo.name)，程序会自动重新打开；也可以点「退出并重新打开」。那个框写的是屏幕和音频，这里只录画面，不会开麦克风。"
         alert.addButton(withTitle: "打开系统设置")
         alert.addButton(withTitle: "退出并重新打开")
         alert.addButton(withTitle: "取消")

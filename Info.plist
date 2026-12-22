@@ -3,9 +3,9 @@
 <plist version="1.0">
 <dict>
 	<key>CFBundleName</key>
-	<string>贴图工具</string>
+	<string>浮图</string>
 	<key>CFBundleDisplayName</key>
-	<string>贴图工具</string>
+	<string>浮图</string>
 	<key>CFBundleIdentifier</key>
 	<string>local.tietu.pin</string>
 	<key>CFBundleVersion</key>
@@ -13,7 +13,7 @@
 	<key>CFBundleShortVersionString</key>
 	<string>1.0</string>
 	<key>CFBundleExecutable</key>
-	<string>贴图工具</string>
+	<string>浮图</string>
 	<key>CFBundleIconFile</key>
 	<string>AppIcon</string>
 	<key>CFBundlePackageType</key>

@@ -3,7 +3,7 @@ import AVFoundation
 import CoreMedia
 import ScreenCaptureKit
 
-/// 录制整块屏幕、选定的窗口或框选的区域，保存为「影片/贴图工具」里的 mp4。不含麦克风。
+/// 录制整块屏幕、选定的窗口或框选的区域，保存为「影片/浮图」里的 mp4。不含麦克风。
 /// 整屏和区域走 AVFoundation 的屏幕输入，窗口用单帧抓取循环，避免出现系统控制中心里的「共享」指示。
 @MainActor
 final class ScreenRecorder: NSObject {
@@ -98,7 +98,7 @@ final class ScreenRecorder: NSObject {
                     MainActor.assumeIsolated {
                         self?.stopping = false
                         if success, let url {
-                            HUD.shared.show("录制已保存到「影片/贴图工具」")
+                            HUD.shared.show("录制已保存到「影片/\(AppInfo.name)」")
                             NSWorkspace.shared.activateFileViewerSelecting([url])
                         } else {
                             HUD.shared.show("录制没有保存成功")

@@ -647,7 +647,7 @@ final class NoteCenter {
             collectClipboard(announce: true)
             return
         }
-        guard FocusContext.trusted(prompt: "要直接记下选中的内容，请在「辅助功能」中允许贴图工具。这次先记下剪贴板里已有的内容。") else {
+        guard FocusContext.trusted(prompt: "要直接记下选中的内容，请在「辅助功能」中允许\(AppInfo.name)。这次先记下剪贴板里已有的内容。") else {
             if !warnedAccessibility {
                 warnedAccessibility = true
                 HUD.shared.show("没有「辅助功能」权限，先记下剪贴板里已有的内容")

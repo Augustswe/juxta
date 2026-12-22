@@ -1,8 +1,9 @@
 #!/bin/zsh
 cd "$(dirname "$0")"
-APP="./贴图工具.app"
-if [[ ! -x "$APP/Contents/MacOS/贴图工具" ]]; then
-  ./build.sh
+if [[ -x "./浮图.app/Contents/MacOS/浮图" ]]; then
+  open "./浮图.app"
+elif [[ -x "/Applications/浮图.app/Contents/MacOS/浮图" ]]; then
+  open "/Applications/浮图.app"
 else
-  open "$APP"
+  ./build.sh
 fi

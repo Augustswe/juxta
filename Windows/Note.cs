@@ -10,7 +10,7 @@ using Windows.Win32.UI.WindowsAndMessaging;
 
 namespace Tietu;
 
-/// <summary>简化版速记窗口：多行文字自动保存在「文稿/贴图工具/速记/速记.md」，支持 AI 整理。</summary>
+/// <summary>简化版速记窗口：多行文字自动保存在「文稿/浮图/速记/速记.md」，支持 AI 整理。</summary>
 sealed class NoteWindow
 {
     const uint WmDestroy = 0x0002;
@@ -99,7 +99,7 @@ sealed class NoteWindow
     static string NoteFolder()
     {
         var docs = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
-        var folder = Path.Combine(docs, "贴图工具", "速记");
+        var folder = Path.Combine(docs, Program.AppName, "速记");
         Directory.CreateDirectory(folder);
         return folder;
     }

@@ -266,6 +266,7 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
     private var translationTask: Task<Void, Never>?
     private var translationGeneration = 0
     private var translationRunning = false
+    private var translationBaseLayout: (panel: NSRect, canvas: NSRect, bar: NSRect, imageOrigin: CGPoint, scale: CGFloat)?
 
     private struct TargetLanguage {
         let name: String
@@ -624,8 +625,7 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
                 canvas.exitOCRMode()
                 refreshControls()
             } else if canvas.hasTranslations {
-                canvas.clearTranslations()
-                refreshControls()
+                clearTranslationBubbles()
             } else {
                 close()
             }
@@ -877,8 +877,7 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
             return
         }
         if canvas.hasTranslations {
-            canvas.clearTranslations()
-            refreshControls()
+            clearTranslationBubbles()
             return
         }
         translateScreenshot(targetIndex: translationTargetIndex)
@@ -911,8 +910,83 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
     }
 
     @objc private func clearTranslationClicked() {
-        canvas.clearTranslations()
+        clearTranslationBubbles()
+    }
+
+    private func showTranslationBubbles(_ bubbles: [TranslationBubble]) {
+        guard !bubbles.isEmpty else {
+            clearTranslationBubbles()
+            return
+        }
+        expandCanvasForTranslations()
+        canvas.setTranslationBubbles(bubbles)
         refreshControls()
+    }
+
+    private func clearTranslationBubbles() {
+        canvas.clearTranslations()
+        collapseCanvasForTranslations()
+        refreshControls()
+    }
+
+    private func expandCanvasForTranslations() {
+        guard !fullScreen, translationBaseLayout == nil else { return }
+        let oldPanelFrame = panel.frame
+        let oldCanvasFrame = canvas.frame
+        let oldBarFrame = bar.frame
+        let oldImageOrigin = canvas.currentImageOrigin
+        let oldScale = canvas.currentScale
+        let visible = (NSScreen.screens.first { $0.frame.intersects(oldPanelFrame) } ?? NSScreen.main)?.visibleFrame ?? oldPanelFrame
+        let availableX = max(0, floor((visible.width - oldCanvasFrame.width) / 2) - 12)
+        let availableY = max(0, floor((visible.height - oldPanelFrame.height) / 2) - 12)
+        let marginX = min(200, availableX)
+        let marginY = min(120, availableY)
+        guard marginX > 0 || marginY > 0 else { return }
+        let newCanvasWidth = oldCanvasFrame.width + marginX * 2
+        let newCanvasHeight = oldCanvasFrame.height + marginY * 2
+        let newPanelWidth = max(newCanvasWidth, Self.barSize.width)
+        let newPanelHeight = newCanvasHeight + Self.barGap + Self.barSize.height
+        let newCanvasX = ((newPanelWidth - newCanvasWidth) / 2).rounded()
+        let newCanvasY = Self.barSize.height + Self.barGap
+        let imageWidth = CGFloat(cgImage.width) * oldScale
+        let imageHeight = CGFloat(cgImage.height) * oldScale
+        let centeredImageOrigin = CGPoint(
+            x: (newCanvasWidth - imageWidth) / 2,
+            y: (newCanvasHeight - imageHeight) / 2
+        )
+        let oldImageScreenOrigin = CGPoint(
+            x: oldPanelFrame.origin.x + oldCanvasFrame.origin.x + oldImageOrigin.x,
+            y: oldPanelFrame.origin.y + oldCanvasFrame.origin.y + oldImageOrigin.y
+        )
+        var newPanelOrigin = CGPoint(
+            x: oldImageScreenOrigin.x - newCanvasX - centeredImageOrigin.x,
+            y: oldImageScreenOrigin.y - newCanvasY - centeredImageOrigin.y
+        )
+        newPanelOrigin.x = min(max(newPanelOrigin.x, visible.minX + 8), max(visible.minX + 8, visible.maxX - newPanelWidth - 8))
+        newPanelOrigin.y = min(max(newPanelOrigin.y, visible.minY + 8), max(visible.minY + 8, visible.maxY - newPanelHeight - 8))
+        translationBaseLayout = (oldPanelFrame, oldCanvasFrame, oldBarFrame, oldImageOrigin, oldScale)
+        panel.setFrame(NSRect(origin: newPanelOrigin, size: NSSize(width: newPanelWidth, height: newPanelHeight)), display: true)
+        canvas.frame = NSRect(x: newCanvasX, y: newCanvasY, width: newCanvasWidth, height: newCanvasHeight)
+        canvas.restoreView(scale: oldScale, origin: centeredImageOrigin)
+        bar.frame = NSRect(
+            x: ((newPanelWidth - Self.barSize.width) / 2).rounded(),
+            y: 0,
+            width: Self.barSize.width,
+            height: Self.barSize.height
+        )
+        bar.needsLayout = true
+        bar.layoutSubtreeIfNeeded()
+    }
+
+    private func collapseCanvasForTranslations() {
+        guard let base = translationBaseLayout else { return }
+        translationBaseLayout = nil
+        panel.setFrame(base.panel, display: true)
+        canvas.frame = base.canvas
+        canvas.restoreView(scale: base.scale, origin: base.imageOrigin)
+        bar.frame = base.bar
+        bar.needsLayout = true
+        bar.layoutSubtreeIfNeeded()
     }
 
     private func translateScreenshot(targetIndex: Int) {
@@ -981,11 +1055,10 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
                 let bubbles = try await Self.makeTranslationBubbles(blocks: blocks, target: target, endpoint: endpoint)
                 guard let self, !Task.isCancelled, generation == self.translationGeneration else { return }
                 self.translationRunning = false
-                self.canvas.setTranslationBubbles(bubbles)
                 if self.canvas.ocrMode {
                     self.canvas.exitOCRMode()
                 }
-                self.refreshControls()
+                self.showTranslationBubbles(bubbles)
                 HUD.shared.show("翻译完成（\(target.name)）")
             } catch {
                 guard let self, !Task.isCancelled, generation == self.translationGeneration else { return }
@@ -1444,10 +1517,19 @@ final class AnnotationCanvasView: NSView, NSTextFieldDelegate {
     var canUndo: Bool { !undoStack.isEmpty }
     var zoomPercent: Int { Int(((displayScale / max(0.0001, baseScale)) * 100).rounded()) }
 
+    var currentScale: CGFloat { displayScale }
+    var currentImageOrigin: CGPoint { imageOrigin }
+
     func configureZoom(baseScale: CGFloat) {
         self.baseScale = max(0.0001, baseScale)
         displayScale = self.baseScale
         centerImage()
+    }
+
+    func restoreView(scale: CGFloat, origin: CGPoint) {
+        displayScale = max(0.0001, scale)
+        imageOrigin = origin
+        needsDisplay = true
     }
 
     func zoom(by factor: CGFloat, anchor: CGPoint) {
@@ -1699,19 +1781,13 @@ final class AnnotationCanvasView: NSView, NSTextFieldDelegate {
 
     private func layoutTranslationPlacements() -> [TranslationPlacement] {
         guard !translationBubbles.isEmpty else { return [] }
-        let imageRect = NSRect(
-            x: imageOrigin.x,
-            y: imageOrigin.y,
-            width: CGFloat(cgImage.width) * displayScale,
-            height: CGFloat(cgImage.height) * displayScale
-        )
-        let safeRect = imageRect.insetBy(dx: 4, dy: 4)
+        let safeRect = bounds.insetBy(dx: 4, dy: 4)
         guard safeRect.width > 20, safeRect.height > 20 else { return [] }
         let font = NSFont.systemFont(ofSize: 13, weight: .medium)
         let paddingX: CGFloat = 8
         let paddingY: CGFloat = 5
         let gap: CGFloat = 5
-        let maxBubbleWidth = min(300, max(140, imageRect.width - 16))
+        let maxBubbleWidth = min(320, max(160, bounds.width - 16))
         var occupied: [NSRect] = translationBubbles.map { ocrViewRect(for: $0.box).insetBy(dx: -2, dy: -2) }
         var placements: [TranslationPlacement] = []
 

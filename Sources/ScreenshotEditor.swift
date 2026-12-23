@@ -252,7 +252,9 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
     private var undoButton: EditorIconButton!
     private var ocrButton: EditorIconButton!
     private var colorWell: NSColorWell!
-    private var ocrRunning = false
+    private var ocrCache: [OCRLine] = []
+    private var ocrDidLoad = false
+    private var ocrLoading = false
     private var ocrGeneration = 0
 
     private static let barSize = NSSize(width: 760, height: 38)
@@ -364,6 +366,9 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
         canvas.onClose = { [weak self] in
             self?.close()
         }
+        canvas.onCopyOCR = { [weak self] lines in
+            self?.copyOCR(lines)
+        }
         buildBar()
         bar.needsLayout = true
         bar.layoutSubtreeIfNeeded()
@@ -465,7 +470,7 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
         undo.action = #selector(undoClicked)
         undoButton = undo
 
-        let ocr = EditorIconButton(symbolName: "text.viewfinder", tooltip: "识别并复制截图中的文字 (⌘T)")
+        let ocr = EditorIconButton(symbolName: "text.viewfinder", tooltip: "识别文字并在图上框选复制 (⌘T)")
         ocr.target = self
         ocr.action = #selector(ocrClicked)
         ocrButton = ocr
@@ -577,24 +582,36 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
             return event
         }
         if event.keyCode == 53 {
-            close()
+            if canvas.ocrMode {
+                canvas.exitOCRMode()
+                refreshControls()
+            } else {
+                close()
+            }
             return nil
         }
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         if flags.isEmpty, event.keyCode == 36 || event.keyCode == 76 {
-            confirmEdit()
+            if canvas.ocrMode {
+                canvas.exitOCRMode()
+                refreshControls()
+            } else {
+                confirmEdit()
+            }
             return nil
         }
         if flags.contains(.command) {
             switch event.charactersIgnoringModifiers?.lowercased() {
             case "c":
-                copyImage()
+                if !canvas.copySelectedOCRIfAny() {
+                    copyImage()
+                }
                 return nil
             case "s":
                 saveImage()
                 return nil
             case "t":
-                copyScreenshotText()
+                toggleOCRMode()
                 return nil
             case "z":
                 if flags == .command {
@@ -639,6 +656,9 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
 
     private func select(tool: EditorTool?) {
         canvas.commitText()
+        if canvas.ocrMode {
+            canvas.exitOCRMode()
+        }
         canvas.tool = tool
         panel.makeFirstResponder(canvas)
         refreshControls()
@@ -663,6 +683,11 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
         fillButton.update(
             symbolName: canvas.fillEnabled ? "square.fill" : "square",
             tooltip: canvas.fillEnabled ? "框线填充：有填充（点击改为无填充）(F)" : "框线填充：无填充（点击改为有填充）(F)"
+        )
+        ocrButton.selected = canvas.ocrMode
+        ocrButton.update(
+            symbolName: "text.viewfinder",
+            tooltip: canvas.ocrMode ? "退出文字框选 (⌘T)" : "识别文字并在图上框选复制 (⌘T)"
         )
         undoButton.isEnabled = canvas.canUndo
     }
@@ -710,37 +735,72 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
     }
 
     @objc private func ocrClicked() {
-        copyScreenshotText()
+        toggleOCRMode()
     }
 
-    private func copyScreenshotText() {
-        guard !ocrRunning else { return }
+    private func toggleOCRMode() {
+        if canvas.ocrMode {
+            canvas.exitOCRMode()
+            refreshControls()
+            return
+        }
+        guard !ocrLoading else {
+            HUD.shared.show("正在识别文字…")
+            return
+        }
         canvas.commitText()
-        ocrRunning = true
+        if ocrDidLoad {
+            guard !ocrCache.isEmpty else {
+                HUD.shared.show("没有识别到文字")
+                return
+            }
+            canvas.enterOCRMode(lines: ocrCache)
+            canvas.tool = nil
+            panel.makeFirstResponder(canvas)
+            refreshControls()
+            HUD.shared.show("点击文字复制，或拖选多行")
+            return
+        }
+        ocrLoading = true
         ocrGeneration += 1
         let generation = ocrGeneration
         HUD.shared.show("正在识别文字…")
         let image = cgImage
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let lines = OCRService.recognize(cgImage: image)
-            let formatted = OCRService.formattedText(from: lines)
             DispatchQueue.main.async { [weak self] in
                 guard let self, generation == self.ocrGeneration else { return }
-                self.ocrRunning = false
-                let text = formatted.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !text.isEmpty else {
+                self.ocrLoading = false
+                self.ocrDidLoad = true
+                self.ocrCache = lines
+                guard !lines.isEmpty else {
                     HUD.shared.show("没有识别到文字")
                     return
                 }
-                let pasteboard = NSPasteboard.general
-                pasteboard.clearContents()
-                pasteboard.setString(text, forType: .string)
-                if let html = formatted.html {
-                    pasteboard.setString(html, forType: .html)
-                }
-                HUD.shared.show("已复制识别文字")
+                self.canvas.enterOCRMode(lines: lines)
+                self.canvas.tool = nil
+                self.panel.makeFirstResponder(self.canvas)
+                self.refreshControls()
+                HUD.shared.show("点击文字复制，或拖选多行")
             }
         }
+    }
+
+    private func copyOCR(_ lines: [OCRLine]) {
+        guard !lines.isEmpty else { return }
+        let formatted = OCRService.formattedText(from: lines)
+        let text = formatted.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else {
+            HUD.shared.show("没有可复制的文字")
+            return
+        }
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(text, forType: .string)
+        if let html = formatted.html {
+            pasteboard.setString(html, forType: .html)
+        }
+        HUD.shared.show(lines.count > 1 ? "已复制 \(lines.count) 段文字" : "已复制文字")
     }
 
     @objc private func copyClicked() {
@@ -1100,6 +1160,15 @@ final class AnnotationCanvasView: NSView, NSTextFieldDelegate {
     private var resizeChanged = false
     private var windowDragStart: (mouse: NSPoint, origin: NSPoint)?
 
+    private(set) var ocrMode = false
+    private var ocrLines: [OCRLine] = []
+    private var selectedOCRIDs: Set<UUID> = []
+    private var hoverOCRID: UUID?
+    private var ocrBandStart: NSPoint?
+    private var ocrBand: NSRect?
+    private var ocrTracking: NSTrackingArea?
+    var onCopyOCR: (([OCRLine]) -> Void)?
+
     var isEditingText: Bool { activeField != nil }
     var hasEditableText: Bool {
         if activeField != nil { return true }
@@ -1216,7 +1285,133 @@ final class AnnotationCanvasView: NSView, NSTextFieldDelegate {
     override var isOpaque: Bool { false }
 
     override func resetCursorRects() {
-        addCursorRect(bounds, cursor: tool == nil ? .arrow : .crosshair)
+        if ocrMode {
+            addCursorRect(bounds, cursor: .iBeam)
+        } else {
+            addCursorRect(bounds, cursor: tool == nil ? .arrow : .crosshair)
+        }
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let ocrTracking { removeTrackingArea(ocrTracking) }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseMoved, .mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        ocrTracking = area
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        guard ocrMode else { return }
+        let point = convert(event.locationInWindow, from: nil)
+        let next = ocrLineID(at: point)
+        if next != hoverOCRID {
+            hoverOCRID = next
+            needsDisplay = true
+            (next == nil ? NSCursor.arrow : NSCursor.iBeam).set()
+        }
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        guard hoverOCRID != nil else { return }
+        hoverOCRID = nil
+        needsDisplay = true
+    }
+
+    func enterOCRMode(lines: [OCRLine]) {
+        commitText()
+        ocrLines = lines
+        ocrMode = true
+        selectedOCRIDs.removeAll()
+        hoverOCRID = nil
+        ocrBandStart = nil
+        ocrBand = nil
+        window?.acceptsMouseMovedEvents = true
+        window?.invalidateCursorRects(for: self)
+        needsDisplay = true
+    }
+
+    func exitOCRMode() {
+        guard ocrMode else { return }
+        ocrMode = false
+        ocrLines = []
+        selectedOCRIDs.removeAll()
+        hoverOCRID = nil
+        ocrBandStart = nil
+        ocrBand = nil
+        window?.invalidateCursorRects(for: self)
+        needsDisplay = true
+    }
+
+    func copySelectedOCRIfAny() -> Bool {
+        guard ocrMode, !selectedOCRIDs.isEmpty else { return false }
+        let hits = ocrLines.filter { selectedOCRIDs.contains($0.id) }
+        guard !hits.isEmpty else { return false }
+        onCopyOCR?(hits)
+        return true
+    }
+
+    private func ocrViewRect(for box: CGRect) -> NSRect {
+        let width = CGFloat(cgImage.width) * displayScale
+        let height = CGFloat(cgImage.height) * displayScale
+        return NSRect(
+            x: imageOrigin.x + box.minX * width,
+            y: imageOrigin.y + box.minY * height,
+            width: box.width * width,
+            height: box.height * height
+        )
+    }
+
+    private func ocrLineID(at point: NSPoint) -> UUID? {
+        var best: UUID?
+        var bestArea = CGFloat.greatestFiniteMagnitude
+        for line in ocrLines {
+            let rect = ocrViewRect(for: line.box).insetBy(dx: -3, dy: -2)
+            if rect.contains(point) {
+                let area = max(1, rect.width * rect.height)
+                if area < bestArea {
+                    best = line.id
+                    bestArea = area
+                }
+            }
+        }
+        return best
+    }
+
+    private func drawOCROverlay() {
+        guard ocrMode else { return }
+        for line in ocrLines {
+            let rect = ocrViewRect(for: line.box).insetBy(dx: -2, dy: -2)
+            guard rect.width > 1, rect.height > 1 else { continue }
+            let path = NSBezierPath(roundedRect: rect, xRadius: 3, yRadius: 3)
+            let selected = selectedOCRIDs.contains(line.id)
+            let hovered = hoverOCRID == line.id
+            if selected {
+                NSColor.controlAccentColor.withAlphaComponent(0.30).setFill()
+                NSColor.controlAccentColor.setStroke()
+            } else if hovered {
+                NSColor.systemYellow.withAlphaComponent(0.28).setFill()
+                NSColor.systemYellow.setStroke()
+            } else {
+                NSColor.white.withAlphaComponent(0.10).setFill()
+                NSColor.black.withAlphaComponent(0.55).setStroke()
+            }
+            path.fill()
+            path.lineWidth = selected || hovered ? 2 : 1
+            path.stroke()
+        }
+        if let band = ocrBand, band.width > 1, band.height > 1 {
+            let path = NSBezierPath(rect: band)
+            NSColor.controlAccentColor.withAlphaComponent(0.16).setFill()
+            NSColor.controlAccentColor.setStroke()
+            path.fill()
+            path.lineWidth = 1
+            path.stroke()
+        }
     }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -1243,6 +1438,9 @@ final class AnnotationCanvasView: NSView, NSTextFieldDelegate {
             drawSelectionOutline(index: selectedIndex, in: ctx)
         }
         ctx.restoreGState()
+        if ocrMode {
+            drawOCROverlay()
+        }
     }
 
     private func drawImageBoundary(in ctx: CGContext) {
@@ -1308,6 +1506,14 @@ final class AnnotationCanvasView: NSView, NSTextFieldDelegate {
     }
 
     override func mouseDown(with event: NSEvent) {
+        if ocrMode {
+            window?.makeFirstResponder(self)
+            let point = convert(event.locationInWindow, from: nil)
+            ocrBandStart = point
+            ocrBand = nil
+            needsDisplay = true
+            return
+        }
         if activeField != nil {
             window?.makeFirstResponder(self)
             commitText()
@@ -1359,6 +1565,20 @@ final class AnnotationCanvasView: NSView, NSTextFieldDelegate {
     }
 
     override func mouseDragged(with event: NSEvent) {
+        if ocrMode {
+            guard let start = ocrBandStart else { return }
+            let point = convert(event.locationInWindow, from: nil)
+            let band = NSRect(
+                x: min(start.x, point.x),
+                y: min(start.y, point.y),
+                width: abs(point.x - start.x),
+                height: abs(point.y - start.y)
+            )
+            ocrBand = band
+            selectedOCRIDs = Set(ocrLines.filter { ocrViewRect(for: $0.box).intersects(band) }.map(\.id))
+            needsDisplay = true
+            return
+        }
         if let drag = windowDragStart, let window {
             dragOverlayWindow(window, from: drag.mouse, originStart: drag.origin)
             return
@@ -1416,6 +1636,30 @@ final class AnnotationCanvasView: NSView, NSTextFieldDelegate {
     }
 
     override func mouseUp(with event: NSEvent) {
+        if ocrMode {
+            guard let start = ocrBandStart else { return }
+            let point = convert(event.locationInWindow, from: nil)
+            ocrBandStart = nil
+            ocrBand = nil
+            let distance = hypot(point.x - start.x, point.y - start.y)
+            if distance < 4 {
+                if let id = ocrLineID(at: point), let line = ocrLines.first(where: { $0.id == id }) {
+                    selectedOCRIDs = [id]
+                    needsDisplay = true
+                    onCopyOCR?([line])
+                } else {
+                    selectedOCRIDs.removeAll()
+                    needsDisplay = true
+                }
+            } else {
+                let hits = ocrLines.filter { selectedOCRIDs.contains($0.id) }
+                needsDisplay = true
+                if !hits.isEmpty {
+                    onCopyOCR?(hits)
+                }
+            }
+            return
+        }
         if windowDragStart != nil {
             windowDragStart = nil
             return

@@ -1,19 +1,75 @@
 import AppKit
 import Security
 
-/// API Key 只放在钥匙串里。
+/// API Key 保存在当前用户专属的本机目录（文件权限 600），避免每次启动都触发系统钥匙串授权弹窗。
+/// 旧版本存在钥匙串里的 Key 会在第一次读取时迁移到文件，之后不再访问钥匙串。
 enum KeychainStore {
-    private static let service = "local.tietu.pin.ai"
+    private static let legacyService = "local.tietu.pin.ai"
+
+    private static var storageDirectory: URL {
+        let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support", isDirectory: true)
+        return support.appendingPathComponent(AppInfo.name, isDirectory: true)
+    }
+
+    private static func fileURL(_ account: String) -> URL {
+        storageDirectory.appendingPathComponent("\(account).txt")
+    }
 
     private static func query(_ account: String) -> [String: Any] {
         [
             kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
+            kSecAttrService as String: legacyService,
             kSecAttrAccount as String: account,
         ]
     }
 
     static func read(_ account: String) -> String? {
+        if let value = readFile(account) {
+            return value
+        }
+        guard let legacy = readLegacyKeychain(account), !legacy.isEmpty else { return nil }
+        _ = writeFile(legacy, account: account)
+        return legacy
+    }
+
+    @discardableResult
+    static func write(_ value: String, account: String) -> OSStatus {
+        writeFile(value, account: account) ? errSecSuccess : errSecIO
+    }
+
+    static func delete(_ account: String) {
+        try? FileManager.default.removeItem(at: fileURL(account))
+    }
+
+    private static func readFile(_ account: String) -> String? {
+        guard let data = try? Data(contentsOf: fileURL(account)),
+              let text = String(data: data, encoding: .utf8) else { return nil }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    @discardableResult
+    private static func writeFile(_ value: String, account: String) -> Bool {
+        let fileManager = FileManager.default
+        do {
+            try fileManager.createDirectory(
+                at: storageDirectory,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
+            try? fileManager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: storageDirectory.path)
+            let url = fileURL(account)
+            guard let data = value.data(using: .utf8) else { return false }
+            try data.write(to: url, options: [.atomic])
+            try? fileManager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    private static func readLegacyKeychain(_ account: String) -> String? {
         var request = query(account)
         request[kSecReturnData as String] = true
         request[kSecMatchLimit as String] = kSecMatchLimitOne
@@ -21,21 +77,6 @@ enum KeychainStore {
         guard SecItemCopyMatching(request as CFDictionary, &result) == errSecSuccess,
               let data = result as? Data else { return nil }
         return String(data: data, encoding: .utf8)
-    }
-
-    @discardableResult
-    static func write(_ value: String, account: String) -> OSStatus {
-        let data = Data(value.utf8)
-        let status = SecItemUpdate(query(account) as CFDictionary, [kSecValueData as String: data] as CFDictionary)
-        guard status == errSecItemNotFound else { return status }
-        var item = query(account)
-        item[kSecValueData as String] = data
-        item[kSecAttrLabel as String] = "\(AppInfo.name) AI 整理"
-        return SecItemAdd(item as CFDictionary, nil)
-    }
-
-    static func delete(_ account: String) {
-        SecItemDelete(query(account) as CFDictionary)
     }
 }
 
@@ -143,7 +184,7 @@ final class AISettingsController: NSObject, NSWindowDelegate {
         imageMode.selectItem(at: AISettings.sendImages ? 0 : 1)
         allowHTTPBox.state = AISettings.allowHTTP ? .on : .off
         instructionView.string = AISettings.customInstruction
-        statusLabel.stringValue = "Key 只保存在本机「钥匙串」里。接口要兼容 OpenAI 的 /chat/completions；内网 HTTP 接口请勾选「允许 HTTP 明文接口」。"
+        statusLabel.stringValue = "Key 只保存在本机当前用户目录（仅当前用户可读）。接口要兼容 OpenAI 的 /chat/completions；内网 HTTP 接口请勾选「允许 HTTP 明文接口」。"
         statusLabel.textColor = .secondaryLabelColor
     }
 

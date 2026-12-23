@@ -119,6 +119,16 @@ Windows 版支持：
 
 剪贴板图片和系统截图文件夹里的图片，不依赖这两项权限。
 
+## 版本更新提示
+
+应用启动约 3 秒后会请求仓库根目录的 `version.json`，和 `Info.plist` 里的 `CFBundleShortVersionString` 比较；发现更高版本会弹窗提示并给出下载入口。菜单栏图标菜单里也有「检查更新…」可以手动检查，发现过新版本后菜单会显示「发现新版本 vX.Y.Z…」。
+
+发布新版本时：
+
+1. 修改 `Info.plist` 的 `CFBundleShortVersionString`（例如 `1.3.0`）和 `CFBundleVersion`。
+2. 修改仓库根目录 `version.json` 的 `version` 为相同版本号，`notes` 写更新内容，`download_url` / `release_url` 写下载页地址。
+3. 提交并 push 到 `main`。用户端下次启动或手动检查时就会提示更新。
+
 ## 许可
 
 [MIT](LICENSE)

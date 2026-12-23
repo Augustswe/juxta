@@ -161,7 +161,7 @@ final class HelpWindowController: NSObject, NSWindowDelegate {
         footerLine.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(footerLine)
 
-        let footerNote = NSTextField(labelWithString: "快捷键可以随时在「快捷键设置…」里修改")
+        let footerNote = NSTextField(labelWithString: "v\(AppInfo.version) · 快捷键可在「快捷键设置…」里修改")
         footerNote.font = NSFont.systemFont(ofSize: 11)
         footerNote.textColor = .tertiaryLabelColor
         footerNote.translatesAutoresizingMaskIntoConstraints = false

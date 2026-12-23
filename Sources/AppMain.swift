@@ -115,6 +115,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             UserDefaults.standard.set(true, forKey: "didShowWelcome")
             showHelp(firstLaunch: true, launch: true)
         }
+        if !CommandLine.arguments.contains("--no-update-check") {
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 3_000_000_000)
+                UpdateChecker.shared.checkOnLaunch()
+            }
+        }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -147,6 +153,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let settings = NSMenuItem(title: "AI 整理设置…", action: #selector(showAISettings), keyEquivalent: ",")
         settings.target = self
         appMenu.addItem(settings)
+        let updates = NSMenuItem(title: "检查更新…", action: #selector(checkUpdates), keyEquivalent: "")
+        updates.target = self
+        appMenu.addItem(updates)
         appMenu.addItem(.separator())
         appMenu.addItem(NSMenuItem(title: "退出\(AppInfo.name)", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
         addSubmenu(appMenu, title: AppInfo.name, to: main)
@@ -298,6 +307,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         add("快捷键设置…", action: #selector(showHotkeySettings))
         add("辅助功能权限…", action: #selector(openAccessibilitySettings))
         add("怎么使用", action: #selector(showHelpFromMenu))
+        let updateTitle = UpdateChecker.shared.availableUpdate.map { "发现新版本 v\($0.version)…" } ?? "检查更新…"
+        add(updateTitle, action: #selector(checkUpdates))
         menu.addItem(.separator())
         add("退出\(AppInfo.name)", action: #selector(quit))
     }
@@ -400,6 +411,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func toggleHidden() { PinManager.shared.toggleHidden() }
     @objc private func closeAll() { PinManager.shared.closeAll() }
     @objc private func quit() { NSApp.terminate(nil) }
+    @objc private func checkUpdates() { UpdateChecker.shared.checkManually() }
 
     @objc private func toggleNote() { NoteCenter.shared.toggleWindow() }
     @objc private func collectToNote() { NoteCenter.shared.collectSelection() }

@@ -251,13 +251,18 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
     private var fillButton: EditorIconButton!
     private var undoButton: EditorIconButton!
     private var ocrButton: EditorIconButton!
-    private var colorWell: NSColorWell!
+    private var colorPaletteButton: EditorIconButton!
+    private var colorPopover: NSPopover?
     private var ocrCache: [OCRLine] = []
     private var ocrDidLoad = false
     private var ocrLoading = false
     private var ocrGeneration = 0
 
-    private static let barSize = NSSize(width: 760, height: 38)
+    private var barColors: [NSColor] {
+        [palette[0], palette[2], palette[4]]
+    }
+
+    private static let barSize = NSSize(width: 560, height: 38)
     private static let barGap: CGFloat = 6
 
     init(cgImage: CGImage, fullScreen: Bool, anchorFrame: NSRect? = nil) {
@@ -435,19 +440,16 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
             button.action = #selector(toolClicked(_:))
             toolButtons.append(button)
         }
-        for color in palette {
+        for color in barColors {
             let swatch = ColorSwatchButton(color: ScreenshotMarkup.staticColor(color), tooltip: "颜色")
             swatch.target = self
             swatch.action = #selector(swatchClicked(_:))
             swatches.append(swatch)
         }
-        let well = NSColorWell()
-        well.color = ScreenshotMarkup.staticColor(palette[0])
-        well.colorWellStyle = .minimal
-        well.toolTip = "自定义颜色"
-        well.target = self
-        well.action = #selector(colorWellChanged(_:))
-        colorWell = well
+        let paletteButton = EditorIconButton(symbolName: "paintpalette", tooltip: "更多颜色")
+        paletteButton.target = self
+        paletteButton.action = #selector(paletteClicked)
+        colorPaletteButton = paletteButton
 
         let widthSlider = NSSlider(
             value: Double(canvas.currentLineWidth),
@@ -475,17 +477,9 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
         ocr.action = #selector(ocrClicked)
         ocrButton = ocr
 
-        let copy = EditorIconButton(symbolName: "doc.on.doc", tooltip: "复制图片 (⌘C)")
-        copy.target = self
-        copy.action = #selector(copyClicked)
-
         let pin = EditorIconButton(symbolName: "pin", tooltip: "贴到屏幕上")
         pin.target = self
         pin.action = #selector(pinClicked)
-
-        let save = EditorIconButton(symbolName: "square.and.arrow.down", tooltip: "保存到「图片/\(AppInfo.name)」(⌘S)")
-        save.target = self
-        save.action = #selector(saveClicked)
 
         let closeButton = EditorIconButton(symbolName: "xmark", tooltip: "放弃编辑（Esc）", isSecondary: true)
         closeButton.target = self
@@ -498,14 +492,12 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
         bar.configure(
             tools: toolButtons,
             swatches: swatches,
-            colorWell: colorWell,
+            palette: paletteButton,
             widthSlider: widthSlider,
             fill: fill,
             undo: undo,
             ocr: ocr,
-            copy: copy,
             pin: pin,
-            save: save,
             close: closeButton,
             confirm: confirmButton
         )
@@ -667,7 +659,6 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
     private func setColor(_ color: NSColor) {
         let value = ScreenshotMarkup.staticColor(color)
         canvas.currentColor = value
-        colorWell.color = value
         canvas.updateActiveTextColor(value)
         refreshControls()
     }
@@ -679,6 +670,7 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
         for swatch in swatches {
             swatch.selected = swatch.color == canvas.currentColor
         }
+        colorPaletteButton.selected = !swatches.contains { $0.color == canvas.currentColor }
         fillButton.selected = canvas.fillEnabled
         fillButton.update(
             symbolName: canvas.fillEnabled ? "square.fill" : "square",
@@ -718,8 +710,30 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
         panel.makeFirstResponder(canvas)
     }
 
-    @objc private func colorWellChanged(_ sender: NSColorWell) {
-        setColor(sender.color)
+    @objc private func paletteClicked() {
+        if let popover = colorPopover, popover.isShown {
+            popover.performClose(nil)
+            colorPopover = nil
+            return
+        }
+        let controller = ColorPalettePopoverController(
+            colors: palette.map(ScreenshotMarkup.staticColor),
+            current: canvas.currentColor
+        )
+        controller.onSelect = { [weak self] color in
+            guard let self else { return }
+            self.setColor(color)
+            self.colorPopover?.performClose(nil)
+            self.colorPopover = nil
+            self.panel.makeKeyAndOrderFront(nil)
+            self.panel.makeFirstResponder(self.canvas)
+        }
+        let popover = NSPopover()
+        popover.behavior = .transient
+        popover.animates = true
+        popover.contentViewController = controller
+        popover.show(relativeTo: colorPaletteButton.bounds, of: colorPaletteButton, preferredEdge: .minY)
+        colorPopover = popover
     }
 
     @objc private func widthChanged(_ sender: NSSlider) {
@@ -803,16 +817,8 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
         HUD.shared.show(lines.count > 1 ? "已复制 \(lines.count) 段文字" : "已复制文字")
     }
 
-    @objc private func copyClicked() {
-        copyImage()
-    }
-
     @objc private func pinClicked() {
         pinImage()
-    }
-
-    @objc private func saveClicked() {
-        saveImage()
     }
 
     @objc private func closeClicked() {
@@ -978,14 +984,12 @@ private final class OverlayRootView: NSView {
 final class CompactBarView: NSVisualEffectView {
     private var tools: [NSView] = []
     private var swatches: [NSView] = []
-    private var colorWell: NSColorWell?
+    private var paletteButton: NSView?
     private var widthSlider: NSSlider?
     private var fillButton: NSView?
     private var undoButton: NSView?
     private var ocrButton: NSView?
-    private var copyButton: NSView?
     private var pinButton: NSView?
-    private var saveButton: NSView?
     private var closeButton: NSView?
     private var confirmButton: NSView?
     private var separators: [EditorSeparatorLine] = []
@@ -1030,30 +1034,26 @@ final class CompactBarView: NSVisualEffectView {
     func configure(
         tools: [NSView],
         swatches: [NSView],
-        colorWell: NSColorWell,
+        palette: NSView,
         widthSlider: NSSlider,
         fill: NSView,
         undo: NSView,
         ocr: NSView,
-        copy: NSView,
         pin: NSView,
-        save: NSView,
         close: NSView,
         confirm: NSView
     ) {
         self.tools = tools
         self.swatches = swatches
-        self.colorWell = colorWell
+        self.paletteButton = palette
         self.widthSlider = widthSlider
         self.fillButton = fill
         self.undoButton = undo
         self.ocrButton = ocr
-        self.copyButton = copy
         self.pinButton = pin
-        self.saveButton = save
         self.closeButton = close
         self.confirmButton = confirm
-        for view in tools + swatches + [colorWell, widthSlider, fill, undo, ocr, copy, pin, save, close, confirm] {
+        for view in tools + swatches + [palette, widthSlider, fill, undo, ocr, pin, close, confirm] {
             super.addSubview(view)
         }
         needsLayout = true
@@ -1075,17 +1075,15 @@ final class CompactBarView: NSVisualEffectView {
             swatch.frame = NSRect(x: x, y: centerY - 8, width: 16, height: 16)
             x += 18
         }
-        if let colorWell {
-            colorWell.frame = NSRect(x: x + 2, y: centerY - 10, width: 22, height: 20)
-            x += 28
-        }
+        paletteButton?.frame = NSRect(x: x + 1, y: centerY - 14, width: 28, height: 28)
+        x += 31
         separators[1].frame = NSRect(x: x, y: 10, width: 1, height: bounds.height - 20)
         x += 9
-        widthSlider?.frame = NSRect(x: x, y: centerY - 10, width: 96, height: 20)
-        fillButton?.frame = NSRect(x: x + 96 + 6, y: centerY - 14, width: 28, height: 28)
+        widthSlider?.frame = NSRect(x: x, y: centerY - 10, width: 64, height: 20)
+        fillButton?.frame = NSRect(x: x + 64 + 6, y: centerY - 14, width: 28, height: 28)
 
         var right = bounds.width - 10
-        for button in [confirmButton, closeButton, saveButton, pinButton, copyButton, ocrButton].compactMap({ $0 }) {
+        for button in [confirmButton, closeButton, pinButton, ocrButton].compactMap({ $0 }) {
             button.frame = NSRect(x: right - 28, y: centerY - 14, width: 28, height: 28)
             right -= 30
         }
@@ -2361,6 +2359,108 @@ final class EditorIconButton: NSButton {
         let size = image.size
         let rect = NSRect(x: (bounds.width - size.width) / 2, y: (bounds.height - size.height) / 2, width: size.width, height: size.height)
         image.draw(in: rect)
+    }
+}
+
+@MainActor
+final class ColorPalettePopoverController: NSViewController {
+    var onSelect: ((NSColor) -> Void)?
+    private let colors: [NSColor]
+    private let current: NSColor
+
+    init(colors: [NSColor], current: NSColor) {
+        self.colors = colors
+        self.current = current
+        super.init(nibName: nil, bundle: nil)
+        preferredContentSize = NSSize(width: 180, height: 176)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func loadView() {
+        let root = NSView(frame: NSRect(x: 0, y: 0, width: 180, height: 176))
+        root.wantsLayer = true
+        root.layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
+        let stack = NSStackView()
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 10
+        stack.translatesAutoresizingMaskIntoConstraints = false
+
+        let title = NSTextField(labelWithString: "选择颜色")
+        title.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
+        title.textColor = .secondaryLabelColor
+        stack.addArrangedSubview(title)
+
+        let grid = NSStackView()
+        grid.orientation = .vertical
+        grid.alignment = .leading
+        grid.spacing = 8
+        for row in 0..<2 {
+            let rowStack = NSStackView()
+            rowStack.orientation = .horizontal
+            rowStack.alignment = .centerY
+            rowStack.spacing = 8
+            for column in 0..<4 {
+                let index = row * 4 + column
+                guard colors.indices.contains(index) else { continue }
+                let color = colors[index]
+                let swatch = ColorSwatchButton(color: color, tooltip: "颜色")
+                swatch.tag = index
+                swatch.selected = color == current
+                swatch.target = self
+                swatch.action = #selector(swatchClicked(_:))
+                swatch.translatesAutoresizingMaskIntoConstraints = false
+                swatch.widthAnchor.constraint(equalToConstant: 28).isActive = true
+                swatch.heightAnchor.constraint(equalToConstant: 28).isActive = true
+                rowStack.addArrangedSubview(swatch)
+            }
+            grid.addArrangedSubview(rowStack)
+        }
+        stack.addArrangedSubview(grid)
+
+        let divider = NSBox()
+        divider.boxType = .separator
+        divider.translatesAutoresizingMaskIntoConstraints = false
+        stack.addArrangedSubview(divider)
+        divider.widthAnchor.constraint(equalToConstant: 152).isActive = true
+
+        let customRow = NSStackView()
+        customRow.orientation = .horizontal
+        customRow.alignment = .centerY
+        customRow.spacing = 10
+        let customLabel = NSTextField(labelWithString: "自定义颜色")
+        customLabel.font = NSFont.systemFont(ofSize: 12)
+        let well = NSColorWell()
+        well.color = current
+        well.colorWellStyle = .minimal
+        well.target = self
+        well.action = #selector(colorWellChanged(_:))
+        well.translatesAutoresizingMaskIntoConstraints = false
+        well.widthAnchor.constraint(equalToConstant: 36).isActive = true
+        well.heightAnchor.constraint(equalToConstant: 24).isActive = true
+        customRow.addArrangedSubview(customLabel)
+        customRow.addArrangedSubview(well)
+        stack.addArrangedSubview(customRow)
+
+        root.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.topAnchor.constraint(equalTo: root.topAnchor, constant: 14),
+            stack.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 14),
+            stack.trailingAnchor.constraint(lessThanOrEqualTo: root.trailingAnchor, constant: -14),
+            stack.bottomAnchor.constraint(lessThanOrEqualTo: root.bottomAnchor, constant: -14),
+        ])
+        self.view = root
+    }
+
+    @objc private func swatchClicked(_ sender: ColorSwatchButton) {
+        onSelect?(ScreenshotMarkup.staticColor(sender.color))
+    }
+
+    @objc private func colorWellChanged(_ sender: NSColorWell) {
+        onSelect?(ScreenshotMarkup.staticColor(sender.color))
     }
 }
 

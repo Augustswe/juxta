@@ -74,7 +74,7 @@ enum AIError: LocalizedError {
         case .transport(let message):
             return "连不上接口：\(message)"
         case .insecureHTTP(let host):
-            return "系统不允许用 http 连 \(host)。请换成 https 地址；本机和局域网地址可以用 http"
+            return "默认只允许 https 接口；\(host) 用的是 HTTP。如果这是内网服务，请在「AI 整理设置…」里勾选「允许 HTTP 明文接口」"
         case .timedOut:
             return "等了很久没有回应，稍后再试，或换一个更快的模型"
         case .emptyReply:
@@ -207,6 +207,31 @@ enum AIClient {
         return URLSession(configuration: configuration)
     }()
 
+    private static func validateScheme(_ url: URL) throws {
+        guard let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http" else {
+            throw AIError.badURL
+        }
+        guard scheme == "http" else { return }
+        let host = (url.host ?? "").lowercased()
+        if isLocalHost(host) || UserDefaults.standard.bool(forKey: "aiAllowHTTP") {
+            return
+        }
+        throw AIError.insecureHTTP(host.isEmpty ? "这个地址" : host)
+    }
+
+    private static func isLocalHost(_ host: String) -> Bool {
+        if host == "localhost" || host == "::1" || host.hasSuffix(".local") || host.hasPrefix("127.") {
+            return true
+        }
+        let parts = host.split(separator: ".").compactMap { Int($0) }
+        guard parts.count == 4 else { return false }
+        if parts[0] == 10 { return true }
+        if parts[0] == 192 && parts[1] == 168 { return true }
+        if parts[0] == 172 && (16...31).contains(parts[1]) { return true }
+        if parts[0] == 169 && parts[1] == 254 { return true }
+        return false
+    }
+
     /// 流式请求，逐段返回正文（已去掉思考内容）。
     static func stream(endpoint: AIEndpoint, messages: [AIMessage]) -> AsyncThrowingStream<String, Error> {
         AsyncThrowingStream { continuation in
@@ -214,6 +239,7 @@ enum AIClient {
                 do {
                     guard !endpoint.model.isEmpty else { throw AIError.notConfigured }
                     guard let url = endpoint.chatURL else { throw AIError.badURL }
+                    try validateScheme(url)
                     let body = requestBody(model: endpoint.model, messages: messages, stream: true)
                     let (bytes, response) = try await session.bytes(for: request(url, endpoint: endpoint, body: body, timeout: 180))
                     try await check(response, bytes: bytes)
@@ -269,6 +295,7 @@ enum AIClient {
         do {
             guard !endpoint.model.isEmpty else { throw AIError.notConfigured }
             guard let url = endpoint.chatURL else { throw AIError.badURL }
+            try validateScheme(url)
             let body = requestBody(model: endpoint.model, messages: messages, stream: false)
             let (data, response) = try await session.data(for: request(url, endpoint: endpoint, body: body, timeout: 300))
             try checkStatus(response, body: data)
@@ -285,6 +312,7 @@ enum AIClient {
     static func listModels(endpoint: AIEndpoint) async throws -> [String] {
         do {
             guard let url = endpoint.modelsURL else { throw AIError.badURL }
+            try validateScheme(url)
             let (data, response) = try await session.data(for: request(url, endpoint: endpoint, body: nil, timeout: 30))
             try checkStatus(response, body: data)
             guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],

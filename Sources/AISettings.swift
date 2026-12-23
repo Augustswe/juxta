@@ -86,6 +86,11 @@ enum AISettings {
         !baseURL.trimmingCharacters(in: .whitespaces).isEmpty && !model.trimmingCharacters(in: .whitespaces).isEmpty
     }
 
+    static var allowHTTP: Bool {
+        get { UserDefaults.standard.bool(forKey: "aiAllowHTTP") }
+        set { UserDefaults.standard.set(newValue, forKey: "aiAllowHTTP") }
+    }
+
     static var endpoint: AIEndpoint {
         AIEndpoint(baseURL: baseURL, apiKey: apiKey, model: model.trimmingCharacters(in: .whitespacesAndNewlines))
     }
@@ -111,6 +116,7 @@ final class AISettingsController: NSObject, NSWindowDelegate {
     private let keyField = NSSecureTextField()
     private let modelBox = NSComboBox()
     private let imageMode = NSPopUpButton()
+    private let allowHTTPBox = NSButton(checkboxWithTitle: "允许 HTTP 明文接口（内网服务等，注意会明文传输）", target: nil, action: nil)
     private let instructionView = NSTextView()
     private let statusLabel = NSTextField(wrappingLabelWithString: "")
     private let testButton = NSButton()
@@ -135,8 +141,9 @@ final class AISettingsController: NSObject, NSWindowDelegate {
         keyField.stringValue = AISettings.apiKey
         modelBox.stringValue = AISettings.model
         imageMode.selectItem(at: AISettings.sendImages ? 0 : 1)
+        allowHTTPBox.state = AISettings.allowHTTP ? .on : .off
         instructionView.string = AISettings.customInstruction
-        statusLabel.stringValue = "Key 只保存在本机「钥匙串」里。接口要兼容 OpenAI 的 /chat/completions。"
+        statusLabel.stringValue = "Key 只保存在本机「钥匙串」里。接口要兼容 OpenAI 的 /chat/completions；内网 HTTP 接口请勾选「允许 HTTP 明文接口」。"
         statusLabel.textColor = .secondaryLabelColor
     }
 
@@ -199,6 +206,7 @@ final class AISettingsController: NSObject, NSWindowDelegate {
             [label("API Key"), keyField],
             [label("模型"), modelRow],
             [label("图片"), imageMode],
+            [label("网络"), allowHTTPBox],
             [label("默认整理要求"), instructionScroll],
             [NSGridCell.emptyContentView, resetInstruction],
         ])
@@ -206,7 +214,7 @@ final class AISettingsController: NSObject, NSWindowDelegate {
         grid.columnSpacing = 10
         grid.column(at: 0).xPlacement = .trailing
         grid.rowAlignment = .firstBaseline
-        grid.row(at: 4).yPlacement = .top
+        grid.row(at: 5).yPlacement = .top
         grid.translatesAutoresizingMaskIntoConstraints = false
 
         statusLabel.font = NSFont.systemFont(ofSize: 12)
@@ -360,6 +368,7 @@ final class AISettingsController: NSObject, NSWindowDelegate {
         AISettings.baseURL = urlField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         AISettings.model = modelBox.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         AISettings.sendImages = imageMode.indexOfSelectedItem == 0
+        AISettings.allowHTTP = allowHTTPBox.state == .on
         let instruction = instructionView.string.trimmingCharacters(in: .whitespacesAndNewlines)
         AISettings.customInstruction = instruction.isEmpty ? AISettings.defaultInstruction : instruction
         let key = keyField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)

@@ -250,9 +250,11 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
     private var toolButtons: [EditorIconButton] = []
     private var fillButton: EditorIconButton!
     private var undoButton: EditorIconButton!
+    private var ocrButton: EditorIconButton!
     private var colorWell: NSColorWell!
+    private var ocrController: EditorOCRPanelController?
 
-    private static let barSize = NSSize(width: 696, height: 38)
+    private static let barSize = NSSize(width: 760, height: 38)
     private static let barGap: CGFloat = 6
 
     init(cgImage: CGImage, fullScreen: Bool, anchorFrame: NSRect? = nil) {
@@ -402,6 +404,9 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
         keyMonitor = nil
         magnifyMonitor = nil
         scrollMonitor = nil
+        ocrController?.onClose = nil
+        ocrController?.closePanel()
+        ocrController = nil
         canvas.cancelText()
         restorePreviousApp()
         onClose?()
@@ -461,6 +466,11 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
         undo.action = #selector(undoClicked)
         undoButton = undo
 
+        let ocr = EditorIconButton(symbolName: "text.viewfinder", tooltip: "识别并复制截图中的文字 (⌘T)")
+        ocr.target = self
+        ocr.action = #selector(ocrClicked)
+        ocrButton = ocr
+
         let copy = EditorIconButton(symbolName: "doc.on.doc", tooltip: "复制图片 (⌘C)")
         copy.target = self
         copy.action = #selector(copyClicked)
@@ -488,6 +498,7 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
             widthSlider: widthSlider,
             fill: fill,
             undo: undo,
+            ocr: ocr,
             copy: copy,
             pin: pin,
             save: save,
@@ -582,6 +593,9 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
                 return nil
             case "s":
                 saveImage()
+                return nil
+            case "t":
+                showOCRPanel()
                 return nil
             case "z":
                 if flags == .command {
@@ -694,6 +708,29 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
     @objc private func undoClicked() {
         canvas.commitText()
         canvas.undo()
+    }
+
+    @objc private func ocrClicked() {
+        showOCRPanel()
+    }
+
+    private func showOCRPanel() {
+        if let ocrController {
+            ocrController.show()
+            return
+        }
+        canvas.commitText()
+        let controller = EditorOCRPanelController(cgImage: cgImage, anchorFrame: panel.frame)
+        controller.onClose = { [weak self, weak controller] in
+            guard let self else { return }
+            if self.ocrController === controller {
+                self.ocrController = nil
+            }
+            self.panel.makeKeyAndOrderFront(nil)
+            self.panel.makeFirstResponder(self.canvas)
+        }
+        ocrController = controller
+        controller.show()
     }
 
     @objc private func copyClicked() {
@@ -823,6 +860,173 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
 }
 
 @MainActor
+final class EditorOCRPanelController: NSObject, NSWindowDelegate {
+    var onClose: (() -> Void)?
+
+    private let cgImage: CGImage
+    private let panel: OverlayPanel
+    private let statusLabel: NSTextField
+    private let textView: NSTextView
+    private let copyButton: NSButton
+    private var generation = 0
+    private var started = false
+    private var closed = false
+    private var recognizedText = ""
+
+    init(cgImage: CGImage, anchorFrame: NSRect) {
+        self.cgImage = cgImage
+        let width: CGFloat = 380
+        let height: CGFloat = 300
+        let screen = NSScreen.screens.first { $0.frame.intersects(anchorFrame) } ?? NSScreen.main
+        let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        var origin = NSPoint(x: anchorFrame.midX - width / 2, y: anchorFrame.minY - height - 12)
+        if origin.y < visible.minY + 12 {
+            origin.y = min(anchorFrame.maxY + 12, visible.maxY - height - 12)
+        }
+        origin.x = min(max(origin.x, visible.minX + 12), visible.maxX - width - 12)
+
+        panel = OverlayPanel(
+            contentRect: NSRect(x: origin.x, y: origin.y, width: width, height: height),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        panel.title = "识别文字"
+        panel.isReleasedWhenClosed = false
+        panel.hidesOnDeactivate = false
+        panel.isMovableByWindowBackground = true
+        panel.level = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 1)
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+
+        statusLabel = NSTextField(wrappingLabelWithString: "正在识别截图中的文字…")
+        statusLabel.font = NSFont.systemFont(ofSize: 12)
+        statusLabel.textColor = .secondaryLabelColor
+        statusLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        textView = NSTextView()
+        textView.isEditable = false
+        textView.isSelectable = true
+        textView.isRichText = false
+        textView.drawsBackground = true
+        textView.backgroundColor = .textBackgroundColor
+        textView.font = NSFont.systemFont(ofSize: 13)
+        textView.textContainerInset = NSSize(width: 8, height: 8)
+        textView.isVerticallyResizable = true
+        textView.isHorizontallyResizable = false
+        textView.autoresizingMask = [.width]
+        textView.textContainer?.widthTracksTextView = true
+        textView.minSize = NSSize(width: 0, height: 0)
+        textView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+        textView.frame = NSRect(x: 0, y: 0, width: 352, height: 200)
+
+        copyButton = NSButton(title: "复制全部", target: nil, action: nil)
+        copyButton.bezelStyle = .rounded
+        copyButton.isEnabled = false
+        copyButton.translatesAutoresizingMaskIntoConstraints = false
+
+        super.init()
+        panel.delegate = self
+        copyButton.target = self
+        copyButton.action = #selector(copyAllClicked)
+
+        let root = NSView()
+        panel.contentView = root
+
+        let scroll = NSScrollView()
+        scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
+        scroll.borderType = .bezelBorder
+        scroll.documentView = textView
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+
+        let done = NSButton(title: "完成", target: self, action: #selector(closeClicked))
+        done.bezelStyle = .rounded
+        done.translatesAutoresizingMaskIntoConstraints = false
+
+        root.addSubview(statusLabel)
+        root.addSubview(scroll)
+        root.addSubview(copyButton)
+        root.addSubview(done)
+        NSLayoutConstraint.activate([
+            statusLabel.topAnchor.constraint(equalTo: root.topAnchor, constant: 12),
+            statusLabel.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 14),
+            statusLabel.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -14),
+            scroll.topAnchor.constraint(equalTo: statusLabel.bottomAnchor, constant: 8),
+            scroll.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 14),
+            scroll.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -14),
+            scroll.bottomAnchor.constraint(equalTo: copyButton.topAnchor, constant: -10),
+            copyButton.trailingAnchor.constraint(equalTo: done.leadingAnchor, constant: -8),
+            copyButton.centerYAnchor.constraint(equalTo: done.centerYAnchor),
+            copyButton.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -12),
+            done.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -14),
+            done.widthAnchor.constraint(greaterThanOrEqualToConstant: 64),
+        ])
+    }
+
+    func show() {
+        let firstShow = !started
+        started = true
+        panel.makeKeyAndOrderFront(nil)
+        if firstShow {
+            runOCR()
+        }
+    }
+
+    private func runOCR() {
+        generation += 1
+        let current = generation
+        statusLabel.stringValue = "正在识别截图中的文字…"
+        copyButton.isEnabled = false
+        let image = cgImage
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let lines = OCRService.recognize(cgImage: image)
+            DispatchQueue.main.async { [weak self] in
+                guard let self, !self.closed, current == self.generation else { return }
+                let text = lines.map(\.text).joined(separator: "\n")
+                self.recognizedText = text
+                self.textView.string = text
+                if lines.isEmpty {
+                    self.statusLabel.stringValue = "没有识别到文字。可以换一张更清晰的截图，或放大后重试。"
+                    self.copyButton.isEnabled = false
+                } else {
+                    self.statusLabel.stringValue = "识别到 \(lines.count) 行。可直接选中文字复制，或点「复制全部」。"
+                    self.copyButton.isEnabled = true
+                }
+            }
+        }
+    }
+
+    @objc private func copyAllClicked() {
+        let text = recognizedText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else {
+            HUD.shared.show("没有可复制的文字")
+            return
+        }
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(text, forType: .string)
+        statusLabel.stringValue = "已复制全部文字，也可以继续选中部分文字复制。"
+        HUD.shared.show("已复制全部文字")
+    }
+
+    @objc private func closeClicked() {
+        panel.close()
+    }
+
+    func closePanel() {
+        panel.close()
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        closed = true
+        generation += 1
+        let callback = onClose
+        onClose = nil
+        callback?()
+    }
+}
+
+@MainActor
 private final class OverlayPanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
@@ -875,6 +1079,7 @@ final class CompactBarView: NSVisualEffectView {
     private var widthSlider: NSSlider?
     private var fillButton: NSView?
     private var undoButton: NSView?
+    private var ocrButton: NSView?
     private var copyButton: NSView?
     private var pinButton: NSView?
     private var saveButton: NSView?
@@ -926,6 +1131,7 @@ final class CompactBarView: NSVisualEffectView {
         widthSlider: NSSlider,
         fill: NSView,
         undo: NSView,
+        ocr: NSView,
         copy: NSView,
         pin: NSView,
         save: NSView,
@@ -938,12 +1144,13 @@ final class CompactBarView: NSVisualEffectView {
         self.widthSlider = widthSlider
         self.fillButton = fill
         self.undoButton = undo
+        self.ocrButton = ocr
         self.copyButton = copy
         self.pinButton = pin
         self.saveButton = save
         self.closeButton = close
         self.confirmButton = confirm
-        for view in tools + swatches + [colorWell, widthSlider, fill, undo, copy, pin, save, close, confirm] {
+        for view in tools + swatches + [colorWell, widthSlider, fill, undo, ocr, copy, pin, save, close, confirm] {
             super.addSubview(view)
         }
         needsLayout = true
@@ -975,7 +1182,7 @@ final class CompactBarView: NSVisualEffectView {
         fillButton?.frame = NSRect(x: x + 96 + 6, y: centerY - 14, width: 28, height: 28)
 
         var right = bounds.width - 10
-        for button in [confirmButton, closeButton, saveButton, pinButton, copyButton].compactMap({ $0 }) {
+        for button in [confirmButton, closeButton, saveButton, pinButton, copyButton, ocrButton].compactMap({ $0 }) {
             button.frame = NSRect(x: right - 28, y: centerY - 14, width: 28, height: 28)
             right -= 30
         }

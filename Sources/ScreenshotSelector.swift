@@ -15,6 +15,11 @@ struct ScreenshotTarget {
     let regionTitle: String?
 }
 
+struct CapturedWindow {
+    let image: CGImage
+    let localContentFrame: CGRect?
+}
+
 /// 截图选择界面：鼠标移到窗口上会高亮，单击直接截这个窗口；按住拖动则框选区域；Esc 或右键取消。
 /// 浏览器窗口会拆成标签栏、地址栏、书签栏、信息栏、网页内容等区域，悬停哪块截哪块，按住 ⌥ 截整个窗口。
 @MainActor
@@ -150,7 +155,7 @@ final class ScreenshotSelector: NSObject {
     }
 
     /// 按窗口自身清晰度抓取这个窗口，不受被别的窗口遮挡影响。crop 是窗口本地坐标（左上角原点，单位点）。
-    static func captureWindow(_ window: SCWindow, crop: CGRect? = nil) async -> CGImage? {
+    static func captureWindow(_ window: SCWindow, crop: CGRect? = nil) async -> CapturedWindow? {
         if #available(macOS 14.0, *) {
             let scale = windowScale(for: window)
             let width = max(2, Int((window.frame.width * scale).rounded()) & ~1)
@@ -163,11 +168,69 @@ final class ScreenshotSelector: NSObject {
             configuration.queueDepth = 1
             let filter = SCContentFilter(desktopIndependentWindow: window)
             if let image = try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration) {
-                return croppingWindow(image, windowFrame: window.frame, localCrop: crop)
+                return finalizeWindowImage(image, windowFrame: window.frame, localCrop: crop)
             }
         }
         guard let full = captureWindowFromScreen(window) else { return nil }
-        return croppingWindow(full, windowFrame: window.frame, localCrop: crop)
+        return finalizeWindowImage(full, windowFrame: window.frame, localCrop: crop)
+    }
+
+    private static func finalizeWindowImage(_ image: CGImage, windowFrame: CGRect, localCrop: CGRect?) -> CapturedWindow? {
+        if let localCrop {
+            guard let cropped = croppingWindow(image, windowFrame: windowFrame, localCrop: localCrop) else { return nil }
+            return CapturedWindow(image: cropped, localContentFrame: nil)
+        }
+        if let (trimmed, pixelRect) = trimmingTransparentBorder(image) {
+            let scaleX = CGFloat(image.width) / max(1, windowFrame.width)
+            let scaleY = CGFloat(image.height) / max(1, windowFrame.height)
+            let local = CGRect(
+                x: pixelRect.minX / scaleX,
+                y: pixelRect.minY / scaleY,
+                width: pixelRect.width / scaleX,
+                height: pixelRect.height / scaleY
+            )
+            return CapturedWindow(image: trimmed, localContentFrame: local)
+        }
+        return CapturedWindow(image: image, localContentFrame: nil)
+    }
+
+    /// ScreenCaptureKit 对某些窗口（例如浏览器插件弹窗）会在图像边缘留下大片透明像素；裁掉透明边框，避免编辑器显示一大圈空白。
+    private static func trimmingTransparentBorder(_ image: CGImage) -> (CGImage, CGRect)? {
+        let width = image.width
+        let height = image.height
+        guard width > 1, height > 1 else { return nil }
+        let bytesPerRow = width * 4
+        let bitmapInfo = CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
+        guard let context = CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: bytesPerRow,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: bitmapInfo
+        ) else { return nil }
+        context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        guard let raw = context.data else { return nil }
+        let pixels = raw.bindMemory(to: UInt8.self, capacity: bytesPerRow * height)
+        var minX = width
+        var maxX = -1
+        var minY = height
+        var maxY = -1
+        for y in 0..<height {
+            let row = y * bytesPerRow
+            for x in 0..<width where pixels[row + x * 4 + 3] > 0 {
+                if x < minX { minX = x }
+                if x > maxX { maxX = x }
+                if y < minY { minY = y }
+                if y > maxY { maxY = y }
+            }
+        }
+        guard maxX >= minX, maxY >= minY else { return nil }
+        if minX == 0, minY == 0, maxX == width - 1, maxY == height - 1 { return nil }
+        let rect = CGRect(x: minX, y: minY, width: maxX - minX + 1, height: maxY - minY + 1)
+        guard let cropped = image.cropping(to: rect) else { return nil }
+        return (cropped, rect)
     }
 
     private static func croppingWindow(_ image: CGImage, windowFrame: CGRect, localCrop: CGRect?) -> CGImage? {

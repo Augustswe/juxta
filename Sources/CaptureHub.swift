@@ -149,12 +149,24 @@ final class CaptureHub {
             case .window(let window, let title, let crop, let frame):
                 Task { @MainActor [weak self] in
                     guard let self else { return }
-                    if let image = await ScreenshotSelector.captureWindow(window, crop: crop) {
+                    if let captured = await ScreenshotSelector.captureWindow(window, crop: crop) {
+                        let anchorFrame: NSRect
+                        if let local = captured.localContentFrame {
+                            let contentFrame = CGRect(
+                                x: frame.minX + local.minX,
+                                y: frame.minY + local.minY,
+                                width: local.width,
+                                height: local.height
+                            )
+                            anchorFrame = ScreenGeometry.appKitRect(fromCG: contentFrame)
+                        } else {
+                            anchorFrame = ScreenGeometry.appKitRect(fromCG: frame)
+                        }
                         self.finishScreenshot(
-                            cgImage: image,
+                            cgImage: captured.image,
                             title: title,
                             intoNote: intoNote,
-                            anchorFrame: ScreenGeometry.appKitRect(fromCG: frame)
+                            anchorFrame: anchorFrame
                         )
                     } else {
                         HUD.shared.show("无法截取这个窗口")

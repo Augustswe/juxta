@@ -1,6 +1,6 @@
 {
-  "version": "1.2.2",
-  "notes": "修复小截图翻译时工具栏被推远的问题：只向上方和左右扩展，译文优先放到上方或侧边，工具栏保持紧贴截图。",
+  "version": "1.2.3",
+  "notes": "修复窗口截图带入大片透明外边距的问题；翻译只在确实放不下时按最小空间向上/左右扩展，不再随意撑大编辑窗口。",
   "download_url": "https://github.com/Augustswe/juxta/releases/latest",
   "release_url": "https://github.com/Augustswe/juxta/releases/latest"
 }

@@ -662,7 +662,9 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
         bar.needsLayout = true
         bar.layoutSubtreeIfNeeded()
         if hadTranslations {
-            expandCanvasForTranslations()
+            let bubbles = canvas.translationData
+            let margins = canvas.requiredTranslationMargins(for: bubbles)
+            expandCanvasForTranslations(side: margins.side, top: margins.top)
         }
         showZoomHUD()
     }
@@ -980,7 +982,8 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
             clearTranslationBubbles()
             return
         }
-        expandCanvasForTranslations()
+        let margins = canvas.requiredTranslationMargins(for: bubbles)
+        expandCanvasForTranslations(side: margins.side, top: margins.top)
         canvas.setTranslationBubbles(bubbles)
         refreshControls()
     }
@@ -991,8 +994,8 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
         refreshControls()
     }
 
-    private func expandCanvasForTranslations() {
-        guard !fullScreen, translationBaseLayout == nil else { return }
+    private func expandCanvasForTranslations(side: CGFloat, top: CGFloat) {
+        guard !fullScreen, translationBaseLayout == nil, side > 0 || top > 0 else { return }
         let oldPanelFrame = panel.frame
         let oldCanvasFrame = canvas.frame
         let oldBarFrame = bar.frame
@@ -1006,11 +1009,11 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
         let maxViewportWidth = max(200, visible.width - 80)
         let maxViewportHeight = max(160, visible.height - Self.barSize.height - Self.barGap - 96)
         let availableX = max(0, floor((visible.width - oldCanvasFrame.width) / 2) - 12)
-        let marginX = min(200, availableX)
+        let marginX = min(max(0, side), availableX)
         let availableTop = max(0, visible.maxY - (oldPanelFrame.minY + oldPanelFrame.height) - 8)
-        let topMargin = min(120, availableTop)
-        let baseCanvasWidth = max(oldCanvasFrame.width, min(oldPanelFrame.width, maxViewportWidth))
-        let newCanvasWidth = min(maxViewportWidth, max(baseCanvasWidth, oldCanvasFrame.width + marginX * 2))
+        let topMargin = min(max(0, top), availableTop)
+        guard marginX > 0 || topMargin > 0 else { return }
+        let newCanvasWidth = min(maxViewportWidth, oldCanvasFrame.width + marginX * 2)
         let newCanvasHeight = min(maxViewportHeight, oldCanvasFrame.height + topMargin)
         let newPanelWidth = max(newCanvasWidth, Self.barSize.width)
         let newPanelHeight = newCanvasHeight + Self.barGap + Self.barSize.height
@@ -1568,6 +1571,7 @@ final class AnnotationCanvasView: NSView, NSTextFieldDelegate {
     private var translationBubbles: [TranslationBubble] = []
     private var translationPlacements: [TranslationPlacement] = []
     var hasTranslations: Bool { !translationBubbles.isEmpty }
+    var translationData: [TranslationBubble] { translationBubbles }
     var onCopyTranslation: ((String) -> Void)?
 
     var isEditingText: Bool { activeField != nil }
@@ -1842,15 +1846,16 @@ final class AnnotationCanvasView: NSView, NSTextFieldDelegate {
         }
     }
 
-    private func layoutTranslationPlacements() -> [TranslationPlacement] {
+    private func layoutTranslationPlacements(areaOverride: NSRect? = nil, requireCleanFit: Bool = false) -> [TranslationPlacement] {
         guard !translationBubbles.isEmpty else { return [] }
-        let safeRect = bounds.insetBy(dx: 4, dy: 4)
+        let area = areaOverride ?? bounds
+        let safeRect = area.insetBy(dx: 4, dy: 4)
         guard safeRect.width > 20, safeRect.height > 20 else { return [] }
         let font = NSFont.systemFont(ofSize: 13, weight: .medium)
         let paddingX: CGFloat = 8
         let paddingY: CGFloat = 5
         let gap: CGFloat = 5
-        let maxBubbleWidth = min(320, max(160, bounds.width - 16))
+        let maxBubbleWidth = min(320, max(160, area.width - 16))
         var occupied: [NSRect] = translationBubbles.map { ocrViewRect(for: $0.box).insetBy(dx: -2, dy: -2) }
         var placements: [TranslationPlacement] = []
 
@@ -1884,6 +1889,7 @@ final class AnnotationCanvasView: NSView, NSTextFieldDelegate {
             }
             var chosen = candidates.first(where: fits)
             if chosen == nil {
+                if requireCleanFit { return [] }
                 var best = candidates[0]
                 var bestScore = CGFloat.greatestFiniteMagnitude
                 for candidate in candidates {
@@ -1909,6 +1915,30 @@ final class AnnotationCanvasView: NSView, NSTextFieldDelegate {
             occupied.append(rect)
         }
         return placements
+    }
+
+    func requiredTranslationMargins(for bubbles: [TranslationBubble]) -> (side: CGFloat, top: CGFloat) {
+        let saved = translationBubbles
+        translationBubbles = bubbles
+        defer { translationBubbles = saved }
+        let candidates: [(CGFloat, CGFloat)] = [
+            (0, 0), (0, 32), (0, 64), (0, 96),
+            (32, 64), (64, 64), (64, 96), (96, 96),
+            (120, 96), (160, 120), (200, 120),
+        ]
+        for (side, top) in candidates {
+            let area = NSRect(
+                x: bounds.minX - side,
+                y: bounds.minY,
+                width: bounds.width + side * 2,
+                height: bounds.height + top
+            )
+            let placements = layoutTranslationPlacements(areaOverride: area, requireCleanFit: true)
+            if placements.count == bubbles.count {
+                return (side, top)
+            }
+        }
+        return (200, 120)
     }
 
     private func drawTranslationBubbles() {

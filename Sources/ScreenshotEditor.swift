@@ -569,8 +569,7 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
                     return nil
                 }
                 let anchor = self.canvas.convert(event.locationInWindow, from: nil)
-                self.canvas.zoom(by: factor, anchor: anchor)
-                self.showZoomHUD()
+                self.performZoom(factor: factor, anchor: anchor)
                 return nil
             }
         }
@@ -582,8 +581,7 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
                 let rawDelta = event.hasPreciseScrollingDeltas ? event.scrollingDeltaY : event.scrollingDeltaY * 10
                 if event.modifierFlags.contains(.control) {
                     let anchor = self.canvas.convert(event.locationInWindow, from: nil)
-                    self.canvas.zoom(by: exp(rawDelta * 0.015), anchor: anchor)
-                    self.showZoomHUD()
+                    self.performZoom(factor: exp(rawDelta * 0.015), anchor: anchor)
                 } else if self.canvas.hasEditableText {
                     let factor = max(0.75, min(1.3, exp(rawDelta * 0.008)))
                     if let size = self.canvas.adjustTextSize(by: factor) {
@@ -599,8 +597,73 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
     }
 
     private func zoomCanvas(by factor: CGFloat) {
-        let anchor = CGPoint(x: canvas.bounds.midX, y: canvas.bounds.midY)
-        canvas.zoom(by: factor, anchor: anchor)
+        performZoom(factor: factor, anchor: nil)
+    }
+
+    private func performZoom(factor: CGFloat, anchor: CGPoint?) {
+        guard factor.isFinite, factor > 0 else { return }
+        canvas.commitText()
+        let oldScale = canvas.currentScale
+        let base = canvas.zoomBaseScale
+        let newScale = min(max(oldScale * factor, base * 0.2), base * 10)
+        guard abs(newScale - oldScale) > 0.0001 else { return }
+        if fullScreen {
+            let point = anchor ?? CGPoint(x: canvas.bounds.midX, y: canvas.bounds.midY)
+            canvas.zoom(by: factor, anchor: point)
+            showZoomHUD()
+            return
+        }
+        let hadTranslations = canvas.hasTranslations
+        if translationBaseLayout != nil {
+            collapseCanvasForTranslations()
+        }
+        let oldPanel = panel.frame
+        let oldCanvas = canvas.frame
+        let oldOrigin = canvas.currentImageOrigin
+        let oldDisplayWidth = CGFloat(cgImage.width) * oldScale
+        let oldDisplayHeight = CGFloat(cgImage.height) * oldScale
+        let imageCenterScreen = CGPoint(
+            x: oldPanel.minX + oldCanvas.minX + oldOrigin.x + oldDisplayWidth / 2,
+            y: oldPanel.minY + oldCanvas.minY + oldOrigin.y + oldDisplayHeight / 2
+        )
+        let visible = (NSScreen.screens.first { $0.frame.intersects(oldPanel) } ?? NSScreen.main)?.visibleFrame ?? oldPanel
+        let barSize = Self.barSize
+        let gap = Self.barGap
+        let maxViewportWidth = max(200, visible.width - 80)
+        let maxViewportHeight = max(160, visible.height - barSize.height - gap - 96)
+        let displayWidth = CGFloat(cgImage.width) * newScale
+        let displayHeight = CGFloat(cgImage.height) * newScale
+        let canvasWidth = min(max(displayWidth, 1), maxViewportWidth)
+        let canvasHeight = min(max(displayHeight, 1), maxViewportHeight)
+        let panelWidth = max(canvasWidth, barSize.width)
+        let panelHeight = canvasHeight + gap + barSize.height
+        let canvasX = ((panelWidth - canvasWidth) / 2).rounded()
+        let canvasY = barSize.height + gap
+        let imageOrigin = CGPoint(
+            x: (canvasWidth - displayWidth) / 2,
+            y: (canvasHeight - displayHeight) / 2
+        )
+        var originX = imageCenterScreen.x - canvasX - canvasWidth / 2
+        var originY = imageCenterScreen.y - canvasY - canvasHeight / 2
+        originX = min(max(originX, visible.minX + 8), max(visible.minX + 8, visible.maxX - panelWidth - 8))
+        originY = min(max(originY, visible.minY + 8), max(visible.minY + 8, visible.maxY - panelHeight - 8))
+        panel.setFrame(
+            NSRect(x: originX.rounded(), y: originY.rounded(), width: panelWidth, height: panelHeight),
+            display: true
+        )
+        canvas.frame = NSRect(x: canvasX, y: canvasY, width: canvasWidth, height: canvasHeight)
+        canvas.restoreView(scale: newScale, origin: imageOrigin)
+        bar.frame = NSRect(
+            x: ((panelWidth - barSize.width) / 2).rounded(),
+            y: 0,
+            width: barSize.width,
+            height: barSize.height
+        )
+        bar.needsLayout = true
+        bar.layoutSubtreeIfNeeded()
+        if hadTranslations {
+            expandCanvasForTranslations()
+        }
         showZoomHUD()
     }
 
@@ -667,8 +730,7 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
                 zoomCanvas(by: 0.8)
                 return nil
             case "0":
-                canvas.resetZoom()
-                showZoomHUD()
+                performZoom(factor: canvas.zoomBaseScale / max(0.0001, canvas.currentScale), anchor: nil)
                 return nil
             default:
                 return event
@@ -1518,6 +1580,7 @@ final class AnnotationCanvasView: NSView, NSTextFieldDelegate {
     var zoomPercent: Int { Int(((displayScale / max(0.0001, baseScale)) * 100).rounded()) }
 
     var currentScale: CGFloat { displayScale }
+    var zoomBaseScale: CGFloat { baseScale }
     var currentImageOrigin: CGPoint { imageOrigin }
 
     func configureZoom(baseScale: CGFloat) {

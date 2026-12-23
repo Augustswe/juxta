@@ -1,6 +1,6 @@
 {
-  "version": "1.2.0",
-  "notes": "新增截图文字识别框选复制、内联翻译、开机自启、紧凑工具栏等更新。",
+  "version": "1.2.1",
+  "notes": "修复截图编辑页缩放：整张图一起放大，编辑窗口自动扩展；并包含内联翻译、文字框选复制等更新。",
   "download_url": "https://github.com/Augustswe/juxta/releases/latest",
   "release_url": "https://github.com/Augustswe/juxta/releases/latest"
 }

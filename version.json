@@ -1,6 +1,6 @@
 {
-  "version": "1.2.1",
-  "notes": "修复截图编辑页缩放：整张图一起放大，编辑窗口自动扩展；并包含内联翻译、文字框选复制等更新。",
+  "version": "1.2.2",
+  "notes": "修复小截图翻译时工具栏被推远的问题：只向上方和左右扩展，译文优先放到上方或侧边，工具栏保持紧贴截图。",
   "download_url": "https://github.com/Augustswe/juxta/releases/latest",
   "release_url": "https://github.com/Augustswe/juxta/releases/latest"
 }

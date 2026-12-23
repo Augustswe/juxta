@@ -999,37 +999,37 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
         let oldImageOrigin = canvas.currentImageOrigin
         let oldScale = canvas.currentScale
         let visible = (NSScreen.screens.first { $0.frame.intersects(oldPanelFrame) } ?? NSScreen.main)?.visibleFrame ?? oldPanelFrame
+        let imageWidth = CGFloat(cgImage.width) * oldScale
+        let imageHeight = CGFloat(cgImage.height) * oldScale
+        let oldImageCenterX = oldPanelFrame.minX + oldCanvasFrame.minX + oldImageOrigin.x + imageWidth / 2
+        let oldImageBottomY = oldPanelFrame.minY + oldCanvasFrame.minY + oldImageOrigin.y
+        let maxViewportWidth = max(200, visible.width - 80)
+        let maxViewportHeight = max(160, visible.height - Self.barSize.height - Self.barGap - 96)
         let availableX = max(0, floor((visible.width - oldCanvasFrame.width) / 2) - 12)
-        let availableY = max(0, floor((visible.height - oldPanelFrame.height) / 2) - 12)
         let marginX = min(200, availableX)
-        let marginY = min(120, availableY)
-        guard marginX > 0 || marginY > 0 else { return }
-        let newCanvasWidth = oldCanvasFrame.width + marginX * 2
-        let newCanvasHeight = oldCanvasFrame.height + marginY * 2
+        let availableTop = max(0, visible.maxY - (oldPanelFrame.minY + oldPanelFrame.height) - 8)
+        let topMargin = min(120, availableTop)
+        let baseCanvasWidth = max(oldCanvasFrame.width, min(oldPanelFrame.width, maxViewportWidth))
+        let newCanvasWidth = min(maxViewportWidth, max(baseCanvasWidth, oldCanvasFrame.width + marginX * 2))
+        let newCanvasHeight = min(maxViewportHeight, oldCanvasFrame.height + topMargin)
         let newPanelWidth = max(newCanvasWidth, Self.barSize.width)
         let newPanelHeight = newCanvasHeight + Self.barGap + Self.barSize.height
         let newCanvasX = ((newPanelWidth - newCanvasWidth) / 2).rounded()
         let newCanvasY = Self.barSize.height + Self.barGap
-        let imageWidth = CGFloat(cgImage.width) * oldScale
-        let imageHeight = CGFloat(cgImage.height) * oldScale
-        let centeredImageOrigin = CGPoint(
+        let newImageOrigin = CGPoint(
             x: (newCanvasWidth - imageWidth) / 2,
-            y: (newCanvasHeight - imageHeight) / 2
-        )
-        let oldImageScreenOrigin = CGPoint(
-            x: oldPanelFrame.origin.x + oldCanvasFrame.origin.x + oldImageOrigin.x,
-            y: oldPanelFrame.origin.y + oldCanvasFrame.origin.y + oldImageOrigin.y
+            y: oldImageOrigin.y
         )
         var newPanelOrigin = CGPoint(
-            x: oldImageScreenOrigin.x - newCanvasX - centeredImageOrigin.x,
-            y: oldImageScreenOrigin.y - newCanvasY - centeredImageOrigin.y
+            x: oldImageCenterX - newCanvasX - newImageOrigin.x - imageWidth / 2,
+            y: oldImageBottomY - newCanvasY - newImageOrigin.y
         )
         newPanelOrigin.x = min(max(newPanelOrigin.x, visible.minX + 8), max(visible.minX + 8, visible.maxX - newPanelWidth - 8))
         newPanelOrigin.y = min(max(newPanelOrigin.y, visible.minY + 8), max(visible.minY + 8, visible.maxY - newPanelHeight - 8))
         translationBaseLayout = (oldPanelFrame, oldCanvasFrame, oldBarFrame, oldImageOrigin, oldScale)
         panel.setFrame(NSRect(origin: newPanelOrigin, size: NSSize(width: newPanelWidth, height: newPanelHeight)), display: true)
         canvas.frame = NSRect(x: newCanvasX, y: newCanvasY, width: newCanvasWidth, height: newCanvasHeight)
-        canvas.restoreView(scale: oldScale, origin: centeredImageOrigin)
+        canvas.restoreView(scale: oldScale, origin: newImageOrigin)
         bar.frame = NSRect(
             x: ((newPanelWidth - Self.barSize.width) / 2).rounded(),
             y: 0,

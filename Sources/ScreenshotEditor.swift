@@ -179,6 +179,11 @@ enum EditorPreferences {
     }
 }
 
+struct TranslationBubble {
+    let box: CGRect
+    let text: String
+}
+
 enum EditorTool: Int, CaseIterable {
     case rectangle
     case ellipse
@@ -251,13 +256,38 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
     private var fillButton: EditorIconButton!
     private var undoButton: EditorIconButton!
     private var ocrButton: EditorIconButton!
+    private var translateButton: EditorIconButton!
     private var colorPaletteButton: EditorIconButton!
     private var colorPopover: NSPopover?
-    private var translationController: TranslationPanelController?
     private var ocrCache: [OCRLine] = []
     private var ocrDidLoad = false
     private var ocrLoading = false
     private var ocrGeneration = 0
+    private var translationTask: Task<Void, Never>?
+    private var translationGeneration = 0
+    private var translationRunning = false
+
+    private struct TargetLanguage {
+        let name: String
+        let prompt: String
+    }
+
+    private let translationTargets: [TargetLanguage] = [
+        TargetLanguage(name: "简体中文", prompt: "简体中文"),
+        TargetLanguage(name: "English", prompt: "English"),
+        TargetLanguage(name: "日本語", prompt: "日本語"),
+        TargetLanguage(name: "한국어", prompt: "韩语"),
+    ]
+
+    private var translationTargetIndex: Int {
+        get {
+            let value = UserDefaults.standard.integer(forKey: "translationTarget")
+            return min(max(value, 0), translationTargets.count - 1)
+        }
+        set {
+            UserDefaults.standard.set(min(max(newValue, 0), translationTargets.count - 1), forKey: "translationTarget")
+        }
+    }
 
     private var barColors: [NSColor] {
         [palette[0], palette[2], palette[4]]
@@ -375,6 +405,9 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
         canvas.onCopyOCR = { [weak self] lines in
             self?.copyOCR(lines)
         }
+        canvas.onCopyTranslation = { [weak self] text in
+            self?.copyTranslationText(text)
+        }
         buildBar()
         bar.needsLayout = true
         bar.layoutSubtreeIfNeeded()
@@ -417,9 +450,9 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
         magnifyMonitor = nil
         scrollMonitor = nil
         ocrGeneration += 1
-        translationController?.onClose = nil
-        translationController?.closePanel()
-        translationController = nil
+        translationGeneration += 1
+        translationTask?.cancel()
+        translationTask = nil
         canvas.cancelText()
         restorePreviousApp()
         onClose?()
@@ -481,9 +514,13 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
         ocr.action = #selector(ocrClicked)
         ocrButton = ocr
 
-        let translate = EditorIconButton(symbolName: "translate", tooltip: "翻译截图中的文字（使用 AI 设置）")
+        let translate = EditorIconButton(symbolName: "translate", tooltip: "翻译截图中的文字（右键选语言）")
         translate.target = self
         translate.action = #selector(translateClicked)
+        translate.onRightClick = { [weak self] event in
+            self?.showTranslationMenu(event)
+        }
+        translateButton = translate
 
         let pin = EditorIconButton(symbolName: "pin", tooltip: "贴到屏幕上")
         pin.target = self
@@ -585,6 +622,9 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
         if event.keyCode == 53 {
             if canvas.ocrMode {
                 canvas.exitOCRMode()
+                refreshControls()
+            } else if canvas.hasTranslations {
+                canvas.clearTranslations()
                 refreshControls()
             } else {
                 close()
@@ -689,6 +729,11 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
         ocrButton.update(
             symbolName: "text.viewfinder",
             tooltip: canvas.ocrMode ? "退出文字框选 (⌘T)" : "识别文字并在图上框选复制 (⌘T)"
+        )
+        translateButton.selected = canvas.hasTranslations || translationRunning
+        translateButton.update(
+            symbolName: "translate",
+            tooltip: canvas.hasTranslations ? "清除译文（右键选语言）" : "翻译截图中的文字（右键选语言）"
         )
         undoButton.isEnabled = canvas.canUndo
     }
@@ -827,21 +872,57 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
     }
 
     @objc private func translateClicked() {
-        translateScreenshot()
-    }
-
-    private func translateScreenshot() {
-        if let translationController {
-            translationController.show()
+        if translationRunning {
+            HUD.shared.show("正在翻译…")
             return
         }
+        if canvas.hasTranslations {
+            canvas.clearTranslations()
+            refreshControls()
+            return
+        }
+        translateScreenshot(targetIndex: translationTargetIndex)
+    }
+
+    private func showTranslationMenu(_ event: NSEvent) {
+        let menu = NSMenu()
+        let header = NSMenuItem(title: "翻译为", action: nil, keyEquivalent: "")
+        header.isEnabled = false
+        menu.addItem(header)
+        for (index, target) in translationTargets.enumerated() {
+            let item = NSMenuItem(title: target.name, action: #selector(translationTargetChosen(_:)), keyEquivalent: "")
+            item.target = self
+            item.tag = index
+            item.state = index == translationTargetIndex ? .on : .off
+            menu.addItem(item)
+        }
+        if canvas.hasTranslations {
+            menu.addItem(.separator())
+            let clear = NSMenuItem(title: "清除译文", action: #selector(clearTranslationClicked), keyEquivalent: "")
+            clear.target = self
+            menu.addItem(clear)
+        }
+        NSMenu.popUpContextMenu(menu, with: event, for: translateButton)
+    }
+
+    @objc private func translationTargetChosen(_ sender: NSMenuItem) {
+        translationTargetIndex = sender.tag
+        translateScreenshot(targetIndex: sender.tag)
+    }
+
+    @objc private func clearTranslationClicked() {
+        canvas.clearTranslations()
+        refreshControls()
+    }
+
+    private func translateScreenshot(targetIndex: Int) {
         guard AISettings.isConfigured else {
             showAISettingsAlert()
             return
         }
         let selected = canvas.selectedOCRLines()
         if !selected.isEmpty {
-            openTranslation(sourceLines: selected)
+            startTranslation(lines: selected, targetIndex: targetIndex)
             return
         }
         if ocrDidLoad {
@@ -849,7 +930,7 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
                 HUD.shared.show("没有识别到文字")
                 return
             }
-            openTranslation(sourceLines: ocrCache)
+            startTranslation(lines: ocrCache, targetIndex: targetIndex)
             return
         }
         guard !ocrLoading else {
@@ -875,29 +956,109 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
                 if self.canvas.ocrMode {
                     self.canvas.enterOCRMode(lines: lines)
                 }
-                self.openTranslation(sourceLines: lines)
+                self.startTranslation(lines: lines, targetIndex: targetIndex)
             }
         }
     }
 
-    private func openTranslation(sourceLines: [OCRLine]) {
-        let formatted = OCRService.formattedText(from: sourceLines)
-        let text = formatted.text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else {
+    private func startTranslation(lines: [OCRLine], targetIndex: Int) {
+        let blocks = OCRService.textBlocks(from: lines)
+        guard !blocks.isEmpty else {
             HUD.shared.show("没有可翻译的文字")
             return
         }
-        let controller = TranslationPanelController(sourceText: text, anchorFrame: panel.frame)
-        controller.onClose = { [weak self, weak controller] in
-            guard let self else { return }
-            if self.translationController === controller {
-                self.translationController = nil
+        let index = min(max(targetIndex, 0), translationTargets.count - 1)
+        let target = translationTargets[index]
+        translationTask?.cancel()
+        translationGeneration += 1
+        let generation = translationGeneration
+        translationRunning = true
+        refreshControls()
+        HUD.shared.show("正在翻译成\(target.name)…")
+        let endpoint = AISettings.endpoint
+        translationTask = Task { @MainActor [weak self] in
+            do {
+                let bubbles = try await Self.makeTranslationBubbles(blocks: blocks, target: target, endpoint: endpoint)
+                guard let self, !Task.isCancelled, generation == self.translationGeneration else { return }
+                self.translationRunning = false
+                self.canvas.setTranslationBubbles(bubbles)
+                if self.canvas.ocrMode {
+                    self.canvas.exitOCRMode()
+                }
+                self.refreshControls()
+                HUD.shared.show("翻译完成（\(target.name)）")
+            } catch {
+                guard let self, !Task.isCancelled, generation == self.translationGeneration else { return }
+                self.translationRunning = false
+                self.refreshControls()
+                HUD.shared.show("翻译失败：\(error.localizedDescription)")
             }
-            self.panel.makeKeyAndOrderFront(nil)
-            self.panel.makeFirstResponder(self.canvas)
         }
-        translationController = controller
-        controller.show()
+    }
+
+    private static func makeTranslationBubbles(blocks: [OCRService.TextBlock], target: TargetLanguage, endpoint: AIEndpoint) async throws -> [TranslationBubble] {
+        if blocks.count == 1 {
+            let output = try await AIClient.complete(
+                endpoint: endpoint,
+                messages: [
+                    .system("你是翻译助手。请把用户提供的文字翻译成\(target.prompt)，只输出译文，不要解释。"),
+                    .user([.text(blocks[0].text)]),
+                ]
+            )
+            let text = output.trimmingCharacters(in: .whitespacesAndNewlines)
+            return text.isEmpty ? [] : [TranslationBubble(box: blocks[0].box, text: text)]
+        }
+        let input = blocks.enumerated().map { "[\($0.offset + 1)]\n\($0.element.text)" }.joined(separator: "\n\n")
+        let output = try await AIClient.complete(
+            endpoint: endpoint,
+            messages: [
+                .system("你是翻译助手。请把每个编号段落分别翻译成\(target.prompt)，按相同编号输出，格式为：[1]\n译文1\n[2]\n译文2。编号数量与输入一致，只输出编号和译文，不要解释。"),
+                .user([.text(input)]),
+            ]
+        )
+        let parsed = parseNumberedTranslations(output, count: blocks.count)
+        if parsed.count == blocks.count {
+            return zip(blocks, parsed).map { TranslationBubble(box: $0.0.box, text: $0.1) }
+        }
+        let lines = output
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        if lines.count == blocks.count {
+            return zip(blocks, lines).map { TranslationBubble(box: $0.0.box, text: $0.1) }
+        }
+        let union = blocks.dropFirst().reduce(blocks[0].box) { $0.union($1.box) }
+        let whole = output.trimmingCharacters(in: .whitespacesAndNewlines)
+        return whole.isEmpty ? [] : [TranslationBubble(box: union, text: whole)]
+    }
+
+    private static func parseNumberedTranslations(_ output: String, count: Int) -> [String] {
+        let pattern = "\\[(\\d+)\\]\\s*(.*?)(?=\\s*\\[\\d+\\]|$)"
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.dotMatchesLineSeparators]) else { return [] }
+        let ns = output as NSString
+        var map: [Int: String] = [:]
+        for match in regex.matches(in: output, range: NSRange(location: 0, length: ns.length)) {
+            guard match.numberOfRanges >= 3,
+                  let index = Int(ns.substring(with: match.range(at: 1))),
+                  index >= 1, index <= count else { continue }
+            let text = ns.substring(with: match.range(at: 2)).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !text.isEmpty {
+                map[index] = text
+            }
+        }
+        return (1...count).compactMap { map[$0] }
+    }
+
+    private func copyTranslationText(_ text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(trimmed, forType: .string)
+        if let html = OCRService.htmlTable(fromText: trimmed) {
+            pasteboard.setString(html, forType: .html)
+        }
+        HUD.shared.show("已复制译文")
     }
 
     private func showAISettingsAlert() {
@@ -1265,6 +1426,15 @@ final class AnnotationCanvasView: NSView, NSTextFieldDelegate {
     private var ocrTracking: NSTrackingArea?
     var onCopyOCR: (([OCRLine]) -> Void)?
 
+    private struct TranslationPlacement {
+        let rect: NSRect
+        let text: String
+    }
+    private var translationBubbles: [TranslationBubble] = []
+    private var translationPlacements: [TranslationPlacement] = []
+    var hasTranslations: Bool { !translationBubbles.isEmpty }
+    var onCopyTranslation: ((String) -> Void)?
+
     var isEditingText: Bool { activeField != nil }
     var hasEditableText: Bool {
         if activeField != nil { return true }
@@ -1456,6 +1626,18 @@ final class AnnotationCanvasView: NSView, NSTextFieldDelegate {
         return ocrLines.filter { selectedOCRIDs.contains($0.id) }
     }
 
+    func setTranslationBubbles(_ bubbles: [TranslationBubble]) {
+        translationBubbles = bubbles
+        translationPlacements = []
+        needsDisplay = true
+    }
+
+    func clearTranslations() {
+        translationBubbles = []
+        translationPlacements = []
+        needsDisplay = true
+    }
+
     private func ocrViewRect(for box: CGRect) -> NSRect {
         let width = CGFloat(cgImage.width) * displayScale
         let height = CGFloat(cgImage.height) * displayScale
@@ -1515,6 +1697,116 @@ final class AnnotationCanvasView: NSView, NSTextFieldDelegate {
         }
     }
 
+    private func layoutTranslationPlacements() -> [TranslationPlacement] {
+        guard !translationBubbles.isEmpty else { return [] }
+        let imageRect = NSRect(
+            x: imageOrigin.x,
+            y: imageOrigin.y,
+            width: CGFloat(cgImage.width) * displayScale,
+            height: CGFloat(cgImage.height) * displayScale
+        )
+        let safeRect = imageRect.insetBy(dx: 4, dy: 4)
+        guard safeRect.width > 20, safeRect.height > 20 else { return [] }
+        let font = NSFont.systemFont(ofSize: 13, weight: .medium)
+        let paddingX: CGFloat = 8
+        let paddingY: CGFloat = 5
+        let gap: CGFloat = 5
+        let maxBubbleWidth = min(300, max(140, imageRect.width - 16))
+        var occupied: [NSRect] = translationBubbles.map { ocrViewRect(for: $0.box).insetBy(dx: -2, dy: -2) }
+        var placements: [TranslationPlacement] = []
+
+        for bubble in translationBubbles {
+            let attributed = NSAttributedString(
+                string: bubble.text,
+                attributes: [.font: font, .foregroundColor: NSColor.labelColor]
+            )
+            let naturalWidth = attributed.boundingRect(
+                with: NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude),
+                options: [.usesLineFragmentOrigin, .usesFontLeading]
+            ).width
+            let sourceRect = ocrViewRect(for: bubble.box)
+            let width = max(60, min(max(sourceRect.width, ceil(naturalWidth) + paddingX * 2), maxBubbleWidth))
+            let textWidth = max(20, width - paddingX * 2)
+            let textHeight = ceil(attributed.boundingRect(
+                with: NSSize(width: textWidth, height: CGFloat.greatestFiniteMagnitude),
+                options: [.usesLineFragmentOrigin, .usesFontLeading]
+            ).height)
+            let height = textHeight + paddingY * 2
+
+            let candidates: [NSRect] = [
+                NSRect(x: sourceRect.minX, y: sourceRect.minY - height - gap, width: width, height: height),
+                NSRect(x: sourceRect.minX, y: sourceRect.maxY + gap, width: width, height: height),
+                NSRect(x: sourceRect.maxX + gap, y: sourceRect.midY - height / 2, width: width, height: height),
+                NSRect(x: sourceRect.minX - width - gap, y: sourceRect.midY - height / 2, width: width, height: height),
+            ]
+            func fits(_ rect: NSRect) -> Bool {
+                guard safeRect.contains(rect) else { return false }
+                return !occupied.contains { $0.intersects(rect.insetBy(dx: -1, dy: -1)) }
+            }
+            var chosen = candidates.first(where: fits)
+            if chosen == nil {
+                var best = candidates[0]
+                var bestScore = CGFloat.greatestFiniteMagnitude
+                for candidate in candidates {
+                    var rect = candidate
+                    rect.origin.x = min(max(rect.origin.x, safeRect.minX), max(safeRect.minX, safeRect.maxX - rect.width))
+                    rect.origin.y = min(max(rect.origin.y, safeRect.minY), max(safeRect.minY, safeRect.maxY - rect.height))
+                    var score: CGFloat = safeRect.contains(rect) ? 0 : 10_000
+                    for existing in occupied {
+                        let overlap = existing.intersection(rect)
+                        if !overlap.isNull {
+                            score += overlap.width * overlap.height
+                        }
+                    }
+                    if score < bestScore {
+                        bestScore = score
+                        best = rect
+                    }
+                }
+                chosen = best
+            }
+            guard let rect = chosen else { continue }
+            placements.append(TranslationPlacement(rect: rect, text: bubble.text))
+            occupied.append(rect)
+        }
+        return placements
+    }
+
+    private func drawTranslationBubbles() {
+        let placements = layoutTranslationPlacements()
+        translationPlacements = placements
+        guard !placements.isEmpty else { return }
+        let font = NSFont.systemFont(ofSize: 13, weight: .medium)
+        for placement in placements {
+            let rect = placement.rect
+            let path = NSBezierPath(roundedRect: rect, xRadius: 6, yRadius: 6)
+            NSGraphicsContext.saveGraphicsState()
+            let shadow = NSShadow()
+            shadow.shadowColor = NSColor.black.withAlphaComponent(0.28)
+            shadow.shadowBlurRadius = 4
+            shadow.shadowOffset = NSSize(width: 0, height: -1)
+            shadow.set()
+            NSColor.windowBackgroundColor.withAlphaComponent(0.96).setFill()
+            path.fill()
+            NSGraphicsContext.restoreGraphicsState()
+            NSColor.controlAccentColor.withAlphaComponent(0.65).setStroke()
+            path.lineWidth = 1
+            path.stroke()
+            let attributed = NSAttributedString(
+                string: placement.text,
+                attributes: [.font: font, .foregroundColor: NSColor.labelColor]
+            )
+            let textRect = NSRect(x: rect.minX + 8, y: rect.minY + 5, width: rect.width - 16, height: rect.height - 10)
+            attributed.draw(with: textRect, options: [.usesLineFragmentOrigin, .usesFontLeading])
+        }
+    }
+
+    private func translationBubble(at point: NSPoint) -> String? {
+        let placements = layoutTranslationPlacements()
+        translationPlacements = placements
+        return placements.last { $0.rect.contains(point) }?.text
+    }
+
     override func draw(_ dirtyRect: NSRect) {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
         ctx.saveGState()
@@ -1541,6 +1833,9 @@ final class AnnotationCanvasView: NSView, NSTextFieldDelegate {
         ctx.restoreGState()
         if ocrMode {
             drawOCROverlay()
+        }
+        if !translationBubbles.isEmpty {
+            drawTranslationBubbles()
         }
     }
 
@@ -1619,6 +1914,13 @@ final class AnnotationCanvasView: NSView, NSTextFieldDelegate {
             window?.makeFirstResponder(self)
             commitText()
             return
+        }
+        if tool == nil, !translationBubbles.isEmpty {
+            let point = convert(event.locationInWindow, from: nil)
+            if let text = translationBubble(at: point) {
+                onCopyTranslation?(text)
+                return
+            }
         }
         window?.makeFirstResponder(self)
         pendingTextEditIndex = nil
@@ -2385,6 +2687,7 @@ final class EditorIconButton: NSButton {
     var selected = false {
         didSet { needsDisplay = true }
     }
+    var onRightClick: ((NSEvent) -> Void)?
 
     init(symbolName: String, tooltip: String, isSecondary: Bool = false, primary: Bool = false) {
         self.symbolName = symbolName
@@ -2404,6 +2707,14 @@ final class EditorIconButton: NSButton {
 
     override var acceptsFirstResponder: Bool { false }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func rightMouseDown(with event: NSEvent) {
+        if let onRightClick {
+            onRightClick(event)
+        } else {
+            super.rightMouseDown(with: event)
+        }
+    }
 
     func update(symbolName: String, tooltip: String) {
         guard self.symbolName != symbolName || tooltipText != tooltip else { return }

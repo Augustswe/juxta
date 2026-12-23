@@ -52,6 +52,80 @@ enum OCRService {
         let html: String?
     }
 
+    struct TextBlock {
+        let box: CGRect
+        let text: String
+    }
+
+    /// 把 OCR 行整理成适合逐段翻译的文本块：连续且对齐的正文行合成一段；同一行的多个单元格分开成块。
+    static func textBlocks(from lines: [OCRLine]) -> [TextBlock] {
+        guard !lines.isEmpty else { return [] }
+        struct Row {
+            var lines: [OCRLine]
+            var midY: CGFloat
+            var height: CGFloat
+        }
+        let sorted = lines.sorted { $0.box.midY > $1.box.midY }
+        var rows: [Row] = []
+        for line in sorted {
+            let threshold = max(0.012, min(line.box.height, rows.last?.height ?? line.box.height) * 0.55)
+            if let last = rows.last, abs(line.box.midY - last.midY) <= threshold {
+                var row = last
+                row.lines.append(line)
+                let count = CGFloat(row.lines.count)
+                row.midY = row.lines.reduce(0) { $0 + $1.box.midY } / count
+                row.height = row.lines.reduce(0) { $0 + $1.box.height } / count
+                rows[rows.count - 1] = row
+            } else {
+                rows.append(Row(lines: [line], midY: line.box.midY, height: line.box.height))
+            }
+        }
+
+        var blocks: [TextBlock] = []
+        var paragraphBox: CGRect?
+        var paragraphLines: [String] = []
+        var paragraphLast: CGRect?
+
+        func flushParagraph() {
+            if let box = paragraphBox, !paragraphLines.isEmpty {
+                blocks.append(TextBlock(box: box, text: paragraphLines.joined(separator: "\n")))
+            }
+            paragraphBox = nil
+            paragraphLines = []
+            paragraphLast = nil
+        }
+
+        for row in rows {
+            let cells = row.lines.sorted { $0.box.minX < $1.box.minX }
+            if cells.count > 1 {
+                flushParagraph()
+                for cell in cells {
+                    blocks.append(TextBlock(box: cell.box, text: cell.text))
+                }
+                continue
+            }
+            guard let cell = cells.first else { continue }
+            if let lastBox = paragraphLast, let lastHeight = paragraphLast?.height {
+                let gap = lastBox.minY - cell.box.maxY
+                let averageHeight = (lastHeight + cell.box.height) / 2
+                let alignedLeft = abs(lastBox.minX - cell.box.minX) <= max(0.03, averageHeight * 1.2)
+                let alignedCenter = abs(lastBox.midX - cell.box.midX) <= max(0.04, averageHeight * 1.5)
+                if gap >= -0.02, gap <= max(0.02, averageHeight * 1.0), alignedLeft || alignedCenter {
+                    paragraphBox = paragraphBox?.union(cell.box) ?? cell.box
+                    paragraphLines.append(cell.text)
+                    paragraphLast = cell.box
+                    continue
+                }
+            }
+            flushParagraph()
+            paragraphBox = cell.box
+            paragraphLines = [cell.text]
+            paragraphLast = cell.box
+        }
+        flushParagraph()
+        return blocks
+    }
+
     /// 按 OCR 框的位置还原行和列：同一行的多列用制表符分隔，行间保留换行；看起来像表格时同时生成 HTML 表格。
     static func formattedText(from lines: [OCRLine]) -> FormattedText {
         guard !lines.isEmpty else { return FormattedText(text: "", html: nil) }

@@ -253,6 +253,7 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
     private var ocrButton: EditorIconButton!
     private var colorPaletteButton: EditorIconButton!
     private var colorPopover: NSPopover?
+    private var translationController: TranslationPanelController?
     private var ocrCache: [OCRLine] = []
     private var ocrDidLoad = false
     private var ocrLoading = false
@@ -262,7 +263,7 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
         [palette[0], palette[2], palette[4]]
     }
 
-    private static let barSize = NSSize(width: 560, height: 38)
+    private static let barSize = NSSize(width: 600, height: 38)
     private static let barGap: CGFloat = 6
 
     init(cgImage: CGImage, fullScreen: Bool, anchorFrame: NSRect? = nil) {
@@ -416,6 +417,9 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
         magnifyMonitor = nil
         scrollMonitor = nil
         ocrGeneration += 1
+        translationController?.onClose = nil
+        translationController?.closePanel()
+        translationController = nil
         canvas.cancelText()
         restorePreviousApp()
         onClose?()
@@ -477,6 +481,10 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
         ocr.action = #selector(ocrClicked)
         ocrButton = ocr
 
+        let translate = EditorIconButton(symbolName: "translate", tooltip: "翻译截图中的文字（使用 AI 设置）")
+        translate.target = self
+        translate.action = #selector(translateClicked)
+
         let pin = EditorIconButton(symbolName: "pin", tooltip: "贴到屏幕上")
         pin.target = self
         pin.action = #selector(pinClicked)
@@ -497,6 +505,7 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
             fill: fill,
             undo: undo,
             ocr: ocr,
+            translate: translate,
             pin: pin,
             close: closeButton,
             confirm: confirmButton
@@ -817,6 +826,92 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
         HUD.shared.show(lines.count > 1 ? "已复制 \(lines.count) 段文字" : "已复制文字")
     }
 
+    @objc private func translateClicked() {
+        translateScreenshot()
+    }
+
+    private func translateScreenshot() {
+        if let translationController {
+            translationController.show()
+            return
+        }
+        guard AISettings.isConfigured else {
+            showAISettingsAlert()
+            return
+        }
+        let selected = canvas.selectedOCRLines()
+        if !selected.isEmpty {
+            openTranslation(sourceLines: selected)
+            return
+        }
+        if ocrDidLoad {
+            guard !ocrCache.isEmpty else {
+                HUD.shared.show("没有识别到文字")
+                return
+            }
+            openTranslation(sourceLines: ocrCache)
+            return
+        }
+        guard !ocrLoading else {
+            HUD.shared.show("正在识别文字…")
+            return
+        }
+        ocrLoading = true
+        ocrGeneration += 1
+        let generation = ocrGeneration
+        HUD.shared.show("正在识别文字…")
+        let image = cgImage
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let lines = OCRService.recognize(cgImage: image)
+            DispatchQueue.main.async { [weak self] in
+                guard let self, generation == self.ocrGeneration else { return }
+                self.ocrLoading = false
+                self.ocrDidLoad = true
+                self.ocrCache = lines
+                guard !lines.isEmpty else {
+                    HUD.shared.show("没有识别到文字")
+                    return
+                }
+                if self.canvas.ocrMode {
+                    self.canvas.enterOCRMode(lines: lines)
+                }
+                self.openTranslation(sourceLines: lines)
+            }
+        }
+    }
+
+    private func openTranslation(sourceLines: [OCRLine]) {
+        let formatted = OCRService.formattedText(from: sourceLines)
+        let text = formatted.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else {
+            HUD.shared.show("没有可翻译的文字")
+            return
+        }
+        let controller = TranslationPanelController(sourceText: text, anchorFrame: panel.frame)
+        controller.onClose = { [weak self, weak controller] in
+            guard let self else { return }
+            if self.translationController === controller {
+                self.translationController = nil
+            }
+            self.panel.makeKeyAndOrderFront(nil)
+            self.panel.makeFirstResponder(self.canvas)
+        }
+        translationController = controller
+        controller.show()
+    }
+
+    private func showAISettingsAlert() {
+        activateApp()
+        let alert = NSAlert()
+        alert.messageText = "翻译需要先配置 AI 接口"
+        alert.informativeText = "翻译使用菜单「AI 整理设置…」里配置的兼容 OpenAI 接口。请先填写接口地址、API Key 和模型，再回来点「翻译」。"
+        alert.addButton(withTitle: "打开 AI 设置…")
+        alert.addButton(withTitle: "取消")
+        if alert.runModal() == .alertFirstButtonReturn {
+            NoteCenter.shared.showAISettings()
+        }
+    }
+
     @objc private func pinClicked() {
         pinImage()
     }
@@ -989,6 +1084,7 @@ final class CompactBarView: NSVisualEffectView {
     private var fillButton: NSView?
     private var undoButton: NSView?
     private var ocrButton: NSView?
+    private var translateButton: NSView?
     private var pinButton: NSView?
     private var closeButton: NSView?
     private var confirmButton: NSView?
@@ -1039,6 +1135,7 @@ final class CompactBarView: NSVisualEffectView {
         fill: NSView,
         undo: NSView,
         ocr: NSView,
+        translate: NSView,
         pin: NSView,
         close: NSView,
         confirm: NSView
@@ -1050,10 +1147,11 @@ final class CompactBarView: NSVisualEffectView {
         self.fillButton = fill
         self.undoButton = undo
         self.ocrButton = ocr
+        self.translateButton = translate
         self.pinButton = pin
         self.closeButton = close
         self.confirmButton = confirm
-        for view in tools + swatches + [palette, widthSlider, fill, undo, ocr, pin, close, confirm] {
+        for view in tools + swatches + [palette, widthSlider, fill, undo, ocr, translate, pin, close, confirm] {
             super.addSubview(view)
         }
         needsLayout = true
@@ -1083,7 +1181,7 @@ final class CompactBarView: NSVisualEffectView {
         fillButton?.frame = NSRect(x: x + 64 + 6, y: centerY - 14, width: 28, height: 28)
 
         var right = bounds.width - 10
-        for button in [confirmButton, closeButton, pinButton, ocrButton].compactMap({ $0 }) {
+        for button in [confirmButton, closeButton, pinButton, ocrButton, translateButton].compactMap({ $0 }) {
             button.frame = NSRect(x: right - 28, y: centerY - 14, width: 28, height: 28)
             right -= 30
         }
@@ -1351,6 +1449,11 @@ final class AnnotationCanvasView: NSView, NSTextFieldDelegate {
         guard !hits.isEmpty else { return false }
         onCopyOCR?(hits)
         return true
+    }
+
+    func selectedOCRLines() -> [OCRLine] {
+        guard ocrMode, !selectedOCRIDs.isEmpty else { return [] }
+        return ocrLines.filter { selectedOCRIDs.contains($0.id) }
     }
 
     private func ocrViewRect(for box: CGRect) -> NSRect {

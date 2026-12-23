@@ -119,6 +119,15 @@ enum OCRService {
         return FormattedText(text: text, html: html)
     }
 
+    static func htmlTable(fromText text: String) -> String? {
+        let rows = text
+            .components(separatedBy: .newlines)
+            .filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+            .map { $0.components(separatedBy: "\t") }
+        guard rows.contains(where: { $0.count > 1 }) else { return nil }
+        return htmlTable(rows: rows)
+    }
+
     private static func htmlTable(rows: [[String]]) -> String {
         var body = ""
         for row in rows where !row.isEmpty {

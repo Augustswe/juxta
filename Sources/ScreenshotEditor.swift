@@ -252,7 +252,8 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
     private var undoButton: EditorIconButton!
     private var ocrButton: EditorIconButton!
     private var colorWell: NSColorWell!
-    private var ocrController: EditorOCRPanelController?
+    private var ocrRunning = false
+    private var ocrGeneration = 0
 
     private static let barSize = NSSize(width: 760, height: 38)
     private static let barGap: CGFloat = 6
@@ -404,9 +405,7 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
         keyMonitor = nil
         magnifyMonitor = nil
         scrollMonitor = nil
-        ocrController?.onClose = nil
-        ocrController?.closePanel()
-        ocrController = nil
+        ocrGeneration += 1
         canvas.cancelText()
         restorePreviousApp()
         onClose?()
@@ -595,7 +594,7 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
                 saveImage()
                 return nil
             case "t":
-                showOCRPanel()
+                copyScreenshotText()
                 return nil
             case "z":
                 if flags == .command {
@@ -711,26 +710,37 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
     }
 
     @objc private func ocrClicked() {
-        showOCRPanel()
+        copyScreenshotText()
     }
 
-    private func showOCRPanel() {
-        if let ocrController {
-            ocrController.show()
-            return
-        }
+    private func copyScreenshotText() {
+        guard !ocrRunning else { return }
         canvas.commitText()
-        let controller = EditorOCRPanelController(cgImage: cgImage, anchorFrame: panel.frame)
-        controller.onClose = { [weak self, weak controller] in
-            guard let self else { return }
-            if self.ocrController === controller {
-                self.ocrController = nil
+        ocrRunning = true
+        ocrGeneration += 1
+        let generation = ocrGeneration
+        HUD.shared.show("正在识别文字…")
+        let image = cgImage
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let lines = OCRService.recognize(cgImage: image)
+            let formatted = OCRService.formattedText(from: lines)
+            DispatchQueue.main.async { [weak self] in
+                guard let self, generation == self.ocrGeneration else { return }
+                self.ocrRunning = false
+                let text = formatted.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !text.isEmpty else {
+                    HUD.shared.show("没有识别到文字")
+                    return
+                }
+                let pasteboard = NSPasteboard.general
+                pasteboard.clearContents()
+                pasteboard.setString(text, forType: .string)
+                if let html = formatted.html {
+                    pasteboard.setString(html, forType: .html)
+                }
+                HUD.shared.show("已复制识别文字")
             }
-            self.panel.makeKeyAndOrderFront(nil)
-            self.panel.makeFirstResponder(self.canvas)
         }
-        ocrController = controller
-        controller.show()
     }
 
     @objc private func copyClicked() {
@@ -856,173 +866,6 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
             index += 1
         }
         return candidate
-    }
-}
-
-@MainActor
-final class EditorOCRPanelController: NSObject, NSWindowDelegate {
-    var onClose: (() -> Void)?
-
-    private let cgImage: CGImage
-    private let panel: OverlayPanel
-    private let statusLabel: NSTextField
-    private let textView: NSTextView
-    private let copyButton: NSButton
-    private var generation = 0
-    private var started = false
-    private var closed = false
-    private var recognizedText = ""
-
-    init(cgImage: CGImage, anchorFrame: NSRect) {
-        self.cgImage = cgImage
-        let width: CGFloat = 380
-        let height: CGFloat = 300
-        let screen = NSScreen.screens.first { $0.frame.intersects(anchorFrame) } ?? NSScreen.main
-        let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-        var origin = NSPoint(x: anchorFrame.midX - width / 2, y: anchorFrame.minY - height - 12)
-        if origin.y < visible.minY + 12 {
-            origin.y = min(anchorFrame.maxY + 12, visible.maxY - height - 12)
-        }
-        origin.x = min(max(origin.x, visible.minX + 12), visible.maxX - width - 12)
-
-        panel = OverlayPanel(
-            contentRect: NSRect(x: origin.x, y: origin.y, width: width, height: height),
-            styleMask: [.titled, .closable],
-            backing: .buffered,
-            defer: false
-        )
-        panel.title = "识别文字"
-        panel.isReleasedWhenClosed = false
-        panel.hidesOnDeactivate = false
-        panel.isMovableByWindowBackground = true
-        panel.level = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 1)
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-
-        statusLabel = NSTextField(wrappingLabelWithString: "正在识别截图中的文字…")
-        statusLabel.font = NSFont.systemFont(ofSize: 12)
-        statusLabel.textColor = .secondaryLabelColor
-        statusLabel.translatesAutoresizingMaskIntoConstraints = false
-
-        textView = NSTextView()
-        textView.isEditable = false
-        textView.isSelectable = true
-        textView.isRichText = false
-        textView.drawsBackground = true
-        textView.backgroundColor = .textBackgroundColor
-        textView.font = NSFont.systemFont(ofSize: 13)
-        textView.textContainerInset = NSSize(width: 8, height: 8)
-        textView.isVerticallyResizable = true
-        textView.isHorizontallyResizable = false
-        textView.autoresizingMask = [.width]
-        textView.textContainer?.widthTracksTextView = true
-        textView.minSize = NSSize(width: 0, height: 0)
-        textView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
-        textView.frame = NSRect(x: 0, y: 0, width: 352, height: 200)
-
-        copyButton = NSButton(title: "复制全部", target: nil, action: nil)
-        copyButton.bezelStyle = .rounded
-        copyButton.isEnabled = false
-        copyButton.translatesAutoresizingMaskIntoConstraints = false
-
-        super.init()
-        panel.delegate = self
-        copyButton.target = self
-        copyButton.action = #selector(copyAllClicked)
-
-        let root = NSView()
-        panel.contentView = root
-
-        let scroll = NSScrollView()
-        scroll.hasVerticalScroller = true
-        scroll.autohidesScrollers = true
-        scroll.borderType = .bezelBorder
-        scroll.documentView = textView
-        scroll.translatesAutoresizingMaskIntoConstraints = false
-
-        let done = NSButton(title: "完成", target: self, action: #selector(closeClicked))
-        done.bezelStyle = .rounded
-        done.translatesAutoresizingMaskIntoConstraints = false
-
-        root.addSubview(statusLabel)
-        root.addSubview(scroll)
-        root.addSubview(copyButton)
-        root.addSubview(done)
-        NSLayoutConstraint.activate([
-            statusLabel.topAnchor.constraint(equalTo: root.topAnchor, constant: 12),
-            statusLabel.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 14),
-            statusLabel.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -14),
-            scroll.topAnchor.constraint(equalTo: statusLabel.bottomAnchor, constant: 8),
-            scroll.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 14),
-            scroll.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -14),
-            scroll.bottomAnchor.constraint(equalTo: copyButton.topAnchor, constant: -10),
-            copyButton.trailingAnchor.constraint(equalTo: done.leadingAnchor, constant: -8),
-            copyButton.centerYAnchor.constraint(equalTo: done.centerYAnchor),
-            copyButton.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -12),
-            done.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -14),
-            done.widthAnchor.constraint(greaterThanOrEqualToConstant: 64),
-        ])
-    }
-
-    func show() {
-        let firstShow = !started
-        started = true
-        panel.makeKeyAndOrderFront(nil)
-        if firstShow {
-            runOCR()
-        }
-    }
-
-    private func runOCR() {
-        generation += 1
-        let current = generation
-        statusLabel.stringValue = "正在识别截图中的文字…"
-        copyButton.isEnabled = false
-        let image = cgImage
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let lines = OCRService.recognize(cgImage: image)
-            DispatchQueue.main.async { [weak self] in
-                guard let self, !self.closed, current == self.generation else { return }
-                let text = lines.map(\.text).joined(separator: "\n")
-                self.recognizedText = text
-                self.textView.string = text
-                if lines.isEmpty {
-                    self.statusLabel.stringValue = "没有识别到文字。可以换一张更清晰的截图，或放大后重试。"
-                    self.copyButton.isEnabled = false
-                } else {
-                    self.statusLabel.stringValue = "识别到 \(lines.count) 行。可直接选中文字复制，或点「复制全部」。"
-                    self.copyButton.isEnabled = true
-                }
-            }
-        }
-    }
-
-    @objc private func copyAllClicked() {
-        let text = recognizedText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else {
-            HUD.shared.show("没有可复制的文字")
-            return
-        }
-        let pasteboard = NSPasteboard.general
-        pasteboard.clearContents()
-        pasteboard.setString(text, forType: .string)
-        statusLabel.stringValue = "已复制全部文字，也可以继续选中部分文字复制。"
-        HUD.shared.show("已复制全部文字")
-    }
-
-    @objc private func closeClicked() {
-        panel.close()
-    }
-
-    func closePanel() {
-        panel.close()
-    }
-
-    func windowWillClose(_ notification: Notification) {
-        closed = true
-        generation += 1
-        let callback = onClose
-        onClose = nil
-        callback?()
     }
 }
 

@@ -47,6 +47,95 @@ enum OCRService {
         }
     }
 
+    struct FormattedText {
+        let text: String
+        let html: String?
+    }
+
+    /// 按 OCR 框的位置还原行和列：同一行的多列用制表符分隔，行间保留换行；看起来像表格时同时生成 HTML 表格。
+    static func formattedText(from lines: [OCRLine]) -> FormattedText {
+        guard !lines.isEmpty else { return FormattedText(text: "", html: nil) }
+        struct Row {
+            var lines: [OCRLine]
+            var midY: CGFloat
+            var height: CGFloat
+            var top: CGFloat
+            var bottom: CGFloat
+        }
+
+        let sorted = lines.sorted { $0.box.midY > $1.box.midY }
+        var rows: [Row] = []
+        for line in sorted {
+            let threshold = max(0.012, min(line.box.height, rows.last?.height ?? line.box.height) * 0.55)
+            if let last = rows.last, abs(line.box.midY - last.midY) <= threshold {
+                var row = last
+                row.lines.append(line)
+                let count = CGFloat(row.lines.count)
+                row.midY = row.lines.reduce(0) { $0 + $1.box.midY } / count
+                row.height = row.lines.reduce(0) { $0 + $1.box.height } / count
+                row.top = row.lines.map(\.box.maxY).max() ?? line.box.maxY
+                row.bottom = row.lines.map(\.box.minY).min() ?? line.box.minY
+                rows[rows.count - 1] = row
+            } else {
+                rows.append(Row(
+                    lines: [line],
+                    midY: line.box.midY,
+                    height: line.box.height,
+                    top: line.box.maxY,
+                    bottom: line.box.minY
+                ))
+            }
+        }
+
+        var textLines: [String] = []
+        var tableRows: [[String]] = []
+        var previousBottom: CGFloat?
+        for row in rows {
+            let cells = row.lines.sorted { $0.box.minX < $1.box.minX }
+            if let previousBottom {
+                let gap = previousBottom - row.top
+                if gap > max(row.height, 0.01) * 2.8 {
+                    textLines.append("")
+                    tableRows.append([])
+                }
+            }
+            var lineText = ""
+            for (index, cell) in cells.enumerated() {
+                if index > 0 {
+                    let previous = cells[index - 1]
+                    let gap = cell.box.minX - previous.box.maxX
+                    let averageHeight = (cell.box.height + previous.box.height) / 2
+                    lineText += gap > max(0.012, averageHeight * 0.8) ? "\t" : " "
+                }
+                lineText += cell.text
+            }
+            textLines.append(lineText)
+            tableRows.append(cells.map(\.text))
+            previousBottom = row.bottom
+        }
+
+        let text = textLines.joined(separator: "\n")
+        let html = tableRows.contains(where: { $0.count > 1 }) ? htmlTable(rows: tableRows) : nil
+        return FormattedText(text: text, html: html)
+    }
+
+    private static func htmlTable(rows: [[String]]) -> String {
+        var body = ""
+        for row in rows where !row.isEmpty {
+            let cells = row.map { "<td>\(escapeHTML($0))</td>" }.joined()
+            body += "<tr>\(cells)</tr>"
+        }
+        return "<html><head><meta charset=\"utf-8\"></head><body><table border=\"1\" cellspacing=\"0\" cellpadding=\"4\">\(body)</table></body></html>"
+    }
+
+    private static func escapeHTML(_ text: String) -> String {
+        text
+            .replacingOccurrences(of: "&", with: "&amp;")
+            .replacingOccurrences(of: "<", with: "&lt;")
+            .replacingOccurrences(of: ">", with: "&gt;")
+            .replacingOccurrences(of: "\"", with: "&quot;")
+    }
+
     /// 先从上到下，再从左到右，按阅读顺序排列。
     private static func arrange(_ lines: [OCRLine]) -> [OCRLine] {
         lines.sorted { lhs, rhs in

@@ -1289,7 +1289,9 @@ static class UpdateChecker
     public static string? AvailableVersion { get; private set; }
     static string availableNotes = "";
     static string availableDownload = DefaultDownloadUrl;
+    static string availablePackageUrl = "";
     static bool checking;
+    static bool updating;
 
     public static void CheckOnLaunch()
     {
@@ -1301,7 +1303,7 @@ static class UpdateChecker
     {
         if (AvailableVersion != null)
         {
-            Present(AvailableVersion, availableNotes, availableDownload);
+            Present(AvailableVersion, availableNotes, availableDownload, availablePackageUrl);
             return;
         }
         if (checking) return;
@@ -1336,16 +1338,19 @@ static class UpdateChecker
             string dl = root.TryGetProperty("download_url", out var d) ? (d.GetString() ?? "") : "";
             if (string.IsNullOrWhiteSpace(dl) && root.TryGetProperty("release_url", out var r)) dl = r.GetString() ?? "";
             if (string.IsNullOrWhiteSpace(dl)) dl = DefaultDownloadUrl;
+            string winUrl = root.TryGetProperty("windows_url", out var w) ? (w.GetString() ?? "").Trim() : "";
+            if (string.IsNullOrWhiteSpace(winUrl) && dl.EndsWith(".zip", StringComparison.OrdinalIgnoreCase)) winUrl = dl;
 
             AvailableVersion = latest;
             availableNotes = notes;
             availableDownload = dl;
+            availablePackageUrl = winUrl;
 
             if (userInitiated || Program.Settings.LastUpdateNotifiedVersion != latest)
             {
                 Program.Settings.LastUpdateNotifiedVersion = latest;
                 Program.SaveSettings();
-                Program.RunOnUi(() => Present(latest, notes, dl));
+                Program.RunOnUi(() => Present(latest, notes, dl, winUrl));
             }
         }
         catch (Exception ex)
@@ -1365,19 +1370,142 @@ static class UpdateChecker
         }
     }
 
-    static void Present(string version, string notes, string downloadUrl)
+    static void Present(string version, string notes, string downloadUrl, string packageUrl)
     {
+        if (updating)
+        {
+            Windows.Win32.PInvoke.MessageBox(
+                Program.MessageWindow,
+                $"正在后台下载并安装 v{version}，完成后会自动重启。",
+                "正在更新",
+                Windows.Win32.UI.WindowsAndMessaging.MESSAGEBOX_STYLE.MB_OK | Windows.Win32.UI.WindowsAndMessaging.MESSAGEBOX_STYLE.MB_ICONINFORMATION);
+            return;
+        }
+
         var body = $"当前版本 v{Program.AppVersion}。";
         if (!string.IsNullOrEmpty(notes)) body += $"\n\n{notes}";
-        body += "\n\n是否打开下载页面？";
-        var res = Windows.Win32.PInvoke.MessageBox(
-            Program.MessageWindow,
-            body,
-            $"发现新版本 v{version}",
-            Windows.Win32.UI.WindowsAndMessaging.MESSAGEBOX_STYLE.MB_YESNO | Windows.Win32.UI.WindowsAndMessaging.MESSAGEBOX_STYLE.MB_ICONINFORMATION);
-        if (res == Windows.Win32.UI.WindowsAndMessaging.MESSAGEBOX_RESULT.IDYES)
+
+        if (!string.IsNullOrWhiteSpace(packageUrl))
         {
-            try { Process.Start(new ProcessStartInfo(downloadUrl) { UseShellExecute = true }); } catch { }
+            body += "\n\n点「是」立即下载并自动更新；点「否」打开下载页面；点「取消」稍后。";
+            var res = Windows.Win32.PInvoke.MessageBox(
+                Program.MessageWindow,
+                body,
+                $"发现新版本 v{version}",
+                Windows.Win32.UI.WindowsAndMessaging.MESSAGEBOX_STYLE.MB_YESNOCANCEL | Windows.Win32.UI.WindowsAndMessaging.MESSAGEBOX_STYLE.MB_ICONINFORMATION);
+            if (res == Windows.Win32.UI.WindowsAndMessaging.MESSAGEBOX_RESULT.IDYES)
+            {
+                _ = InstallAsync(version, packageUrl, downloadUrl);
+            }
+            else if (res == Windows.Win32.UI.WindowsAndMessaging.MESSAGEBOX_RESULT.IDNO)
+            {
+                OpenBrowser(downloadUrl);
+            }
+        }
+        else
+        {
+            body += "\n\n是否打开下载页面？";
+            var res = Windows.Win32.PInvoke.MessageBox(
+                Program.MessageWindow,
+                body,
+                $"发现新版本 v{version}",
+                Windows.Win32.UI.WindowsAndMessaging.MESSAGEBOX_STYLE.MB_YESNO | Windows.Win32.UI.WindowsAndMessaging.MESSAGEBOX_STYLE.MB_ICONINFORMATION);
+            if (res == Windows.Win32.UI.WindowsAndMessaging.MESSAGEBOX_RESULT.IDYES)
+            {
+                OpenBrowser(downloadUrl);
+            }
+        }
+    }
+
+    static void OpenBrowser(string url)
+    {
+        try { Process.Start(new ProcessStartInfo(url) { UseShellExecute = true }); } catch { }
+    }
+
+    static async Task InstallAsync(string version, string packageUrl, string fallbackUrl)
+    {
+        if (updating) return;
+        updating = true;
+        string? staging = null;
+        try
+        {
+            var currentExe = Environment.ProcessPath;
+            if (string.IsNullOrWhiteSpace(currentExe) || !currentExe.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+            {
+                throw new InvalidOperationException("无法识别当前程序路径。");
+            }
+            staging = Path.Combine(Path.GetTempPath(), $"juxta-update-{Guid.NewGuid():N}");
+            var extractDir = Path.Combine(staging, "extracted");
+            Directory.CreateDirectory(extractDir);
+            var zipPath = Path.Combine(staging, "update.zip");
+
+            using (var client = new HttpClient { Timeout = TimeSpan.FromMinutes(3) })
+            using (var resp = await client.GetAsync(packageUrl, HttpCompletionOption.ResponseHeadersRead))
+            {
+                resp.EnsureSuccessStatusCode();
+                await using var fs = new FileStream(zipPath, FileMode.Create, FileAccess.Write, FileShare.None);
+                await resp.Content.CopyToAsync(fs);
+            }
+
+            System.IO.Compression.ZipFile.ExtractToDirectory(zipPath, extractDir, overwriteFiles: true);
+            var exes = Directory.GetFiles(extractDir, "*.exe", SearchOption.AllDirectories);
+            var newExe = exes.FirstOrDefault(p => string.Equals(Path.GetFileName(p), Path.GetFileName(currentExe), StringComparison.OrdinalIgnoreCase))
+                ?? exes.FirstOrDefault();
+            if (string.IsNullOrWhiteSpace(newExe) || new FileInfo(newExe).Length < 100_000)
+            {
+                throw new InvalidOperationException("更新包里没有找到完整的程序文件。");
+            }
+
+            var scriptPath = Path.Combine(staging, "apply-update.ps1");
+            int pid = Environment.ProcessId;
+            static string PsQuote(string s) => "'" + s.Replace("'", "''") + "'";
+            var script =
+                $"$pidToWait = {pid}\r\n" +
+                $"$newExe = {PsQuote(newExe)}\r\n" +
+                $"$targetExe = {PsQuote(currentExe)}\r\n" +
+                $"$staging = {PsQuote(staging)}\r\n" +
+                "$deadline = (Get-Date).AddSeconds(20)\r\n" +
+                "while ((Get-Process -Id $pidToWait -ErrorAction SilentlyContinue) -and ((Get-Date) -lt $deadline)) { Start-Sleep -Milliseconds 150 }\r\n" +
+                "$backup = \"$targetExe.old\"\r\n" +
+                "Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue\r\n" +
+                "try {\r\n" +
+                "  if (Test-Path -LiteralPath $targetExe) { Move-Item -LiteralPath $targetExe -Destination $backup -Force }\r\n" +
+                "  Move-Item -LiteralPath $newExe -Destination $targetExe -Force\r\n" +
+                "  Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue\r\n" +
+                "  Start-Process -FilePath $targetExe -ArgumentList '--relaunch'\r\n" +
+                "} catch {\r\n" +
+                "  if ((Test-Path -LiteralPath $backup) -and -not (Test-Path -LiteralPath $targetExe)) {\r\n" +
+                "    Move-Item -LiteralPath $backup -Destination $targetExe -Force -ErrorAction SilentlyContinue\r\n" +
+                "  }\r\n" +
+                "  exit 1\r\n" +
+                "} finally {\r\n" +
+                "  Remove-Item -LiteralPath $staging -Recurse -Force -ErrorAction SilentlyContinue\r\n" +
+                "}\r\n";
+            await File.WriteAllTextAsync(scriptPath, script, Encoding.UTF8);
+
+            Process.Start(new ProcessStartInfo("powershell.exe", $"-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"{scriptPath}\"")
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true,
+            });
+            Program.RunOnUi(() => Windows.Win32.PInvoke.PostQuitMessage(0));
+        }
+        catch (Exception ex)
+        {
+            updating = false;
+            if (!string.IsNullOrEmpty(staging))
+            {
+                try { Directory.Delete(staging, recursive: true); } catch { }
+            }
+            Program.RunOnUi(() =>
+            {
+                var r = Windows.Win32.PInvoke.MessageBox(
+                    Program.MessageWindow,
+                    $"自动更新失败：{ex.Message}\n\n是否打开下载页手动更新？",
+                    $"更新 v{version}",
+                    Windows.Win32.UI.WindowsAndMessaging.MESSAGEBOX_STYLE.MB_YESNO | Windows.Win32.UI.WindowsAndMessaging.MESSAGEBOX_STYLE.MB_ICONERROR);
+                if (r == Windows.Win32.UI.WindowsAndMessaging.MESSAGEBOX_RESULT.IDYES) OpenBrowser(fallbackUrl);
+            });
         }
     }
 

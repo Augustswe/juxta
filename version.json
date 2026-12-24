@@ -1,6 +1,8 @@
 {
-  "version": "1.3.1",
-  "notes": "优化翻译面板视觉样式；修复右键截图工具栏翻译按钮的菜单：可选择常用/更多翻译语言，并单独提供「打开翻译面板…」入口。",
+  "version": "1.3.2",
+  "notes": "支持应用内一键自动更新，修复 macOS 截图启动慢、OCR 识别慢及工具栏按钮不显示问题",
   "download_url": "https://github.com/Augustswe/juxta/releases/latest",
-  "release_url": "https://github.com/Augustswe/juxta/releases/latest"
+  "release_url": "https://github.com/Augustswe/juxta/releases/latest",
+  "macos_url": "https://github.com/Augustswe/juxta/releases/latest/download/juxta-macOS.zip",
+  "windows_url": "https://github.com/Augustswe/juxta/releases/latest/download/juxta-Windows.zip"
 }

@@ -1,6 +1,6 @@
 {
-  "version": "1.3.0",
-  "notes": "新增独立翻译面板：按 ⌥⌘F 或右键截图工具栏的翻译按钮打开，支持世界常用语言互译、输入内容与长文档分段翻译，并保留纯文本 / Markdown / HTML 格式。",
+  "version": "1.3.1",
+  "notes": "优化翻译面板视觉样式；修复右键截图工具栏翻译按钮的菜单：可选择常用/更多翻译语言，并单独提供「打开翻译面板…」入口。",
   "download_url": "https://github.com/Augustswe/juxta/releases/latest",
   "release_url": "https://github.com/Augustswe/juxta/releases/latest"
 }

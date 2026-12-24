@@ -493,11 +493,11 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
         ocr.action = #selector(ocrClicked)
         ocrButton = ocr
 
-        let translate = EditorIconButton(symbolName: "translate", tooltip: "翻译/取消截图中的文字（右键打开翻译面板）")
+        let translate = EditorIconButton(symbolName: "translate", tooltip: "翻译截图中的文字（右键选语言或打开翻译面板）")
         translate.target = self
         translate.action = #selector(translateClicked)
-        translate.onRightClick = { _ in
-            TranslationPanelController.shared.show()
+        translate.onRightClick = { [weak self] event in
+            self?.showTranslationMenu(event)
         }
         translateButton = translate
 
@@ -775,11 +775,11 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
         translateButton.selected = canvas.hasTranslations || translationRunning
         let translateTip: String
         if translationRunning {
-            translateTip = "取消翻译（右键打开翻译面板）"
+            translateTip = "取消翻译（右键选语言/打开翻译面板）"
         } else if canvas.hasTranslations {
-            translateTip = "取消翻译（右键打开翻译面板）"
+            translateTip = "取消翻译（右键选语言/打开翻译面板）"
         } else {
-            translateTip = "翻译截图中的文字（右键打开翻译面板）"
+            translateTip = "翻译截图中的文字（右键选语言/打开翻译面板）"
         }
         translateButton.update(symbolName: "translate", tooltip: translateTip)
         undoButton.isEnabled = canvas.canUndo
@@ -941,6 +941,84 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
         clearTranslationBubbles()
         refreshControls()
         HUD.shared.show("已取消翻译")
+    }
+
+    private static let commonTargetIDs = [
+        "zh-Hans", "zh-Hant", "en", "ja", "ko", "fr", "de", "es", "ru", "pt", "it", "ar", "th", "vi",
+    ]
+
+    private func showTranslationMenu(_ event: NSEvent) {
+        let menu = NSMenu()
+        let current = TranslationLanguage.savedTarget
+        let header = NSMenuItem(title: "翻译成", action: nil, keyEquivalent: "")
+        header.isEnabled = false
+        menu.addItem(header)
+
+        let common = Self.commonTargetIDs.compactMap { id in
+            TranslationLanguage.all.first { $0.id == id }
+        }
+        for language in common {
+            let item = NSMenuItem(title: language.title, action: #selector(translationTargetChosen(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = language.title
+            item.state = language.id == current.id ? .on : .off
+            menu.addItem(item)
+        }
+
+        let moreItem = NSMenuItem(title: "更多语言", action: nil, keyEquivalent: "")
+        let moreMenu = NSMenu()
+        for language in TranslationLanguage.all where !common.contains(where: { $0.id == language.id }) {
+            let item = NSMenuItem(title: language.title, action: #selector(translationTargetChosen(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = language.title
+            item.state = language.id == current.id ? .on : .off
+            moreMenu.addItem(item)
+        }
+        moreItem.submenu = moreMenu
+        menu.addItem(moreItem)
+
+        menu.addItem(.separator())
+        if translationRunning || canvas.hasTranslations {
+            let clear = NSMenuItem(title: translationRunning ? "取消翻译" : "清除译文", action: #selector(clearTranslationClicked), keyEquivalent: "")
+            clear.target = self
+            menu.addItem(clear)
+        }
+        let panelItem = NSMenuItem(title: "打开翻译面板…", action: #selector(openTranslationPanelMenuItem), keyEquivalent: "")
+        panelItem.target = self
+        menu.addItem(panelItem)
+        NSMenu.popUpContextMenu(menu, with: event, for: translateButton)
+    }
+
+    @objc private func translationTargetChosen(_ sender: NSMenuItem) {
+        guard let title = sender.representedObject as? String,
+              let language = TranslationLanguage.resolve(title: title) else { return }
+        TranslationLanguage.savedTarget = language
+        TranslationPanelController.shared.syncTargetLanguage()
+        if translationRunning {
+            translationTask?.cancel()
+            translationTask = nil
+            translationGeneration += 1
+            ocrGeneration += 1
+            ocrLoading = false
+            translationRunning = false
+        }
+        if canvas.hasTranslations {
+            clearTranslationBubbles()
+        }
+        translateScreenshot()
+    }
+
+    @objc private func clearTranslationClicked() {
+        if translationRunning {
+            cancelTranslation()
+        } else {
+            clearTranslationBubbles()
+            HUD.shared.show("已取消翻译")
+        }
+    }
+
+    @objc private func openTranslationPanelMenuItem() {
+        TranslationPanelController.shared.show()
     }
 
     private func showTranslationBubbles(_ bubbles: [TranslationBubble]) {

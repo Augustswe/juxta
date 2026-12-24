@@ -1,8 +1,41 @@
 import AppKit
 import UniformTypeIdentifiers
 
-private final class PlaceholderLabel: NSTextField {
+private final class PassthroughLabel: NSTextField {
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
+private final class RoundedCardView: NSView {
+    private let fillColor: NSColor
+    private let strokeColor: NSColor
+    private let radius: CGFloat
+
+    init(fill: NSColor, stroke: NSColor, radius: CGFloat = 12) {
+        self.fillColor = fill
+        self.strokeColor = stroke
+        self.radius = radius
+        super.init(frame: .zero)
+        wantsLayer = true
+        translatesAutoresizingMaskIntoConstraints = false
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func updateLayer() {
+        layer?.backgroundColor = fillColor.cgColor
+        layer?.borderColor = strokeColor.cgColor
+        layer?.borderWidth = 1
+        layer?.cornerRadius = radius
+        layer?.cornerCurve = .continuous
+        layer?.masksToBounds = true
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        needsDisplay = true
+    }
 }
 
 /// 独立翻译面板：支持任意语言互译、长文档分段翻译和 Markdown/HTML/纯文本格式保留。
@@ -23,6 +56,7 @@ final class TranslationPanelController: NSObject, NSWindowDelegate, NSTextViewDe
     private var outputCountLabel: NSTextField!
     private var outputFormatLabel: NSTextField!
     private var statusLabel: NSTextField!
+    private var progressIndicator: NSProgressIndicator!
     private var translateButton: NSButton!
     private var copyButton: NSButton!
     private var saveButton: NSButton!
@@ -43,6 +77,12 @@ final class TranslationPanelController: NSObject, NSWindowDelegate, NSTextViewDe
         }
     }
 
+    /// 截图工具栏右键菜单切换目标语言后，翻译面板里的目标语言同步更新。
+    func syncTargetLanguage() {
+        guard targetCombo != nil else { return }
+        targetCombo.stringValue = TranslationLanguage.savedTarget.title
+    }
+
     func show() {
         let window = ensureWindow()
         activateApp()
@@ -53,6 +93,9 @@ final class TranslationPanelController: NSObject, NSWindowDelegate, NSTextViewDe
         window.makeFirstResponder(inputView)
         updatePlaceholders()
         updateCounts()
+        if statusLabel.stringValue.isEmpty {
+            showStatus("按 ⌘↩ 开始翻译", error: false)
+        }
     }
 
     func windowWillClose(_ notification: Notification) {
@@ -69,35 +112,46 @@ final class TranslationPanelController: NSObject, NSWindowDelegate, NSTextViewDe
     private func ensureWindow() -> NSWindow {
         if let window { return window }
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 980, height: 660),
+            contentRect: NSRect(x: 0, y: 0, width: 1040, height: 680),
             styleMask: [.titled, .closable, .miniaturizable, .resizable],
             backing: .buffered,
             defer: false
         )
         window.title = "翻译"
+        window.backgroundColor = .windowBackgroundColor
         window.isReleasedWhenClosed = false
         window.delegate = self
         window.level = .floating
         window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-        window.contentMinSize = NSSize(width: 780, height: 480)
-        window.isMovableByWindowBackground = false
+        window.contentMinSize = NSSize(width: 820, height: 520)
 
         sourceCombo = makeCombo(items: TranslationLanguage.sourceTitles, value: TranslationLanguage.savedSourceTitle)
         sourceCombo.target = self
         sourceCombo.action = #selector(sourceChanged)
+        sourceCombo.widthAnchor.constraint(equalToConstant: 210).isActive = true
         targetCombo = makeCombo(items: TranslationLanguage.targetTitles, value: TranslationLanguage.savedTarget.title)
         targetCombo.target = self
         targetCombo.action = #selector(targetChanged)
+        targetCombo.widthAnchor.constraint(equalToConstant: 230).isActive = true
         if let source = TranslationLanguage.savedSource {
             lastConcreteSourceTitle = source.title
         }
 
-        swapButton = NSButton(title: "⇄", target: self, action: #selector(swapLanguages))
-        swapButton.bezelStyle = .rounded
-        swapButton.controlSize = .regular
+        swapButton = NSButton()
+        swapButton.isBordered = false
+        swapButton.setButtonType(.momentaryChange)
+        swapButton.image = NSImage(systemSymbolName: "arrow.left.arrow.right", accessibilityDescription: "交换语言")
+        swapButton.imagePosition = .imageOnly
+        swapButton.contentTintColor = .controlAccentColor
+        swapButton.wantsLayer = true
+        swapButton.layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.12).cgColor
+        swapButton.layer?.cornerRadius = 15
         swapButton.toolTip = "交换源语言和目标语言"
+        swapButton.target = self
+        swapButton.action = #selector(swapLanguages)
         swapButton.translatesAutoresizingMaskIntoConstraints = false
-        swapButton.widthAnchor.constraint(equalToConstant: 34).isActive = true
+        swapButton.widthAnchor.constraint(equalToConstant: 30).isActive = true
+        swapButton.heightAnchor.constraint(equalToConstant: 30).isActive = true
 
         formatPopup = NSPopUpButton(frame: .zero, pullsDown: false)
         formatPopup.addItems(withTitles: TranslationFormat.allCases.map(\.title))
@@ -107,41 +161,68 @@ final class TranslationPanelController: NSObject, NSWindowDelegate, NSTextViewDe
         formatPopup.action = #selector(formatChanged)
         formatPopup.toolTip = "输入内容的格式；自动检测会识别 Markdown、HTML 或纯文本"
         formatPopup.translatesAutoresizingMaskIntoConstraints = false
-        formatPopup.widthAnchor.constraint(equalToConstant: 142).isActive = true
+        formatPopup.widthAnchor.constraint(equalToConstant: 150).isActive = true
 
-        let sourceLabel = smallLabel("从")
-        let targetLabel = smallLabel("翻译成")
-        let formatLabel = smallLabel("格式")
-        let spacer = NSView()
-        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        spacer.translatesAutoresizingMaskIntoConstraints = false
-        let topBar = NSStackView(views: [sourceLabel, sourceCombo, swapButton, targetLabel, targetCombo, spacer, formatLabel, formatPopup])
-        topBar.orientation = .horizontal
-        topBar.alignment = .centerY
-        topBar.spacing = 8
-        topBar.translatesAutoresizingMaskIntoConstraints = false
+        let sourceStack = NSStackView(views: [sectionLabel("原文语言"), sourceCombo])
+        sourceStack.orientation = .vertical
+        sourceStack.alignment = .leading
+        sourceStack.spacing = 4
+        let targetStack = NSStackView(views: [sectionLabel("翻译成"), targetCombo])
+        targetStack.orientation = .vertical
+        targetStack.alignment = .leading
+        targetStack.spacing = 4
+        let formatStack = NSStackView(views: [sectionLabel("格式"), formatPopup])
+        formatStack.orientation = .vertical
+        formatStack.alignment = .leading
+        formatStack.spacing = 4
 
-        inputCountLabel = smallCountLabel()
-        outputCountLabel = smallCountLabel()
-        outputFormatLabel = smallCountLabel()
-        let inputTitle = NSTextField(labelWithString: "原文")
-        inputTitle.font = NSFont.systemFont(ofSize: 13, weight: .semibold)
-        let outputTitle = NSTextField(labelWithString: "译文")
-        outputTitle.font = NSFont.systemFont(ofSize: 13, weight: .semibold)
+        let languageSpacer = NSView()
+        languageSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        let languageCard = RoundedCardView(
+            fill: .controlBackgroundColor,
+            stroke: .separatorColor.withAlphaComponent(0.35)
+        )
+        let languageRow = NSStackView(views: [sourceStack, swapButton, targetStack, languageSpacer, formatStack])
+        languageRow.orientation = .horizontal
+        languageRow.alignment = .centerY
+        languageRow.spacing = 10
+        languageRow.translatesAutoresizingMaskIntoConstraints = false
+        languageCard.addSubview(languageRow)
+
+        inputCountLabel = countLabel()
+        outputCountLabel = countLabel()
+        outputFormatLabel = NSTextField(labelWithString: "")
+        outputFormatLabel.font = NSFont.systemFont(ofSize: 11, weight: .medium)
+        outputFormatLabel.textColor = .controlAccentColor
+
+        let inputTitle = titleLabel("原文")
+        let inputHint = NSTextField(labelWithString: "输入或粘贴要翻译的内容")
+        inputHint.font = NSFont.systemFont(ofSize: 11)
+        inputHint.textColor = .secondaryLabelColor
+        let outputTitle = titleLabel("译文")
         let inputHeaderSpacer = NSView()
         inputHeaderSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
         let outputHeaderSpacer = NSView()
         outputHeaderSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        let inputHeader = NSStackView(views: [inputTitle, inputHeaderSpacer, inputCountLabel])
+        let inputHeader = NSStackView(views: [inputTitle, inputHint, inputHeaderSpacer, inputCountLabel])
         inputHeader.orientation = .horizontal
         inputHeader.alignment = .centerY
-        inputHeader.spacing = 6
+        inputHeader.spacing = 8
         inputHeader.translatesAutoresizingMaskIntoConstraints = false
         let outputHeader = NSStackView(views: [outputTitle, outputFormatLabel, outputHeaderSpacer, outputCountLabel])
         outputHeader.orientation = .horizontal
         outputHeader.alignment = .centerY
         outputHeader.spacing = 8
         outputHeader.translatesAutoresizingMaskIntoConstraints = false
+
+        let inputCard = RoundedCardView(
+            fill: .textBackgroundColor,
+            stroke: .separatorColor.withAlphaComponent(0.45)
+        )
+        let outputCard = RoundedCardView(
+            fill: .textBackgroundColor,
+            stroke: .separatorColor.withAlphaComponent(0.45)
+        )
 
         let inputScroll = makeTextView(editable: true)
         inputView = inputScroll.documentView as? NSTextView
@@ -151,99 +232,125 @@ final class TranslationPanelController: NSObject, NSWindowDelegate, NSTextViewDe
         inputScroll.translatesAutoresizingMaskIntoConstraints = false
         outputScroll.translatesAutoresizingMaskIntoConstraints = false
 
-        inputPlaceholder = PlaceholderLabel(labelWithString: "在这里输入或粘贴要翻译的内容，长文档会自动分段；支持 Markdown / HTML / 纯文本格式")
-        inputPlaceholder.font = NSFont.systemFont(ofSize: 13)
-        inputPlaceholder.textColor = .placeholderTextColor
-        inputPlaceholder.isEditable = false
-        inputPlaceholder.isBordered = false
-        inputPlaceholder.drawsBackground = false
-        inputPlaceholder.maximumNumberOfLines = 2
-        inputPlaceholder.lineBreakMode = .byWordWrapping
-        inputPlaceholder.translatesAutoresizingMaskIntoConstraints = false
-        inputPlaceholder.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        inputPlaceholder = PassthroughLabel(labelWithString: "在这里输入或粘贴要翻译的内容，长文档会自动分段；支持 Markdown / HTML / 纯文本格式")
+        stylePlaceholder(inputPlaceholder)
+        outputPlaceholder = PassthroughLabel(labelWithString: "译文会显示在这里")
+        stylePlaceholder(outputPlaceholder)
 
-        outputPlaceholder = PlaceholderLabel(labelWithString: "译文会显示在这里")
-        outputPlaceholder.font = NSFont.systemFont(ofSize: 13)
-        outputPlaceholder.textColor = .placeholderTextColor
-        outputPlaceholder.isEditable = false
-        outputPlaceholder.isBordered = false
-        outputPlaceholder.drawsBackground = false
-        outputPlaceholder.translatesAutoresizingMaskIntoConstraints = false
+        inputCard.addSubview(inputHeader)
+        inputCard.addSubview(inputScroll)
+        inputCard.addSubview(inputPlaceholder)
+        outputCard.addSubview(outputHeader)
+        outputCard.addSubview(outputScroll)
+        outputCard.addSubview(outputPlaceholder)
 
-        openButton = makeButton("打开文件…", action: #selector(openDocument))
+        openButton = makeButton("打开文件…", symbol: "folder", action: #selector(openDocument))
         openButton.toolTip = "打开 .txt / .md / .html 长文档"
-        clearButton = makeButton("清空", action: #selector(clearAll))
-        copyButton = makeButton("复制译文", action: #selector(copyOutput))
-        saveButton = makeButton("保存译文…", action: #selector(saveOutput))
+        clearButton = makeButton("清空", symbol: "trash", action: #selector(clearAll))
+        copyButton = makeButton("复制译文", symbol: "doc.on.doc", action: #selector(copyOutput))
+        saveButton = makeButton("保存译文…", symbol: "square.and.arrow.down", action: #selector(saveOutput))
+
         translateButton = NSButton(title: "翻译", target: self, action: #selector(translateClicked))
         translateButton.bezelStyle = .rounded
+        translateButton.bezelColor = .controlAccentColor
+        translateButton.contentTintColor = .white
+        translateButton.font = NSFont.systemFont(ofSize: 13, weight: .semibold)
         translateButton.keyEquivalent = "\r"
         translateButton.keyEquivalentModifierMask = [.command]
         translateButton.toolTip = "翻译（⌘↩）"
         translateButton.setContentHuggingPriority(.required, for: .horizontal)
         translateButton.translatesAutoresizingMaskIntoConstraints = false
-        translateButton.widthAnchor.constraint(greaterThanOrEqualToConstant: 86).isActive = true
+        translateButton.widthAnchor.constraint(greaterThanOrEqualToConstant: 94).isActive = true
+        translateButton.heightAnchor.constraint(equalToConstant: 32).isActive = true
 
-        statusLabel = NSTextField(labelWithString: "")
+        progressIndicator = NSProgressIndicator()
+        progressIndicator.style = .spinning
+        progressIndicator.controlSize = .small
+        progressIndicator.isDisplayedWhenStopped = false
+        progressIndicator.translatesAutoresizingMaskIntoConstraints = false
+        progressIndicator.widthAnchor.constraint(equalToConstant: 14).isActive = true
+        progressIndicator.heightAnchor.constraint(equalToConstant: 14).isActive = true
+
+        statusLabel = NSTextField(labelWithString: "按 ⌘↩ 开始翻译")
         statusLabel.font = NSFont.systemFont(ofSize: 12)
         statusLabel.textColor = .secondaryLabelColor
         statusLabel.lineBreakMode = .byTruncatingTail
         statusLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         statusLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
 
-        let bottomSpacer = NSView()
-        bottomSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        let bottomBar = NSStackView(views: [openButton, clearButton, copyButton, saveButton, bottomSpacer, statusLabel, translateButton])
-        bottomBar.orientation = .horizontal
-        bottomBar.alignment = .centerY
-        bottomBar.spacing = 8
-        bottomBar.translatesAutoresizingMaskIntoConstraints = false
+        let statusGroup = NSStackView(views: [progressIndicator, statusLabel])
+        statusGroup.orientation = .horizontal
+        statusGroup.alignment = .centerY
+        statusGroup.spacing = 6
+        statusGroup.translatesAutoresizingMaskIntoConstraints = false
+        let leftGroup = NSStackView(views: [openButton, clearButton])
+        leftGroup.orientation = .horizontal
+        leftGroup.alignment = .centerY
+        leftGroup.spacing = 8
+        leftGroup.translatesAutoresizingMaskIntoConstraints = false
+        let rightGroup = NSStackView(views: [copyButton, saveButton, translateButton])
+        rightGroup.orientation = .horizontal
+        rightGroup.alignment = .centerY
+        rightGroup.spacing = 8
+        rightGroup.translatesAutoresizingMaskIntoConstraints = false
 
         let root = NSView()
-        root.addSubview(topBar)
-        root.addSubview(inputHeader)
-        root.addSubview(outputHeader)
-        root.addSubview(inputScroll)
-        root.addSubview(outputScroll)
-        root.addSubview(inputPlaceholder)
-        root.addSubview(outputPlaceholder)
-        root.addSubview(bottomBar)
+        root.addSubview(languageCard)
+        root.addSubview(inputCard)
+        root.addSubview(outputCard)
+        root.addSubview(leftGroup)
+        root.addSubview(statusGroup)
+        root.addSubview(rightGroup)
         window.contentView = root
 
         NSLayoutConstraint.activate([
-            sourceCombo.widthAnchor.constraint(equalToConstant: 178),
-            targetCombo.widthAnchor.constraint(equalToConstant: 196),
+            languageCard.topAnchor.constraint(equalTo: root.topAnchor, constant: 18),
+            languageCard.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 20),
+            languageCard.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -20),
+            languageRow.topAnchor.constraint(equalTo: languageCard.topAnchor, constant: 11),
+            languageRow.bottomAnchor.constraint(equalTo: languageCard.bottomAnchor, constant: -11),
+            languageRow.leadingAnchor.constraint(equalTo: languageCard.leadingAnchor, constant: 14),
+            languageRow.trailingAnchor.constraint(equalTo: languageCard.trailingAnchor, constant: -14),
 
-            topBar.topAnchor.constraint(equalTo: root.topAnchor, constant: 14),
-            topBar.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 16),
-            topBar.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -16),
+            inputCard.topAnchor.constraint(equalTo: languageCard.bottomAnchor, constant: 14),
+            inputCard.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 20),
+            inputCard.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -68),
+            outputCard.topAnchor.constraint(equalTo: inputCard.topAnchor),
+            outputCard.leadingAnchor.constraint(equalTo: inputCard.trailingAnchor, constant: 16),
+            outputCard.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -20),
+            outputCard.bottomAnchor.constraint(equalTo: inputCard.bottomAnchor),
+            inputCard.widthAnchor.constraint(equalTo: outputCard.widthAnchor),
 
-            inputHeader.topAnchor.constraint(equalTo: topBar.bottomAnchor, constant: 14),
-            inputHeader.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 16),
-            inputHeader.trailingAnchor.constraint(equalTo: inputScroll.trailingAnchor),
-            outputHeader.topAnchor.constraint(equalTo: inputHeader.topAnchor),
-            outputHeader.leadingAnchor.constraint(equalTo: outputScroll.leadingAnchor),
-            outputHeader.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -16),
+            inputHeader.topAnchor.constraint(equalTo: inputCard.topAnchor, constant: 12),
+            inputHeader.leadingAnchor.constraint(equalTo: inputCard.leadingAnchor, constant: 14),
+            inputHeader.trailingAnchor.constraint(equalTo: inputCard.trailingAnchor, constant: -14),
+            inputScroll.topAnchor.constraint(equalTo: inputHeader.bottomAnchor, constant: 4),
+            inputScroll.leadingAnchor.constraint(equalTo: inputCard.leadingAnchor),
+            inputScroll.trailingAnchor.constraint(equalTo: inputCard.trailingAnchor),
+            inputScroll.bottomAnchor.constraint(equalTo: inputCard.bottomAnchor),
+            inputPlaceholder.topAnchor.constraint(equalTo: inputScroll.topAnchor, constant: 14),
+            inputPlaceholder.leadingAnchor.constraint(equalTo: inputScroll.leadingAnchor, constant: 16),
+            inputPlaceholder.trailingAnchor.constraint(lessThanOrEqualTo: inputScroll.trailingAnchor, constant: -16),
 
-            inputScroll.topAnchor.constraint(equalTo: inputHeader.bottomAnchor, constant: 6),
-            inputScroll.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 16),
-            inputScroll.bottomAnchor.constraint(equalTo: bottomBar.topAnchor, constant: -12),
-            outputScroll.topAnchor.constraint(equalTo: inputScroll.topAnchor),
-            outputScroll.leadingAnchor.constraint(equalTo: inputScroll.trailingAnchor, constant: 14),
-            outputScroll.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -16),
-            outputScroll.bottomAnchor.constraint(equalTo: inputScroll.bottomAnchor),
-            inputScroll.widthAnchor.constraint(equalTo: outputScroll.widthAnchor),
+            outputHeader.topAnchor.constraint(equalTo: outputCard.topAnchor, constant: 12),
+            outputHeader.leadingAnchor.constraint(equalTo: outputCard.leadingAnchor, constant: 14),
+            outputHeader.trailingAnchor.constraint(equalTo: outputCard.trailingAnchor, constant: -14),
+            outputScroll.topAnchor.constraint(equalTo: outputHeader.bottomAnchor, constant: 4),
+            outputScroll.leadingAnchor.constraint(equalTo: outputCard.leadingAnchor),
+            outputScroll.trailingAnchor.constraint(equalTo: outputCard.trailingAnchor),
+            outputScroll.bottomAnchor.constraint(equalTo: outputCard.bottomAnchor),
+            outputPlaceholder.topAnchor.constraint(equalTo: outputScroll.topAnchor, constant: 14),
+            outputPlaceholder.leadingAnchor.constraint(equalTo: outputScroll.leadingAnchor, constant: 16),
+            outputPlaceholder.trailingAnchor.constraint(lessThanOrEqualTo: outputScroll.trailingAnchor, constant: -16),
 
-            inputPlaceholder.topAnchor.constraint(equalTo: inputScroll.topAnchor, constant: 12),
-            inputPlaceholder.leadingAnchor.constraint(equalTo: inputScroll.leadingAnchor, constant: 15),
-            inputPlaceholder.trailingAnchor.constraint(lessThanOrEqualTo: inputScroll.trailingAnchor, constant: -15),
-            outputPlaceholder.topAnchor.constraint(equalTo: outputScroll.topAnchor, constant: 12),
-            outputPlaceholder.leadingAnchor.constraint(equalTo: outputScroll.leadingAnchor, constant: 15),
-            outputPlaceholder.trailingAnchor.constraint(lessThanOrEqualTo: outputScroll.trailingAnchor, constant: -15),
-
-            bottomBar.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 16),
-            bottomBar.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -16),
-            bottomBar.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -14),
+            leftGroup.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 20),
+            leftGroup.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -18),
+            rightGroup.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -20),
+            rightGroup.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -18),
+            statusGroup.centerXAnchor.constraint(equalTo: root.centerXAnchor),
+            statusGroup.centerYAnchor.constraint(equalTo: translateButton.centerYAnchor),
+            statusGroup.leadingAnchor.constraint(greaterThanOrEqualTo: leftGroup.trailingAnchor, constant: 14),
+            statusGroup.trailingAnchor.constraint(lessThanOrEqualTo: rightGroup.leadingAnchor, constant: -14),
         ])
 
         self.window = window
@@ -261,27 +368,53 @@ final class TranslationPanelController: NSObject, NSWindowDelegate, NSTextViewDe
         combo.stringValue = value
         combo.font = NSFont.systemFont(ofSize: 13)
         combo.controlSize = .regular
+        combo.bezelStyle = .roundedBezel
         combo.translatesAutoresizingMaskIntoConstraints = false
         return combo
     }
 
-    private func smallLabel(_ text: String) -> NSTextField {
+    private func sectionLabel(_ text: String) -> NSTextField {
         let label = NSTextField(labelWithString: text)
-        label.font = NSFont.systemFont(ofSize: 12)
+        label.font = NSFont.systemFont(ofSize: 11, weight: .medium)
         label.textColor = .secondaryLabelColor
         return label
     }
 
-    private func smallCountLabel() -> NSTextField {
+    private func titleLabel(_ text: String) -> NSTextField {
+        let label = NSTextField(labelWithString: text)
+        label.font = NSFont.systemFont(ofSize: 13, weight: .semibold)
+        return label
+    }
+
+    private func countLabel() -> NSTextField {
         let label = NSTextField(labelWithString: "")
-        label.font = NSFont.systemFont(ofSize: 11)
+        label.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
         label.textColor = .tertiaryLabelColor
         return label
     }
 
-    private func makeButton(_ title: String, action: Selector) -> NSButton {
+    private func stylePlaceholder(_ label: NSTextField) {
+        label.font = NSFont.systemFont(ofSize: 13)
+        label.textColor = .placeholderTextColor
+        label.isEditable = false
+        label.isBordered = false
+        label.drawsBackground = false
+        label.maximumNumberOfLines = 2
+        label.lineBreakMode = .byWordWrapping
+        label.translatesAutoresizingMaskIntoConstraints = false
+        label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+    }
+
+    private func makeButton(_ title: String, symbol: String?, action: Selector) -> NSButton {
         let button = NSButton(title: title, target: self, action: action)
         button.bezelStyle = .rounded
+        button.font = NSFont.systemFont(ofSize: 12, weight: .medium)
+        if let symbol {
+            button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+            button.imagePosition = .imageLeading
+            button.imageScaling = .scaleProportionallyDown
+            button.imageHugsTitle = true
+        }
         return button
     }
 
@@ -292,11 +425,21 @@ final class TranslationPanelController: NSObject, NSWindowDelegate, NSTextViewDe
         textView.isEditable = editable
         textView.isSelectable = true
         textView.allowsUndo = editable
-        textView.drawsBackground = true
-        textView.backgroundColor = .textBackgroundColor
-        textView.font = NSFont.systemFont(ofSize: 13)
+        textView.drawsBackground = false
+        textView.backgroundColor = .clear
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineSpacing = 4
+        paragraph.paragraphSpacing = 4
+        let textFont = NSFont.systemFont(ofSize: 14)
+        textView.font = textFont
         textView.textColor = .labelColor
-        textView.textContainerInset = NSSize(width: 10, height: 10)
+        textView.defaultParagraphStyle = paragraph
+        textView.typingAttributes = [
+            .font: textFont,
+            .foregroundColor: NSColor.labelColor,
+            .paragraphStyle: paragraph,
+        ]
+        textView.textContainerInset = NSSize(width: 14, height: 14)
         textView.isAutomaticQuoteSubstitutionEnabled = false
         textView.isAutomaticDashSubstitutionEnabled = false
         textView.isAutomaticTextReplacementEnabled = false
@@ -315,8 +458,9 @@ final class TranslationPanelController: NSObject, NSWindowDelegate, NSTextViewDe
         scroll.hasVerticalScroller = true
         scroll.hasHorizontalScroller = false
         scroll.autohidesScrollers = true
-        scroll.borderType = .bezelBorder
-        scroll.drawsBackground = true
+        scroll.scrollerStyle = .overlay
+        scroll.borderType = .noBorder
+        scroll.drawsBackground = false
         return scroll
     }
 
@@ -350,7 +494,13 @@ final class TranslationPanelController: NSObject, NSWindowDelegate, NSTextViewDe
         openButton?.isEnabled = !running
         clearButton?.isEnabled = !running
         translateButton?.title = running ? "取消" : "翻译"
+        translateButton?.bezelColor = running ? .systemRed : .controlAccentColor
         translateButton?.toolTip = running ? "取消翻译（⌘↩）" : "翻译（⌘↩）"
+        if running {
+            progressIndicator?.startAnimation(nil)
+        } else {
+            progressIndicator?.stopAnimation(nil)
+        }
         updatePlaceholders()
         updateCounts()
     }
@@ -502,7 +652,7 @@ final class TranslationPanelController: NSObject, NSWindowDelegate, NSTextViewDe
         inputView.string = ""
         outputView.string = ""
         outputFormatLabel.stringValue = ""
-        showStatus("", error: false)
+        showStatus("按 ⌘↩ 开始翻译", error: false)
         updatePlaceholders()
         updateCounts()
         window?.makeFirstResponder(inputView)

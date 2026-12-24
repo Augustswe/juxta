@@ -268,28 +268,6 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
     private var translationRunning = false
     private var translationBaseLayout: (panel: NSRect, canvas: NSRect, bar: NSRect, imageOrigin: CGPoint, scale: CGFloat)?
 
-    private struct TargetLanguage {
-        let name: String
-        let prompt: String
-    }
-
-    private let translationTargets: [TargetLanguage] = [
-        TargetLanguage(name: "简体中文", prompt: "简体中文"),
-        TargetLanguage(name: "English", prompt: "English"),
-        TargetLanguage(name: "日本語", prompt: "日本語"),
-        TargetLanguage(name: "한국어", prompt: "韩语"),
-    ]
-
-    private var translationTargetIndex: Int {
-        get {
-            let value = UserDefaults.standard.integer(forKey: "translationTarget")
-            return min(max(value, 0), translationTargets.count - 1)
-        }
-        set {
-            UserDefaults.standard.set(min(max(newValue, 0), translationTargets.count - 1), forKey: "translationTarget")
-        }
-    }
-
     private var barColors: [NSColor] {
         [palette[0], palette[2], palette[4]]
     }
@@ -515,11 +493,11 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
         ocr.action = #selector(ocrClicked)
         ocrButton = ocr
 
-        let translate = EditorIconButton(symbolName: "translate", tooltip: "翻译截图中的文字（右键选语言）")
+        let translate = EditorIconButton(symbolName: "translate", tooltip: "翻译/取消截图中的文字（右键打开翻译面板）")
         translate.target = self
         translate.action = #selector(translateClicked)
-        translate.onRightClick = { [weak self] event in
-            self?.showTranslationMenu(event)
+        translate.onRightClick = { _ in
+            TranslationPanelController.shared.show()
         }
         translateButton = translate
 
@@ -797,11 +775,11 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
         translateButton.selected = canvas.hasTranslations || translationRunning
         let translateTip: String
         if translationRunning {
-            translateTip = "取消翻译（右键选语言）"
+            translateTip = "取消翻译（右键打开翻译面板）"
         } else if canvas.hasTranslations {
-            translateTip = "清除译文（右键选语言）"
+            translateTip = "取消翻译（右键打开翻译面板）"
         } else {
-            translateTip = "翻译截图中的文字（右键选语言）"
+            translateTip = "翻译截图中的文字（右键打开翻译面板）"
         }
         translateButton.update(symbolName: "translate", tooltip: translateTip)
         undoButton.isEnabled = canvas.canUndo
@@ -950,7 +928,7 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
             HUD.shared.show("已取消翻译")
             return
         }
-        translateScreenshot(targetIndex: translationTargetIndex)
+        translateScreenshot()
     }
 
     private func cancelTranslation() {
@@ -963,42 +941,6 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
         clearTranslationBubbles()
         refreshControls()
         HUD.shared.show("已取消翻译")
-    }
-
-    private func showTranslationMenu(_ event: NSEvent) {
-        let menu = NSMenu()
-        let header = NSMenuItem(title: "翻译为", action: nil, keyEquivalent: "")
-        header.isEnabled = false
-        menu.addItem(header)
-        for (index, target) in translationTargets.enumerated() {
-            let item = NSMenuItem(title: target.name, action: #selector(translationTargetChosen(_:)), keyEquivalent: "")
-            item.target = self
-            item.tag = index
-            item.state = index == translationTargetIndex ? .on : .off
-            menu.addItem(item)
-        }
-        if translationRunning || canvas.hasTranslations {
-            menu.addItem(.separator())
-            let title = translationRunning ? "取消翻译" : "清除译文"
-            let clear = NSMenuItem(title: title, action: #selector(clearTranslationClicked), keyEquivalent: "")
-            clear.target = self
-            menu.addItem(clear)
-        }
-        NSMenu.popUpContextMenu(menu, with: event, for: translateButton)
-    }
-
-    @objc private func translationTargetChosen(_ sender: NSMenuItem) {
-        translationTargetIndex = sender.tag
-        translateScreenshot(targetIndex: sender.tag)
-    }
-
-    @objc private func clearTranslationClicked() {
-        if translationRunning {
-            cancelTranslation()
-        } else {
-            clearTranslationBubbles()
-            HUD.shared.show("已取消翻译")
-        }
     }
 
     private func showTranslationBubbles(_ bubbles: [TranslationBubble]) {
@@ -1078,14 +1020,14 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
         bar.layoutSubtreeIfNeeded()
     }
 
-    private func translateScreenshot(targetIndex: Int) {
+    private func translateScreenshot() {
         guard AISettings.isConfigured else {
             showAISettingsAlert()
             return
         }
         let selected = canvas.selectedOCRLines()
         if !selected.isEmpty {
-            startTranslation(lines: selected, targetIndex: targetIndex)
+            startTranslation(lines: selected)
             return
         }
         if ocrDidLoad {
@@ -1093,7 +1035,7 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
                 HUD.shared.show("没有识别到文字")
                 return
             }
-            startTranslation(lines: ocrCache, targetIndex: targetIndex)
+            startTranslation(lines: ocrCache)
             return
         }
         guard !ocrLoading else {
@@ -1123,25 +1065,24 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
                 if self.canvas.ocrMode {
                     self.canvas.enterOCRMode(lines: lines)
                 }
-                self.startTranslation(lines: lines, targetIndex: targetIndex)
+                self.startTranslation(lines: lines)
             }
         }
     }
 
-    private func startTranslation(lines: [OCRLine], targetIndex: Int) {
+    private func startTranslation(lines: [OCRLine]) {
         let blocks = OCRService.textBlocks(from: lines)
         guard !blocks.isEmpty else {
             HUD.shared.show("没有可翻译的文字")
             return
         }
-        let index = min(max(targetIndex, 0), translationTargets.count - 1)
-        let target = translationTargets[index]
+        let target = TranslationLanguage.savedTarget
         translationTask?.cancel()
         translationGeneration += 1
         let generation = translationGeneration
         translationRunning = true
         refreshControls()
-        HUD.shared.show("正在翻译成\(target.name)…")
+        HUD.shared.show("正在翻译成\(target.title)…")
         let endpoint = AISettings.endpoint
         translationTask = Task { @MainActor [weak self] in
             do {
@@ -1153,7 +1094,7 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
                     self.canvas.exitOCRMode()
                 }
                 self.showTranslationBubbles(bubbles)
-                HUD.shared.show("翻译完成（\(target.name)）")
+                HUD.shared.show("翻译完成（\(target.title)）")
             } catch {
                 guard let self, !Task.isCancelled, generation == self.translationGeneration else { return }
                 self.translationTask = nil
@@ -1164,7 +1105,7 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
         }
     }
 
-    private static func makeTranslationBubbles(blocks: [OCRService.TextBlock], target: TargetLanguage, endpoint: AIEndpoint) async throws -> [TranslationBubble] {
+    private static func makeTranslationBubbles(blocks: [OCRService.TextBlock], target: TranslationLanguage, endpoint: AIEndpoint) async throws -> [TranslationBubble] {
         if blocks.count == 1 {
             let output = try await AIClient.complete(
                 endpoint: endpoint,

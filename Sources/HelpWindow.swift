@@ -6,6 +6,7 @@ final class HelpWindowController: NSObject, NSWindowDelegate {
         case quickStart
         case capture
         case pin
+        case translate
         case recordNote
         case shortcuts
 
@@ -14,6 +15,7 @@ final class HelpWindowController: NSObject, NSWindowDelegate {
             case .quickStart: return "快速上手"
             case .capture: return "截图与标注"
             case .pin: return "贴图对照"
+            case .translate: return "翻译面板"
             case .recordNote: return "录屏与速记"
             case .shortcuts: return "快捷键"
             }
@@ -24,6 +26,7 @@ final class HelpWindowController: NSObject, NSWindowDelegate {
             case .quickStart: return "sparkles"
             case .capture: return "crop"
             case .pin: return "photo.on.rectangle.angled"
+            case .translate: return "translate"
             case .recordNote: return "record.circle"
             case .shortcuts: return "keyboard"
             }
@@ -260,6 +263,8 @@ final class HelpWindowController: NSObject, NSWindowDelegate {
             views = captureViews()
         case .pin:
             views = pinViews()
+        case .translate:
+            views = translateViews()
         case .recordNote:
             views = recordNoteViews()
         case .shortcuts:
@@ -427,6 +432,32 @@ final class HelpWindowController: NSObject, NSWindowDelegate {
             bullets: [
                 "鼠标移到贴图上边缘，点工具条里的「文字」，或右键选择「识别文字」。",
                 "点一行复制一行，拖选复制多行，也可以复制全部。",
+            ]
+        ))
+        return views
+    }
+
+    private func translateViews() -> [NSView] {
+        let translate = hotkey(.translatePanel)
+        var views: [NSView] = [
+            header("翻译面板", subtitle: "快捷键或右键截图工具栏的翻译按钮，打开独立的翻译窗口。"),
+        ]
+        views.append(card(
+            symbol: "translate",
+            title: "打开和翻译",
+            bullets: [
+                "按 \(translate) 打开或隐藏翻译面板；也可以右键截图工具栏的「翻译」按钮，或从菜单栏图标菜单打开。",
+                "左边输入或粘贴原文，右边显示译文；点「翻译」或按 ⌘↩ 开始，翻译中再点一次「取消」可以停止。",
+                "点「复制译文」复制结果；支持打开 .txt / .md / .html 文件，也可以把译文保存成文件。",
+            ]
+        ))
+        views.append(card(
+            symbol: "globe",
+            title: "语言和格式",
+            bullets: [
+                "源语言可以选「自动检测」，也可以手动选择或直接输入语言名；目标语言覆盖常见世界语言，也支持输入自定义语言名；点 ⇄ 交换源语言和目标语言。",
+                "格式可选自动检测、纯文本、Markdown 或 HTML。长文档会自动分段翻译并显示进度，保留标题、列表、编号、表格、代码块、HTML 标签和空行等格式。",
+                "截图翻译跟随翻译面板里选中的目标语言；右键截图工具栏的翻译按钮会直接打开这个面板。AI 接口在菜单「AI 整理设置…」里配置。",
             ]
         ))
         return views

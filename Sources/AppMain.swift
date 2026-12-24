@@ -92,6 +92,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 NoteCenter.shared.toggleWindow()
             case .collectToNote:
                 NoteCenter.shared.collectSelection()
+            case .translatePanel:
+                TranslationPanelController.shared.toggle()
             }
         }
         NotificationCenter.default.addObserver(
@@ -279,6 +281,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(.separator())
         add(labeled(NoteCenter.shared.isWindowVisible ? "隐藏速记" : "打开速记", .quickNote), action: #selector(toggleNote))
         add(labeled("复制选中内容记到速记", .collectToNote), action: #selector(collectToNote))
+        add(labeled("翻译面板", .translatePanel), action: #selector(toggleTranslationPanel))
         let collect = add("复制即记：别的应用里复制的内容都记到速记", action: #selector(toggleAutoCollect))
         collect.state = NoteCenter.shared.autoCollect ? .on : .off
         add("AI 整理设置…", action: #selector(showAISettings))
@@ -414,6 +417,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func checkUpdates() { UpdateChecker.shared.checkManually() }
 
     @objc private func toggleNote() { NoteCenter.shared.toggleWindow() }
+    @objc private func toggleTranslationPanel() { TranslationPanelController.shared.toggle() }
     @objc private func collectToNote() { NoteCenter.shared.collectSelection() }
     @objc private func toggleAutoCollect() { NoteCenter.shared.autoCollect.toggle() }
     @objc private func showAISettings() { NoteCenter.shared.showAISettings() }

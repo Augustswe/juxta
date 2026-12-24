@@ -55,6 +55,7 @@ final class HotkeyCenter {
         case toggleHidden = 6
         case quickNote = 9
         case collectToNote = 10
+        case translatePanel = 11
 
         var title: String {
             switch self {
@@ -68,6 +69,7 @@ final class HotkeyCenter {
             case .toggleHidden: return "隐藏或显示全部贴图"
             case .quickNote: return "打开或隐藏速记"
             case .collectToNote: return "复制选中内容记到速记"
+            case .translatePanel: return "打开或隐藏翻译面板"
             }
         }
 
@@ -84,6 +86,7 @@ final class HotkeyCenter {
             case .toggleHidden: return HotkeyCombo(keyCode: 0x2A, modifiers: modifiers)
             case .quickNote: return HotkeyCombo(keyCode: 0x2D, modifiers: modifiers)
             case .collectToNote: return HotkeyCombo(keyCode: 0x28, modifiers: modifiers)
+            case .translatePanel: return HotkeyCombo(keyCode: 0x03, modifiers: modifiers)
             }
         }
     }

@@ -404,19 +404,19 @@ sealed class ScreenshotPicker
 
     void FinishWindow(WindowTarget target)
     {
-        Bitmap image = CaptureWindow(target.Handle, target.Bounds);
+        var (image, trimmedBounds) = CaptureWindow(target.Handle, target.Bounds);
         var outcome = new PickerOutcome
         {
             Kind = PickerResultKind.Window,
             Image = image,
-            Bounds = target.Bounds,
+            Bounds = trimmedBounds,
             Title = string.IsNullOrWhiteSpace(target.Title) ? "窗口截图" : target.Title,
             Window = target.Handle,
         };
         Finish(outcome);
     }
 
-    Bitmap CaptureWindow(HWND hwnd, Rectangle bounds)
+    (Bitmap Image, Rectangle Bounds) CaptureWindow(HWND hwnd, Rectangle bounds)
     {
         var image = new Bitmap(Math.Max(1, bounds.Width), Math.Max(1, bounds.Height), PixelFormat.Format32bppArgb);
         bool captured = false;
@@ -457,9 +457,47 @@ sealed class ScreenshotPicker
             using var fallback = new Bitmap(Math.Max(1, bounds.Width), Math.Max(1, bounds.Height));
             using var g = Graphics.FromImage(fallback);
             g.CopyFromScreen(bounds.X, bounds.Y, 0, 0, bounds.Size, CopyPixelOperation.SourceCopy);
-            return fallback.Clone(new Rectangle(0, 0, fallback.Width, fallback.Height), PixelFormat.Format32bppArgb);
+            return (fallback.Clone(new Rectangle(0, 0, fallback.Width, fallback.Height), PixelFormat.Format32bppArgb), bounds);
         }
-        return image;
+        var trimmed = TrimTransparentBorder(image, bounds);
+        if (trimmed.Image != image) image.Dispose();
+        return trimmed;
+    }
+
+    static unsafe (Bitmap Image, Rectangle Bounds) TrimTransparentBorder(Bitmap bitmap, Rectangle bounds)
+    {
+        int w = bitmap.Width, h = bitmap.Height;
+        if (w <= 2 || h <= 2) return (bitmap, bounds);
+        var data = bitmap.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+        int minX = w, maxX = -1, minY = h, maxY = -1;
+        try
+        {
+            var ptr = (byte*)data.Scan0;
+            for (int y = 0; y < h; y++)
+            {
+                byte* row = ptr + y * data.Stride;
+                for (int x = 0; x < w; x++)
+                {
+                    if (row[x * 4 + 3] > 0)
+                    {
+                        if (x < minX) minX = x;
+                        if (x > maxX) maxX = x;
+                        if (y < minY) minY = y;
+                        if (y > maxY) maxY = y;
+                    }
+                }
+            }
+        }
+        finally
+        {
+            bitmap.UnlockBits(data);
+        }
+        if (maxX < minX || maxY < minY) return (bitmap, bounds);
+        if (minX == 0 && minY == 0 && maxX == w - 1 && maxY == h - 1) return (bitmap, bounds);
+        var cropRect = new Rectangle(minX, minY, maxX - minX + 1, maxY - minY + 1);
+        var cropped = bitmap.Clone(cropRect, PixelFormat.Format32bppArgb);
+        var newBounds = new Rectangle(bounds.X + minX, bounds.Y + minY, cropRect.Width, cropRect.Height);
+        return (cropped, newBounds);
     }
 
     static bool IsMostlyBlank(Bitmap bitmap)

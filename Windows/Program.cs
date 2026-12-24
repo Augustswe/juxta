@@ -4,12 +4,14 @@ using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Text.Json;
 using Microsoft.Win32;
 using Windows.Win32;
 using Windows.Win32.Foundation;
 using Windows.Win32.Graphics.Gdi;
 using Windows.Win32.System.Memory;
+using Windows.Win32.UI.Controls.Dialogs;
 using Windows.Win32.UI.Input.KeyboardAndMouse;
 using Windows.Win32.UI.Shell;
 using Windows.Win32.UI.WindowsAndMessaging;
@@ -37,19 +39,35 @@ sealed class CaptureItem
 
 sealed class AppSettings
 {
+    public const string DefaultAiInstruction = "请把下面的速记整理成结构清晰的中文 Markdown 笔记，保留关键信息。";
+
     public bool AutoPinClipboard { get; set; }
     public bool AutoPinScreenshots { get; set; }
+    public bool AutoCollectNote { get; set; }
     public bool DidShowWelcome { get; set; }
     public float EditorLineWidth { get; set; } = 4.5f;
     public bool EditorFillEnabled { get; set; } = true;
     public string AiEndpoint { get; set; } = "";
     public string AiKey { get; set; } = "";
     public string AiModel { get; set; } = "";
+    public bool AiAllowHttp { get; set; }
+    public bool AiSendImages { get; set; } = true;
+    public string AiInstruction { get; set; } = DefaultAiInstruction;
+    public string TranslationSourceTitle { get; set; } = TranslationLanguage.AutoTitle;
+    public string TranslationTargetTitle { get; set; } = "简体中文";
+    public string TranslationPanelFormat { get; set; } = "auto";
+    public bool TranslationAutoTranslateOnPaste { get; set; }
+    public bool TranslationPanelPinned { get; set; } = true;
+    public int[]? TranslationPanelRect { get; set; }
+    public string LastUpdateNotifiedVersion { get; set; } = "";
+    public Dictionary<int, HotkeyBinding> Hotkeys { get; set; } = [];
 }
 
 static class Program
 {
     public const string AppName = "浮图";
+    public const string AppVersion = "1.3.1";
+
     const uint WmHotkey = 0x0312;
     const uint WmClipboard = 0x031D;
     const uint WmUser = 0x0400;
@@ -59,19 +77,11 @@ static class Program
     const uint WmDestroy = 0x0002;
     const uint WmRButtonUp = 0x0205;
     const int CfDib = 8;
-
-    const int IdPin = 1;
-    const int IdRegion = 2;
-    const int IdScreen = 3;
-    const int IdRecord = 4;
-    const int IdPass = 5;
-    const int IdOpacityDown = 6;
-    const int IdOpacityUp = 7;
-    const int IdHide = 8;
-    const int IdNote = 9;
+    const int CfUnicodeText = 13;
 
     static readonly WNDPROC WindowProc = OnMessage;
     static HWND messageWindow;
+    static Mutex? singleInstanceMutex;
     static readonly List<CaptureItem> history = new();
     static readonly List<PinWindow> pins = new();
     static readonly ConcurrentQueue<Action> uiActions = new();
@@ -94,6 +104,7 @@ static class Program
     [STAThread]
     static void Main()
     {
+        if (!AcquireSingleInstance()) return;
         MigrateLegacyData();
         var instance = PInvoke.GetModuleHandle((PCWSTR)null);
         unsafe
@@ -120,7 +131,7 @@ static class Program
             0, 0, 0, 0,
             HWND.Null);
         PInvoke.AddClipboardFormatListener(messageWindow);
-        InstallHotkeys();
+        HotkeyManager.RegisterAll();
         AddTrayIcon();
         RememberClipboard();
         StartScreenshotWatcher();
@@ -130,26 +141,44 @@ static class Program
             SaveSettings();
             ShowHelp();
         }
+        _ = Task.Run(async () =>
+        {
+            await Task.Delay(3000);
+            UpdateChecker.CheckOnLaunch();
+        });
 
         while (PInvoke.GetMessage(out var msg, HWND.Null, 0, 0))
         {
+            if (HotkeySettingsWindow.Current != null &&
+                HotkeySettingsWindow.Current.HandleDialogKey(msg.message, (uint)msg.wParam.Value))
+            {
+                continue;
+            }
             PInvoke.TranslateMessage(msg);
             PInvoke.DispatchMessage(msg);
         }
     }
 
-    static void InstallHotkeys()
+    static bool AcquireSingleInstance()
     {
-        var mod = HOT_KEY_MODIFIERS.MOD_CONTROL | HOT_KEY_MODIFIERS.MOD_SHIFT | HOT_KEY_MODIFIERS.MOD_NOREPEAT;
-        PInvoke.RegisterHotKey(messageWindow, IdPin, mod, (uint)'V');
-        PInvoke.RegisterHotKey(messageWindow, IdRegion, mod, (uint)'A');
-        PInvoke.RegisterHotKey(messageWindow, IdScreen, mod, (uint)'3');
-        PInvoke.RegisterHotKey(messageWindow, IdRecord, mod, (uint)'R');
-        PInvoke.RegisterHotKey(messageWindow, IdPass, mod, (uint)'T');
-        PInvoke.RegisterHotKey(messageWindow, IdOpacityDown, mod, 0xDB);
-        PInvoke.RegisterHotKey(messageWindow, IdOpacityUp, mod, 0xDD);
-        PInvoke.RegisterHotKey(messageWindow, IdHide, mod, 0xDC);
-        PInvoke.RegisterHotKey(messageWindow, IdNote, mod, (uint)'N');
+        bool isRelaunch = Environment.GetCommandLineArgs().Contains("--relaunch");
+        var deadline = DateTime.UtcNow.AddSeconds(isRelaunch ? 3 : 0);
+        while (true)
+        {
+            var mutex = new Mutex(initiallyOwned: true, @"Local\TietuSingleInstance", out bool created);
+            if (created)
+            {
+                singleInstanceMutex = mutex;
+                return true;
+            }
+            mutex.Dispose();
+            if (DateTime.UtcNow < deadline)
+            {
+                Thread.Sleep(50);
+                continue;
+            }
+            return false;
+        }
     }
 
     static unsafe LRESULT OnMessage(HWND hwnd, uint msg, WPARAM wParam, LPARAM lParam)
@@ -164,6 +193,7 @@ static class Program
             else if (msg == WmDestroy)
             {
                 screenshotWatcher?.Dispose();
+                HotkeyManager.UnregisterAll();
                 PInvoke.PostQuitMessage(0);
             }
         }
@@ -174,43 +204,51 @@ static class Program
         if (Picker != null && Picker.Handle == hwnd) return Picker.HandleMessage(msg, wParam, lParam);
         if (NoteWindow.Current != null && NoteWindow.Current.Handle == hwnd) return NoteWindow.Current.HandleMessage(msg, wParam, lParam);
         if (AiSettingsWindow.Current != null && AiSettingsWindow.Current.Handle == hwnd) return AiSettingsWindow.Current.HandleMessage(msg, wParam, lParam);
+        if (HotkeySettingsWindow.Current != null && HotkeySettingsWindow.Current.Handle == hwnd) return HotkeySettingsWindow.Current.HandleMessage(msg, wParam, lParam);
+        if (TranslationPanelWindow.Current != null && TranslationPanelWindow.Current.Handle == hwnd) return TranslationPanelWindow.Current.HandleMessage(msg, wParam, lParam);
         return PInvoke.DefWindowProc(hwnd, msg, wParam, lParam);
     }
 
     static void OnHotkey(int id)
     {
-        switch (id)
+        switch ((HotkeyAction)id)
         {
-            case IdPin:
+            case HotkeyAction.Pin:
                 if (CaretIsVisible()) PasteLatest();
                 else PinLatest();
                 break;
-            case IdRegion:
+            case HotkeyAction.Capture:
                 StartScreenshotPicker();
                 break;
-            case IdScreen:
+            case HotkeyAction.CaptureScreen:
                 CaptureFullScreen();
                 break;
-            case IdRecord:
+            case HotkeyAction.Record:
                 if (recorder != null) StopRecording();
                 else StartRecordPicker();
                 break;
-            case IdPass:
+            case HotkeyAction.PassThrough:
                 passThrough = !passThrough;
                 foreach (var pin in pins) pin.SetPassThrough(passThrough);
                 break;
-            case IdOpacityDown:
+            case HotkeyAction.OpacityDown:
                 SetOpacity(opacity - 0.1f);
                 break;
-            case IdOpacityUp:
+            case HotkeyAction.OpacityUp:
                 SetOpacity(opacity + 0.1f);
                 break;
-            case IdHide:
+            case HotkeyAction.ToggleHidden:
                 hidden = !hidden;
                 foreach (var pin in pins) pin.SetHidden(hidden);
                 break;
-            case IdNote:
+            case HotkeyAction.QuickNote:
                 NoteWindow.Toggle();
+                break;
+            case HotkeyAction.CollectToNote:
+                CollectSelectionToNote();
+                break;
+            case HotkeyAction.TranslatePanel:
+                TranslationPanelWindow.Toggle();
                 break;
         }
     }
@@ -238,7 +276,53 @@ static class Program
         RememberClipboard();
         if (history.Count == 0) return;
         PutImageOnClipboard(history[0].Image, suppressListener: true);
-        SendCtrlV();
+        SendCtrlKey('V');
+    }
+
+    static void CollectSelectionToNote()
+    {
+        uint before = PInvoke.GetClipboardSequenceNumber();
+        SendCtrlKey('C');
+        Task.Run(async () =>
+        {
+            for (int i = 0; i < 10; i++)
+            {
+                await Task.Delay(40);
+                if (PInvoke.GetClipboardSequenceNumber() != before) break;
+            }
+            RunOnUi(() =>
+            {
+                var text = ReadClipboardText();
+                if (!string.IsNullOrWhiteSpace(text))
+                {
+                    NoteWindow.AppendLine(text);
+                    NoteWindow.ShowNote();
+                }
+                else if (TryReadClipboardBitmap() is { } bmp)
+                {
+                    _ = Task.Run(async () =>
+                    {
+                        try
+                        {
+                            var lines = await WinOcr.RecognizeAsync(bmp);
+                            var ocrText = WinOcr.FormattedText(lines).Text.Trim();
+                            if (!string.IsNullOrEmpty(ocrText))
+                            {
+                                RunOnUi(() =>
+                                {
+                                    NoteWindow.AppendLine(ocrText);
+                                    NoteWindow.ShowNote();
+                                });
+                            }
+                        }
+                        finally
+                        {
+                            bmp.Dispose();
+                        }
+                    });
+                }
+            });
+        });
     }
 
     public static void PinItem(CaptureItem item)
@@ -250,10 +334,13 @@ static class Program
         }
         var window = new PinWindow(CaptureItem.CloneBitmap(item.Image), opacity, passThrough);
         pins.Add(window);
-        window.Closed += () =>
-        {
-            pins.Remove(window);
-        };
+        window.Closed += () => pins.Remove(window);
+    }
+
+    public static void PinBitmap(Bitmap bmp, string title)
+    {
+        var item = Remember(bmp, title, pin: false);
+        PinItem(item);
     }
 
     public static CaptureItem Remember(Bitmap bitmap, string title, bool pin)
@@ -381,8 +468,19 @@ static class Program
         {
             Remember(image, "剪贴板", pin: settings.AutoPinClipboard);
             image.Dispose();
+            return;
+        }
+        if (settings.AutoCollectNote)
+        {
+            var text = ReadClipboardText();
+            if (!string.IsNullOrWhiteSpace(text))
+            {
+                NoteWindow.AppendLine(text);
+            }
         }
     }
+
+    public static Bitmap? TryReadClipboardBitmap() => ReadClipboard();
 
     static unsafe Bitmap? ReadClipboard()
     {
@@ -421,6 +519,87 @@ static class Program
         {
             PInvoke.CloseClipboard();
         }
+    }
+
+    public static unsafe string? ReadClipboardText()
+    {
+        if (!PInvoke.IsClipboardFormatAvailable(CfUnicodeText)) return null;
+        if (!PInvoke.OpenClipboard(messageWindow)) return null;
+        try
+        {
+            var handle = PInvoke.GetClipboardData(CfUnicodeText);
+            if (handle.IsNull) return null;
+            var memory = (HGLOBAL)(IntPtr)handle;
+            var ptr = (char*)PInvoke.GlobalLock(memory);
+            if (ptr == null) return null;
+            try
+            {
+                return Marshal.PtrToStringUni((nint)ptr);
+            }
+            finally
+            {
+                PInvoke.GlobalUnlock(memory);
+            }
+        }
+        finally
+        {
+            PInvoke.CloseClipboard();
+        }
+    }
+
+    public static unsafe void WriteTextToClipboard(string text, string? htmlFragment = null)
+    {
+        if (!PInvoke.OpenClipboard(messageWindow)) return;
+        try
+        {
+            PInvoke.EmptyClipboard();
+            var bytes = Encoding.Unicode.GetBytes(text + "\0");
+            var mem = PInvoke.GlobalAlloc(GLOBAL_ALLOC_FLAGS.GMEM_MOVEABLE, (nuint)bytes.Length);
+            var dest = (byte*)PInvoke.GlobalLock(mem);
+            Marshal.Copy(bytes, 0, (nint)dest, bytes.Length);
+            PInvoke.GlobalUnlock(mem);
+            var owned = PInvoke.SetClipboardData(CfUnicodeText, (HANDLE)(IntPtr)mem);
+            if (owned.IsNull) PInvoke.GlobalFree(mem);
+
+            if (!string.IsNullOrEmpty(htmlFragment))
+            {
+                uint htmlFormatId;
+                fixed (char* fmtName = "HTML Format")
+                {
+                    htmlFormatId = PInvoke.RegisterClipboardFormat(fmtName);
+                }
+                if (htmlFormatId != 0)
+                {
+                    var payload = BuildWindowsHtmlClipboardPayload(htmlFragment);
+                    var hMem = PInvoke.GlobalAlloc(GLOBAL_ALLOC_FLAGS.GMEM_MOVEABLE, (nuint)payload.Length);
+                    var hDest = (byte*)PInvoke.GlobalLock(hMem);
+                    Marshal.Copy(payload, 0, (nint)hDest, payload.Length);
+                    PInvoke.GlobalUnlock(hMem);
+                    var hOwned = PInvoke.SetClipboardData(htmlFormatId, (HANDLE)(IntPtr)hMem);
+                    if (hOwned.IsNull) PInvoke.GlobalFree(hMem);
+                }
+            }
+        }
+        finally
+        {
+            PInvoke.CloseClipboard();
+        }
+        clipboardSequence = PInvoke.GetClipboardSequenceNumber();
+        suppressClipboardSequence = clipboardSequence;
+    }
+
+    static byte[] BuildWindowsHtmlClipboardPayload(string fragment)
+    {
+        const string headerTpl = "Version:0.9\r\nStartHTML:{0:0000000000}\r\nEndHTML:{1:0000000000}\r\nStartFragment:{2:0000000000}\r\nEndFragment:{3:0000000000}\r\n";
+        const string prefix = "<html><body><!--StartFragment-->";
+        const string suffix = "<!--EndFragment--></body></html>";
+        string sampleHeader = string.Format(headerTpl, 0, 0, 0, 0);
+        int startHtml = Encoding.UTF8.GetByteCount(sampleHeader);
+        int startFrag = startHtml + Encoding.UTF8.GetByteCount(prefix);
+        int endFrag = startFrag + Encoding.UTF8.GetByteCount(fragment);
+        int endHtml = endFrag + Encoding.UTF8.GetByteCount(suffix);
+        string full = string.Format(headerTpl, startHtml, endHtml, startFrag, endFrag) + prefix + fragment + suffix + "\0";
+        return Encoding.UTF8.GetBytes(full);
     }
 
     public static unsafe void PutImageOnClipboard(Bitmap bitmap, bool suppressListener)
@@ -492,13 +671,13 @@ static class Program
         return className.Contains("Edit", StringComparison.OrdinalIgnoreCase);
     }
 
-    static void SendCtrlV()
+    static void SendCtrlKey(char key)
     {
         INPUT[] inputs =
         [
             Key(VIRTUAL_KEY.VK_CONTROL, false),
-            Key((VIRTUAL_KEY)'V', false),
-            Key((VIRTUAL_KEY)'V', true),
+            Key((VIRTUAL_KEY)key, false),
+            Key((VIRTUAL_KEY)key, true),
             Key(VIRTUAL_KEY.VK_CONTROL, true),
         ];
         unsafe
@@ -550,13 +729,7 @@ static class Program
             var next = Path.Combine(root, AppName);
             if (Directory.Exists(old) && !Directory.Exists(next))
             {
-                try
-                {
-                    Directory.Move(old, next);
-                }
-                catch
-                {
-                }
+                try { Directory.Move(old, next); } catch { }
             }
         }
     }
@@ -617,14 +790,6 @@ static class Program
         }
     }
 
-    public static void UpdateAiSettings(string endpoint, string key, string model)
-    {
-        settings.AiEndpoint = endpoint;
-        settings.AiKey = key;
-        settings.AiModel = model;
-        SaveSettings();
-    }
-
     static void StartScreenshotWatcher()
     {
         try
@@ -677,13 +842,7 @@ static class Program
     {
         while (uiActions.TryDequeue(out var action))
         {
-            try
-            {
-                action();
-            }
-            catch
-            {
-            }
+            try { action(); } catch { }
         }
     }
 
@@ -712,10 +871,7 @@ static class Program
             if (enabled)
             {
                 var path = Environment.ProcessPath;
-                if (!string.IsNullOrEmpty(path))
-                {
-                    key.SetValue(AppName, $"\"{path}\"");
-                }
+                if (!string.IsNullOrEmpty(path)) key.SetValue(AppName, $"\"{path}\"");
             }
             else
             {
@@ -772,15 +928,20 @@ static class Program
         PInvoke.Shell_NotifyIcon(NOTIFY_ICON_MESSAGE.NIM_ADD, data);
     }
 
+    static string Labeled(string title, HotkeyAction action)
+    {
+        var key = HotkeyManager.DisplayOf(action);
+        return key == "未设置" ? title : $"{title}\t{key}";
+    }
+
     static unsafe void ShowTrayMenu()
     {
         var menu = PInvoke.CreatePopupMenu();
-        AddMenuItem(menu, MENU_ITEM_FLAGS.MF_STRING, 1, "贴上最近的图片\tCtrl+Shift+V");
-        AddMenuItem(menu, MENU_ITEM_FLAGS.MF_STRING, 2, "截图（点窗口或框选）\tCtrl+Shift+A");
-        AddMenuItem(menu, MENU_ITEM_FLAGS.MF_STRING, 3, "截取整个屏幕\tCtrl+Shift+3");
-        AddMenuItem(menu, MENU_ITEM_FLAGS.MF_STRING, 4, recorder == null ? "录制窗口或区域…\tCtrl+Shift+R" : "停止录制\tCtrl+Shift+R");
+        AddMenuItem(menu, MENU_ITEM_FLAGS.MF_STRING, 2, Labeled("截图", HotkeyAction.Capture));
+        AddMenuItem(menu, MENU_ITEM_FLAGS.MF_STRING, 3, Labeled("截取整个屏幕", HotkeyAction.CaptureScreen));
+        AddMenuItem(menu, MENU_ITEM_FLAGS.MF_STRING, 1, Labeled("贴上最近的图片", HotkeyAction.Pin));
+        AddMenuItem(menu, MENU_ITEM_FLAGS.MF_STRING, 4, Labeled(recorder == null ? "开始录制…" : "停止录制", HotkeyAction.Record));
         AddMenuItem(menu, MENU_ITEM_FLAGS.MF_STRING, 5, "录制整个屏幕");
-        AddMenuItem(menu, MENU_ITEM_FLAGS.MF_SEPARATOR, 0, null);
 
         var recent = PInvoke.CreatePopupMenu();
         if (history.Count == 0)
@@ -793,35 +954,57 @@ static class Program
             for (int i = 0; i < count; i++)
             {
                 var item = history[i];
-                var label = $"{ShortTitle(item.Title)}  {item.Date:HH:mm:ss}";
-                AddMenuItem(recent, MENU_ITEM_FLAGS.MF_STRING, (nuint)(100 + i), label);
+                AddMenuItem(recent, MENU_ITEM_FLAGS.MF_STRING, (nuint)(100 + i), $"{ShortTitle(item.Title)}  {item.Date:HH:mm:ss}");
             }
             AddMenuItem(recent, MENU_ITEM_FLAGS.MF_SEPARATOR, 0, null);
             AddMenuItem(recent, MENU_ITEM_FLAGS.MF_STRING, 90, "清空列表");
         }
+        AddMenuItem(recent, MENU_ITEM_FLAGS.MF_SEPARATOR, 0, null);
+        AddMenuItem(recent, MENU_ITEM_FLAGS.MF_STRING, 91, "从文件贴上…");
         AppendSubmenu(menu, recent, "最近的图片");
-        AddMenuItem(menu, MENU_ITEM_FLAGS.MF_SEPARATOR, 0, null);
 
-        AddMenuItem(menu, MENU_ITEM_FLAGS.MF_STRING, 20, "剪贴板一有新图片就自动贴上");
-        PInvoke.CheckMenuItem(menu, 20, (uint)(settings.AutoPinClipboard ? 8 : 0));
-        AddMenuItem(menu, MENU_ITEM_FLAGS.MF_STRING, 21, "系统新截图自动贴上");
-        PInvoke.CheckMenuItem(menu, 21, (uint)(settings.AutoPinScreenshots ? 8 : 0));
-        AddMenuItem(menu, MENU_ITEM_FLAGS.MF_STRING, 22, "开机自动启动");
-        PInvoke.CheckMenuItem(menu, 22, (uint)(LaunchAtLoginEnabled() ? 8 : 0));
         AddMenuItem(menu, MENU_ITEM_FLAGS.MF_SEPARATOR, 0, null);
-        AddMenuItem(menu, MENU_ITEM_FLAGS.MF_STRING, 50, "打开速记\tCtrl+Shift+N");
-        AddMenuItem(menu, MENU_ITEM_FLAGS.MF_STRING, 51, "AI 整理速记…");
-        AddMenuItem(menu, MENU_ITEM_FLAGS.MF_STRING, 52, "恢复 AI 整理前的内容");
-        AddMenuItem(menu, MENU_ITEM_FLAGS.MF_STRING, 53, "AI 整理设置…");
-        AddMenuItem(menu, MENU_ITEM_FLAGS.MF_SEPARATOR, 0, null);
+        AddMenuItem(menu, MENU_ITEM_FLAGS.MF_STRING, 55, Labeled("翻译面板", HotkeyAction.TranslatePanel));
+        AddMenuItem(menu, MENU_ITEM_FLAGS.MF_STRING, 50, Labeled(NoteWindow.IsVisible ? "隐藏速记" : "打开速记", HotkeyAction.QuickNote));
 
-        AddMenuItem(menu, MENU_ITEM_FLAGS.MF_STRING, 30, hidden ? "显示所有贴图\tCtrl+Shift+\\" : "暂时隐藏所有贴图\tCtrl+Shift+\\");
-        AddMenuItem(menu, MENU_ITEM_FLAGS.MF_STRING, 31, "关闭所有贴图");
-        AddMenuItem(menu, MENU_ITEM_FLAGS.MF_STRING, 32, passThrough ? "关闭鼠标穿透\tCtrl+Shift+T" : "开启鼠标穿透\tCtrl+Shift+T");
-        AddMenuItem(menu, MENU_ITEM_FLAGS.MF_STRING, 33, "降低透明度\tCtrl+Shift+[");
-        AddMenuItem(menu, MENU_ITEM_FLAGS.MF_STRING, 34, "提高透明度\tCtrl+Shift+]");
+        if (pins.Count > 0)
+        {
+            AddMenuItem(menu, MENU_ITEM_FLAGS.MF_SEPARATOR, 0, null);
+            AddMenuItem(menu, MENU_ITEM_FLAGS.MF_STRING, 30, Labeled(hidden ? "显示所有贴图" : "暂时隐藏所有贴图", HotkeyAction.ToggleHidden));
+            AddMenuItem(menu, MENU_ITEM_FLAGS.MF_STRING, 31, "关闭所有贴图");
+            AddMenuItem(menu, MENU_ITEM_FLAGS.MF_STRING, 32, Labeled(passThrough ? "关闭鼠标穿透" : "开启鼠标穿透", HotkeyAction.PassThrough));
+            AddMenuItem(menu, MENU_ITEM_FLAGS.MF_STRING, 33, Labeled("降低透明度", HotkeyAction.OpacityDown));
+            AddMenuItem(menu, MENU_ITEM_FLAGS.MF_STRING, 34, Labeled("提高透明度", HotkeyAction.OpacityUp));
+        }
+
         AddMenuItem(menu, MENU_ITEM_FLAGS.MF_SEPARATOR, 0, null);
-        AddMenuItem(menu, MENU_ITEM_FLAGS.MF_STRING, 40, "操作说明");
+        if (HotkeyManager.FailedActions.Count > 0)
+        {
+            AddMenuItem(menu, MENU_ITEM_FLAGS.MF_STRING | MENU_ITEM_FLAGS.MF_GRAYED, 0, "有快捷键未注册，请到设置中修改");
+        }
+        if (UpdateChecker.AvailableVersion is { } newVer)
+        {
+            AddMenuItem(menu, MENU_ITEM_FLAGS.MF_STRING, 42, $"发现新版本 v{newVer}…");
+        }
+
+        var settingsMenu = PInvoke.CreatePopupMenu();
+        AddMenuItem(settingsMenu, MENU_ITEM_FLAGS.MF_STRING, 53, "AI 接口与整理设置…");
+        AddMenuItem(settingsMenu, MENU_ITEM_FLAGS.MF_STRING, 54, "快捷键设置…");
+        AddMenuItem(settingsMenu, MENU_ITEM_FLAGS.MF_SEPARATOR, 0, null);
+        AddMenuItem(settingsMenu, MENU_ITEM_FLAGS.MF_STRING, 51, "AI 整理速记…");
+        AddMenuItem(settingsMenu, MENU_ITEM_FLAGS.MF_STRING, 52, "恢复 AI 整理前的内容");
+        AddMenuItem(settingsMenu, MENU_ITEM_FLAGS.MF_SEPARATOR, 0, null);
+        AddMenuItem(settingsMenu, MENU_ITEM_FLAGS.MF_STRING | (settings.AutoPinClipboard ? MENU_ITEM_FLAGS.MF_CHECKED : 0), 20, "剪贴板新图自动贴上");
+        AddMenuItem(settingsMenu, MENU_ITEM_FLAGS.MF_STRING | (settings.AutoPinScreenshots ? MENU_ITEM_FLAGS.MF_CHECKED : 0), 21, "系统新截图自动贴上");
+        AddMenuItem(settingsMenu, MENU_ITEM_FLAGS.MF_STRING | (settings.AutoCollectNote ? MENU_ITEM_FLAGS.MF_CHECKED : 0), 23, "复制即记到速记");
+        AddMenuItem(settingsMenu, MENU_ITEM_FLAGS.MF_STRING, 56, Labeled("复制选中内容记到速记", HotkeyAction.CollectToNote));
+        AddMenuItem(settingsMenu, MENU_ITEM_FLAGS.MF_SEPARATOR, 0, null);
+        AddMenuItem(settingsMenu, MENU_ITEM_FLAGS.MF_STRING | (LaunchAtLoginEnabled() ? MENU_ITEM_FLAGS.MF_CHECKED : 0), 22, "开机自动启动");
+        AddMenuItem(settingsMenu, MENU_ITEM_FLAGS.MF_SEPARATOR, 0, null);
+        AddMenuItem(settingsMenu, MENU_ITEM_FLAGS.MF_STRING, 40, "怎么使用");
+        AddMenuItem(settingsMenu, MENU_ITEM_FLAGS.MF_STRING, 42, "检查更新…");
+        AppendSubmenu(menu, settingsMenu, "设置与帮助");
+
         AddMenuItem(menu, MENU_ITEM_FLAGS.MF_SEPARATOR, 0, null);
         AddMenuItem(menu, MENU_ITEM_FLAGS.MF_STRING, 41, "退出");
 
@@ -836,21 +1019,17 @@ static class Program
             case 3: CaptureFullScreen(); break;
             case 4: if (recorder != null) StopRecording(); else StartRecordPicker(); break;
             case 5: StartRecordingWholeScreen(); break;
-            case 20:
-                settings.AutoPinClipboard = !settings.AutoPinClipboard;
-                SaveSettings();
-                break;
-            case 21:
-                settings.AutoPinScreenshots = !settings.AutoPinScreenshots;
-                SaveSettings();
-                break;
-            case 22:
-                SetLaunchAtLogin(!LaunchAtLoginEnabled());
-                break;
+            case 20: settings.AutoPinClipboard = !settings.AutoPinClipboard; SaveSettings(); break;
+            case 21: settings.AutoPinScreenshots = !settings.AutoPinScreenshots; SaveSettings(); break;
+            case 22: SetLaunchAtLogin(!LaunchAtLoginEnabled()); break;
+            case 23: settings.AutoCollectNote = !settings.AutoCollectNote; SaveSettings(); break;
             case 50: NoteWindow.Toggle(); break;
             case 51: OrganizeNote(); break;
             case 52: NoteWindow.RestoreBeforeAi(); break;
             case 53: AiSettingsWindow.Open(); break;
+            case 54: HotkeySettingsWindow.Open(); break;
+            case 55: TranslationPanelWindow.Toggle(); break;
+            case 56: CollectSelectionToNote(); break;
             case 30:
                 hidden = !hidden;
                 foreach (var p in pins) p.SetHidden(hidden);
@@ -865,9 +1044,11 @@ static class Program
             case 33: SetOpacity(opacity - 0.1f); break;
             case 34: SetOpacity(opacity + 0.1f); break;
             case 40: ShowHelp(); break;
+            case 42: UpdateChecker.CheckManually(); break;
             case 41:
                 StopRecording();
                 NoteWindow.SaveNow();
+                TranslationPanelWindow.Current?.SaveFrame();
                 PInvoke.Shell_NotifyIcon(NOTIFY_ICON_MESSAGE.NIM_DELETE, new NOTIFYICONDATAW
                 {
                     cbSize = (uint)Marshal.SizeOf<NOTIFYICONDATAW>(),
@@ -880,31 +1061,55 @@ static class Program
                 foreach (var item in history) item.Image.Dispose();
                 history.Clear();
                 break;
+            case 91:
+                OpenImageFileToPin();
+                break;
             default:
-                if (command >= 100 && command < 100 + history.Count)
-                {
-                    PinItem(history[command - 100]);
-                }
+                if (command >= 100 && command < 100 + history.Count) PinItem(history[command - 100]);
                 break;
         }
     }
 
-    static string ShortTitle(string title)
+    static unsafe void OpenImageFileToPin()
     {
-        if (title.Length <= 24) return title;
-        return title[..24] + "…";
+        var buf = new char[1024];
+        const string filter = "图片文件\0*.png;*.jpg;*.jpeg;*.bmp;*.webp\0全部文件\0*.*\0\0";
+        fixed (char* pFile = buf)
+        fixed (char* pFilter = filter)
+        {
+            var ofn = new OPENFILENAMEW
+            {
+                lStructSize = (uint)Marshal.SizeOf<OPENFILENAMEW>(),
+                hwndOwner = messageWindow,
+                lpstrFilter = pFilter,
+                lpstrFile = pFile,
+                nMaxFile = (uint)buf.Length,
+                Flags = OPEN_FILENAME_FLAGS.OFN_FILEMUSTEXIST | OPEN_FILENAME_FLAGS.OFN_PATHMUSTEXIST,
+            };
+            if (!PInvoke.GetOpenFileName(ref ofn)) return;
+            int end = Array.IndexOf(buf, '\0');
+            var path = new string(buf, 0, end < 0 ? buf.Length : end);
+            try
+            {
+                using var bmp = new Bitmap(path);
+                PinBitmap(bmp, Path.GetFileName(path));
+            }
+            catch (Exception ex)
+            {
+                PInvoke.MessageBox(messageWindow, "无法打开图片：" + ex.Message, AppName, MESSAGEBOX_STYLE.MB_OK | MESSAGEBOX_STYLE.MB_ICONERROR);
+            }
+        }
     }
+
+    static string ShortTitle(string title) => title.Length <= 24 ? title : title[..24] + "…";
 
     static void OrganizeNote()
     {
-        var endpoint = settings.AiEndpoint.Trim();
-        var key = settings.AiKey.Trim();
-        var model = settings.AiModel.Trim();
-        if (endpoint.Length == 0 || key.Length == 0 || model.Length == 0)
+        if (!AiClient.IsConfigured())
         {
-            var result = PInvoke.MessageBox(
+            PInvoke.MessageBox(
                 messageWindow,
-                "请先在托盘菜单「AI 整理设置…」里填写接口地址、API Key 和模型。",
+                "请先在托盘菜单「设置与帮助 → AI 接口与整理设置…」里填写接口地址和模型。",
                 "AI 整理",
                 MESSAGEBOX_STYLE.MB_OK | MESSAGEBOX_STYLE.MB_ICONINFORMATION);
             AiSettingsWindow.Open();
@@ -921,67 +1126,48 @@ static class Program
             return;
         }
         NoteWindow.LastBeforeAi = text;
+        var instr = string.IsNullOrWhiteSpace(settings.AiInstruction) ? AppSettings.DefaultAiInstruction : settings.AiInstruction;
+        var ep = AiClient.CurrentEndpoint();
         Task.Run(async () =>
         {
             try
             {
-                using var client = new HttpClient { Timeout = TimeSpan.FromSeconds(90) };
-                var payload = JsonSerializer.Serialize(new
-                {
-                    model,
-                    messages = new[]
-                    {
-                        new { role = "system", content = "请把下面的速记整理成结构清晰的中文 Markdown 笔记，保留关键信息。" },
-                        new { role = "user", content = text },
-                    },
-                });
-                using var request = new HttpRequestMessage(
-                    HttpMethod.Post,
-                    endpoint.TrimEnd('/') + "/chat/completions");
-                request.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", key);
-                request.Content = new StringContent(payload, System.Text.Encoding.UTF8, "application/json");
-                using var response = await client.SendAsync(request);
-                response.EnsureSuccessStatusCode();
-                var json = await response.Content.ReadAsStringAsync();
-                using var doc = JsonDocument.Parse(json);
-                var content = doc.RootElement
-                    .GetProperty("choices")[0]
-                    .GetProperty("message")
-                    .GetProperty("content")
-                    .GetString() ?? "";
-                if (string.IsNullOrWhiteSpace(content))
-                {
-                    throw new InvalidOperationException("接口没有返回内容");
-                }
+                var content = await AiClient.CompleteAsync(ep,
+                [
+                    AiMessage.System(instr),
+                    AiMessage.User(AiMessagePart.FromText(text)),
+                ]);
                 RunOnUi(() => NoteWindow.ReplaceWithAi(content));
             }
             catch (Exception ex)
             {
-                RunOnUi(() =>
-                {
-                    PInvoke.MessageBox(
-                        messageWindow,
-                        "AI 整理失败：" + ex.Message,
-                        "AI 整理",
-                        MESSAGEBOX_STYLE.MB_OK | MESSAGEBOX_STYLE.MB_ICONERROR);
-                });
+                RunOnUi(() => PInvoke.MessageBox(
+                    messageWindow,
+                    "AI 整理失败：" + ex.Message,
+                    "AI 整理",
+                    MESSAGEBOX_STYLE.MB_OK | MESSAGEBOX_STYLE.MB_ICONERROR));
             }
         });
     }
 
-    static unsafe void ShowHelp()
+    static void ShowHelp()
     {
-        const string text =
-            "浮图已启动：右下角托盘图标就是它，右键可打开菜单。\n\n" +
-            "浮图 · 三步上手\n\n" +
-            "开机自动启动：在托盘右键菜单里勾选「开机自动启动」。\n" +
-            "1. 截图：Ctrl+Shift+A 点窗口或拖动框选，Ctrl+Shift+3 截整屏。\n" +
-            "2. 标注：R 矩形 · O 椭圆 · A 箭头 · P 画笔 · T 文字 · F 填充 · V 放下工具。\n" +
-            "   选中可拖动，拖手柄缩放；文字再点一次可编辑；Delete 删除，Ctrl+Z 撤销；Enter 确认，Esc 放弃。\n" +
-            "3. 贴图：Ctrl+Shift+V 贴到屏幕；光标在输入框里会直接粘贴。拖动移动，Ctrl+滚轮缩放，Esc 关闭。\n\n" +
-            "录屏：Ctrl+Shift+R 选择窗口或区域。\n" +
-            "速记：Ctrl+Shift+N 打开画板。\n" +
-            "文件保存在「图片/浮图」「视频/浮图」「文稿/浮图」。";
+        var cap = HotkeyManager.DisplayOf(HotkeyAction.Capture);
+        var full = HotkeyManager.DisplayOf(HotkeyAction.CaptureScreen);
+        var pin = HotkeyManager.DisplayOf(HotkeyAction.Pin);
+        var rec = HotkeyManager.DisplayOf(HotkeyAction.Record);
+        var note = HotkeyManager.DisplayOf(HotkeyAction.QuickNote);
+        var trans = HotkeyManager.DisplayOf(HotkeyAction.TranslatePanel);
+        var collect = HotkeyManager.DisplayOf(HotkeyAction.CollectToNote);
+        var text =
+            $"浮图已启动（v{AppVersion}）：右下角托盘图标就是它，右键打开菜单。\n\n" +
+            $"1. 截图：{cap} 点窗口或拖动框选，{full} 截整屏。\n" +
+            "2. 标注与识别：R 矩形 · O 椭圆 · A 箭头 · P 画笔 · T 文字 · F 填充 · V 放下工具。\n" +
+            "   Ctrl+T（或工具栏「字」）识别文字并在图上框选复制；工具栏「译」内嵌翻译截图（右键可选目标语言）。\n" +
+            $"3. 贴图：{pin} 贴到屏幕（光标在输入框里直接粘贴）。拖动移动，Ctrl+滚轮缩放，右键可识别图中文字。\n" +
+            $"4. 翻译面板：{trans} 打开独立翻译窗口，支持粘贴即译、截图粘贴识别、对照与格式保留。\n" +
+            $"5. 录屏与速记：{rec} 录屏；{note} 速记；{collect} 划词记到速记。\n\n" +
+            "快捷键可在托盘「设置与帮助 → 快捷键设置…」中修改。";
         PInvoke.MessageBox(messageWindow, text, "浮图怎么用", MESSAGEBOX_STYLE.MB_OK | MESSAGEBOX_STYLE.MB_ICONINFORMATION);
     }
 
@@ -989,11 +1175,7 @@ static class Program
     {
         fixed (char* text = label)
         {
-            PInvoke.AppendMenu(
-                menu,
-                MENU_ITEM_FLAGS.MF_POPUP,
-                unchecked((nuint)(long)(IntPtr)submenu),
-                text);
+            PInvoke.AppendMenu(menu, MENU_ITEM_FLAGS.MF_POPUP, unchecked((nuint)(long)(IntPtr)submenu), text);
         }
     }
 
@@ -1040,15 +1222,8 @@ static class Program
 
     static unsafe void AddMenuItem(HMENU menu, MENU_ITEM_FLAGS flags, nuint id, string? label)
     {
-        if (label == null)
-        {
-            PInvoke.AppendMenu(menu, flags, id, default(PCWSTR));
-            return;
-        }
-        fixed (char* text = label)
-        {
-            PInvoke.AppendMenu(menu, flags, id, text);
-        }
+        if (label == null) { PInvoke.AppendMenu(menu, flags, id, default(PCWSTR)); return; }
+        fixed (char* text = label) PInvoke.AppendMenu(menu, flags, id, text);
     }
 }
 
@@ -1101,11 +1276,7 @@ sealed class PinWindow
         return style;
     }
 
-    public void SetOpacity(float value)
-    {
-        opacity = value;
-        Present();
-    }
+    public void SetOpacity(float value) { opacity = value; Present(); }
 
     public void SetPassThrough(bool value)
     {
@@ -1119,10 +1290,7 @@ sealed class PinWindow
         PInvoke.ShowWindow(Handle, hidden ? SHOW_WINDOW_CMD.SW_HIDE : SHOW_WINDOW_CMD.SW_SHOW);
     }
 
-    public void CloseFromMenu()
-    {
-        PInvoke.DestroyWindow(Handle);
-    }
+    public void CloseFromMenu() => PInvoke.DestroyWindow(Handle);
 
     public LRESULT HandleMessage(uint msg, WPARAM wParam, LPARAM lParam)
     {
@@ -1173,6 +1341,8 @@ sealed class PinWindow
     {
         var menu = PInvoke.CreatePopupMenu();
         AppendMenuItem(menu, 1, "复制图片");
+        AppendMenuItem(menu, 4, "识别图中文字并复制");
+        AppendMenuItem(menu, 5, "识别文字记到速记");
         AppendMenuItem(menu, 2, "保存为 PNG…");
         AppendMenuItem(menu, 0, null);
         AppendMenuItem(menu, 3, "关闭");
@@ -1183,6 +1353,10 @@ sealed class PinWindow
         if (cmd == 1)
         {
             Program.PutImageOnClipboard(source, suppressListener: true);
+        }
+        else if (cmd is 4 or 5)
+        {
+            OcrPinImage(toNote: cmd == 5);
         }
         else if (cmd == 2)
         {
@@ -1203,26 +1377,50 @@ sealed class PinWindow
         }
     }
 
+    void OcrPinImage(bool toNote)
+    {
+        var clone = CaptureItem.CloneBitmap(source);
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                var lines = await WinOcr.RecognizeAsync(clone);
+                var formatted = WinOcr.FormattedText(lines);
+                var text = formatted.Text.Trim();
+                Program.RunOnUi(() =>
+                {
+                    if (string.IsNullOrEmpty(text))
+                    {
+                        PInvoke.MessageBox(Program.MessageWindow, "没有在图中识别出文字。", Program.AppName, MESSAGEBOX_STYLE.MB_OK | MESSAGEBOX_STYLE.MB_ICONINFORMATION);
+                        return;
+                    }
+                    if (toNote)
+                    {
+                        NoteWindow.AppendLine(text);
+                        NoteWindow.ShowNote();
+                    }
+                    else
+                    {
+                        Program.WriteTextToClipboard(text, formatted.Html);
+                    }
+                });
+            }
+            finally
+            {
+                clone.Dispose();
+            }
+        });
+    }
+
     static unsafe void AppendMenuItem(HMENU menu, nuint id, string? label)
     {
-        if (label == null)
-        {
-            PInvoke.AppendMenu(menu, MENU_ITEM_FLAGS.MF_SEPARATOR, 0, default(PCWSTR));
-            return;
-        }
-        fixed (char* text = label)
-        {
-            PInvoke.AppendMenu(menu, MENU_ITEM_FLAGS.MF_STRING, id, text);
-        }
+        if (label == null) { PInvoke.AppendMenu(menu, MENU_ITEM_FLAGS.MF_SEPARATOR, 0, default(PCWSTR)); return; }
+        fixed (char* text = label) PInvoke.AppendMenu(menu, MENU_ITEM_FLAGS.MF_STRING, id, text);
     }
 
     void OnKey(int key)
     {
-        if (key == 0x1B)
-        {
-            PInvoke.DestroyWindow(Handle);
-            return;
-        }
+        if (key == 0x1B) { PInvoke.DestroyWindow(Handle); return; }
         var step = (PInvoke.GetAsyncKeyState(0x10) & 0x8000) != 0 ? 10 : 1;
         var dx = key == 0x25 ? -step : key == 0x27 ? step : 0;
         var dy = key == 0x26 ? -step : key == 0x28 ? step : 0;
@@ -1239,7 +1437,7 @@ sealed class PinWindow
         using (var g = Graphics.FromImage(frame))
         {
             g.Clear(Color.Transparent);
-            g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
+            g.InterpolationMode = InterpolationMode.HighQualityBicubic;
             g.DrawImage(source, 0, 0, width, height);
         }
         Layered.Show(Handle, frame, opacity);

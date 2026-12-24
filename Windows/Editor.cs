@@ -57,6 +57,7 @@ sealed class ScreenshotEditor
     const uint WmMouseMove = 0x0200;
     const uint WmLButtonDown = 0x0201;
     const uint WmLButtonUp = 0x0202;
+    const uint WmRButtonUp = 0x0205;
     const uint WmMButtonDown = 0x0207;
     const uint WmMButtonUp = 0x0208;
     const uint WmMouseWheel = 0x020A;
@@ -76,7 +77,7 @@ sealed class ScreenshotEditor
     const int VkOemMinus = 0xBD;
     const int VkSubtract = 0x6D;
 
-    const float BarWidth = 696;
+    const float BarWidth = 656;
     const float BarHeight = 38;
     const float BarGap = 6;
     const float BarBottom = 28;
@@ -93,6 +94,8 @@ sealed class ScreenshotEditor
         Color.White,
         Color.Black,
     };
+    static readonly int[] BarSwatchIndices = { 0, 2, 4 };
+    static readonly string[] PaletteNames = { "红色", "橙色", "黄色", "绿色", "蓝色", "紫色", "白色", "黑色" };
 
     static readonly string[] ToolIds = { "rectangle", "ellipse", "arrow", "pen", "text" };
     static readonly string[] ToolShortcuts = { "r", "o", "a", "p", "t" };
@@ -108,12 +111,13 @@ sealed class ScreenshotEditor
     readonly CaptureItem item;
     readonly bool fullScreen;
     readonly Bitmap source;
-    readonly int panelW;
-    readonly int panelH;
-    readonly RectangleF canvasRect;
-    readonly float barX;
-    readonly float barY;
+    int panelW;
+    int panelH;
+    RectangleF canvasRect;
+    float barX;
+    float barY;
     readonly HWND previousForeground;
+    readonly Rectangle anchorRect;
 
     int windowX;
     int windowY;
@@ -122,6 +126,24 @@ sealed class ScreenshotEditor
     PointF imageOrigin;
     readonly List<Annotation> annotations = new();
     readonly List<List<Annotation>> undoStack = new();
+
+    // OCR & inline translation state
+    bool ocrMode;
+    bool ocrLoading;
+    List<OcrLine> ocrLines = [];
+    readonly HashSet<int> ocrSelected = [];
+    bool ocrDragging;
+    PointF ocrDragStart;
+    PointF ocrDragCurrent;
+    CancellationTokenSource? ocrCts;
+
+    sealed record TranslationBubble(RectangleF Box, string Text);
+    sealed record PlacedBubble(RectangleF Rect, string Text);
+    bool translationRunning;
+    List<TranslationBubble> translationBubbles = [];
+    List<PlacedBubble> placedBubbles = [];
+    CancellationTokenSource? translationCts;
+    (int X, int Y, int W, int H, RectangleF Canvas, float BarX, float BarY, PointF Origin)? translationBaseLayout;
     Annotation? draft;
     AnnotationKind? tool;
     Color currentColor = Palette[0];
@@ -167,6 +189,7 @@ sealed class ScreenshotEditor
     {
         this.item = item;
         this.fullScreen = fullScreen;
+        this.anchorRect = anchor;
         source = item.Image;
         previousForeground = PInvoke.GetForegroundWindow();
         currentLineWidth = Math.Clamp(Program.Settings.EditorLineWidth, 1f, 24f);
@@ -276,6 +299,9 @@ sealed class ScreenshotEditor
             case WmLButtonUp:
                 OnLeftUp(ClientPoint(lParam));
                 return default;
+            case WmRButtonUp:
+                OnRightUp(ClientPoint(lParam));
+                return default;
             case WmMButtonDown:
                 CommitText();
                 panning = true;
@@ -304,6 +330,8 @@ sealed class ScreenshotEditor
                 CancelText();
                 return default;
             case WmDestroy:
+                ocrCts?.Cancel();
+                translationCts?.Cancel();
                 CancelText();
                 if (Current == this) Current = null;
                 if (Program.Editor == this) Program.Editor = null;
@@ -387,20 +415,83 @@ sealed class ScreenshotEditor
     void ZoomBy(float factor, PointF anchor)
     {
         CommitText();
+        if (translationBaseLayout.HasValue) CollapseCanvasForTranslations();
         float scale = Math.Max(0.0001f, displayScale);
         float next = Math.Clamp(scale * factor, baseScale * 0.2f, baseScale * 10f);
-        float ix = (anchor.X - imageOrigin.X) / scale;
-        float iy = (anchor.Y - imageOrigin.Y) / scale;
+        if (MathF.Abs(next - scale) < 0.0001f) return;
+
+        if (fullScreen)
+        {
+            float ix = (anchor.X - imageOrigin.X) / scale;
+            float iy = (anchor.Y - imageOrigin.Y) / scale;
+            displayScale = next;
+            imageOrigin = new PointF(anchor.X - ix * next, anchor.Y - iy * next);
+            ClampOrigin();
+            Render();
+            return;
+        }
+
+        var work = ScreenOf(new Point(windowX + panelW / 2, windowY + panelH / 2)).work;
+        float desiredImgW = MathF.Round(source.Width * next);
+        float desiredImgH = MathF.Round(source.Height * next);
+        float maxW = Math.Max(BarWidth, work.Width - 24f);
+        float maxH = Math.Max(160f, work.Height - BarHeight - BarGap - 24f);
+        float canvasW = Math.Clamp(desiredImgW, Math.Min(desiredImgW, maxW), maxW);
+        float canvasH = Math.Clamp(desiredImgH, Math.Min(desiredImgH, maxH), maxH);
+        int newPanelW = (int)MathF.Max(canvasW, BarWidth);
+        int newPanelH = (int)(canvasH + BarGap + BarHeight);
+        float newCanvasX = MathF.Round((newPanelW - canvasW) / 2f);
+
+        float oldCenterX = windowX + panelW / 2f;
+        float oldCenterY = windowY + canvasRect.Height / 2f;
+        int newWinX = Math.Clamp((int)MathF.Round(oldCenterX - newPanelW / 2f), work.X + 8, Math.Max(work.X + 8, work.Right - newPanelW - 8));
+        int newWinY = Math.Clamp((int)MathF.Round(oldCenterY - canvasH / 2f), work.Y + 8, Math.Max(work.Y + 8, work.Bottom - newPanelH - 8));
+
+        float ixImg = (anchor.X - imageOrigin.X) / scale;
+        float iyImg = (anchor.Y - imageOrigin.Y) / scale;
+
+        windowX = newWinX;
+        windowY = newWinY;
+        panelW = newPanelW;
+        panelH = newPanelH;
+        canvasRect = new RectangleF(newCanvasX, 0, canvasW, canvasH);
+        barX = (panelW - BarWidth) / 2f;
+        barY = canvasH + BarGap;
         displayScale = next;
-        imageOrigin = new PointF(anchor.X - ix * next, anchor.Y - iy * next);
-        ClampOrigin();
+
+        if (desiredImgW <= canvasW && desiredImgH <= canvasH)
+        {
+            CenterImage();
+        }
+        else
+        {
+            imageOrigin = new PointF(newCanvasX + canvasW / 2f - ixImg * next, canvasH / 2f - iyImg * next);
+            ClampOrigin();
+        }
+        PInvoke.SetWindowPos(Handle, HWND.Null, windowX, windowY, panelW, panelH, SET_WINDOW_POS_FLAGS.SWP_NOZORDER);
         Render();
     }
 
     void ResetZoom()
     {
         CommitText();
+        if (translationBaseLayout.HasValue) CollapseCanvasForTranslations();
         displayScale = baseScale;
+        if (!fullScreen)
+        {
+            var work = ScreenOf(new Point(windowX + panelW / 2, windowY + panelH / 2)).work;
+            float shownW = MathF.Round(source.Width * baseScale);
+            float shownH = MathF.Round(source.Height * baseScale);
+            panelW = (int)MathF.Max(shownW, BarWidth);
+            panelH = (int)(shownH + BarGap + BarHeight);
+            float canvasX = MathF.Round((panelW - shownW) / 2f);
+            canvasRect = new RectangleF(canvasX, 0, shownW, shownH);
+            barX = (panelW - BarWidth) / 2f;
+            barY = shownH + BarGap;
+            windowX = Math.Clamp(windowX, work.X + 8, Math.Max(work.X + 8, work.Right - panelW - 8));
+            windowY = Math.Clamp(windowY, work.Y + 8, Math.Max(work.Y + 8, work.Bottom - panelH - 8));
+            PInvoke.SetWindowPos(Handle, HWND.Null, windowX, windowY, panelW, panelH, SET_WINDOW_POS_FLAGS.SWP_NOZORDER);
+        }
         CenterImage();
         Render();
     }
@@ -500,6 +591,14 @@ sealed class ScreenshotEditor
                 DrawSelection(g, annotations[selectedIndex]);
             }
             g.Restore(state);
+            if (ocrMode)
+            {
+                DrawOcrOverlay(g);
+            }
+            if (translationBubbles.Count > 0)
+            {
+                DrawTranslationBubbles(g);
+            }
             DrawBar(g);
         }
         Layered.Show(Handle, bitmap, 1f);
@@ -733,7 +832,7 @@ sealed class ScreenshotEditor
 
         using (var sep = new Pen(Color.FromArgb(34, 0, 0, 0), 1))
         {
-            float[] seps = { 161, 342, 498 };
+            float[] seps = { 161, 256, 376 };
             foreach (var sx in seps)
                 g.DrawLine(sep, barX + sx, barY + 10, barX + sx, barY + BarHeight - 10);
         }
@@ -750,13 +849,14 @@ sealed class ScreenshotEditor
             DrawToolIcon(g, i, rect, active ? accent : dark);
         }
 
-        // swatches
-        for (int i = 0; i < Palette.Length; i++)
+        // 3 common swatches (red, yellow, blue)
+        for (int idx = 0; idx < BarSwatchIndices.Length; idx++)
         {
-            var c = Palette[i];
-            var rect = new RectangleF(barX + 170 + i * 18, barY + 11, 16, 16);
+            int paletteIdx = BarSwatchIndices[idx];
+            var c = Palette[paletteIdx];
+            var rect = new RectangleF(barX + 170 + idx * 18, barY + 11, 16, 16);
             bool selected = SameColor(c, currentColor);
-            if (hoverId == "swatch:" + i)
+            if (hoverId == "swatch:" + paletteIdx)
             {
                 using var hover = new SolidBrush(Color.FromArgb(18, 0, 0, 0));
                 g.FillEllipse(hover, rect.X - 3, rect.Y - 3, 22, 22);
@@ -774,8 +874,8 @@ sealed class ScreenshotEditor
             }
         }
 
-        // color well
-        var wellRect = new RectangleF(barX + 316, barY + 9, 22, 20);
+        // palette well (click for more colors + custom color)
+        var wellRect = new RectangleF(barX + 226, barY + 9, 22, 20);
         if (hoverId == "colorWell")
         {
             using var hover = new SolidBrush(Color.FromArgb(18, 0, 0, 0));
@@ -789,11 +889,11 @@ sealed class ScreenshotEditor
         }
 
         // width slider
-        var sliderRect = new RectangleF(barX + 351, barY + 9, 96, 20);
+        var sliderRect = new RectangleF(barX + 265, barY + 9, 72, 20);
         DrawSlider(g, sliderRect);
 
         // fill toggle
-        var fillRect = new RectangleF(barX + 453, barY + 5, 28, 28);
+        var fillRect = new RectangleF(barX + 343, barY + 5, 28, 28);
         DrawButtonBackground(g, fillRect, fillEnabled, hoverId == "fill");
         using (var pen = new Pen(fillEnabled ? accent : dark, 1.6f))
         {
@@ -808,15 +908,17 @@ sealed class ScreenshotEditor
 
         // right actions
         float right = barX + BarWidth - 10;
-        (string id, string glyph)[] actions =
+        (string id, string glyph, bool isText)[] actions =
         {
-            ("confirm", "\uE73E"),
-            ("close", "\uE711"),
-            ("save", "\uE74E"),
-            ("pin", "\uE718"),
-            ("copy", "\uE8C8"),
+            ("confirm", "\uE73E", false),
+            ("close", "\uE711", false),
+            ("save", "\uE74E", false),
+            ("pin", "\uE718", false),
+            ("copy", "\uE8C8", false),
+            ("translate", "译", true),
+            ("ocr", "字", true),
         };
-        foreach (var (id, glyph) in actions)
+        foreach (var (id, glyph, isText) in actions)
         {
             var rect = new RectangleF(right - 28, barY + 5, 28, 28);
             right -= 30;
@@ -825,6 +927,17 @@ sealed class ScreenshotEditor
                 using var brush = new SolidBrush(accent);
                 g.FillEllipse(brush, rect.X + 2, rect.Y + 2, 24, 24);
                 DrawGlyph(g, glyph, rect, Color.White, 14);
+            }
+            else if (id == "ocr")
+            {
+                DrawButtonBackground(g, rect, ocrMode || ocrLoading, hoverId == id);
+                DrawTextButtonGlyph(g, ocrLoading ? "…" : glyph, rect, (ocrMode || ocrLoading) ? accent : dark);
+            }
+            else if (id == "translate")
+            {
+                bool active = translationRunning || translationBubbles.Count > 0;
+                DrawButtonBackground(g, rect, active, hoverId == id);
+                DrawTextButtonGlyph(g, translationRunning ? "×" : glyph, rect, translationRunning ? Color.FromArgb(255, 59, 48) : (active ? accent : dark));
             }
             else
             {
@@ -837,6 +950,14 @@ sealed class ScreenshotEditor
         bool canUndo = undoStack.Count > 0;
         DrawButtonBackground(g, undoRect, false, canUndo && hoverId == "undo");
         DrawGlyph(g, "\uE7A7", undoRect, canUndo ? dark : Color.FromArgb(145, 145, 145), 14);
+    }
+
+    static void DrawTextButtonGlyph(Graphics g, string text, RectangleF rect, Color color)
+    {
+        using var font = UiFont(13.5f, FontStyle.Bold);
+        using var brush = new SolidBrush(color);
+        using var format = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
+        g.DrawString(text, font, brush, rect, format);
     }
 
     static bool SameColor(Color a, Color b)
@@ -943,13 +1064,16 @@ sealed class ScreenshotEditor
         var list = new List<BarHit>();
         for (int i = 0; i < ToolIds.Length; i++)
             list.Add(new BarHit("tool:" + ToolIds[i], barX + 10 + i * 30, barY + 3, 30, 32));
-        for (int i = 0; i < Palette.Length; i++)
-            list.Add(new BarHit("swatch:" + i, barX + 170 + i * 18 - 1, barY + 8, 20, 22));
-        list.Add(new BarHit("colorWell", barX + 314, barY + 7, 28, 24));
-        list.Add(new BarHit("slider", barX + 347, barY + 4, 104, 30));
-        list.Add(new BarHit("fill", barX + 451, barY + 3, 32, 32));
+        for (int idx = 0; idx < BarSwatchIndices.Length; idx++)
+        {
+            int paletteIdx = BarSwatchIndices[idx];
+            list.Add(new BarHit("swatch:" + paletteIdx, barX + 170 + idx * 18 - 1, barY + 8, 20, 22));
+        }
+        list.Add(new BarHit("colorWell", barX + 224, barY + 7, 28, 24));
+        list.Add(new BarHit("slider", barX + 261, barY + 4, 80, 30));
+        list.Add(new BarHit("fill", barX + 341, barY + 3, 32, 32));
         float right = barX + BarWidth - 10;
-        string[] actions = { "confirm", "close", "save", "pin", "copy" };
+        string[] actions = { "confirm", "close", "save", "pin", "copy", "translate", "ocr" };
         foreach (var action in actions)
         {
             list.Add(new BarHit(action, right - 28, barY + 3, 30, 32));
@@ -962,8 +1086,8 @@ sealed class ScreenshotEditor
 
     void UpdateSliderFromX(float clientX)
     {
-        float trackX = barX + 351 + 2;
-        float trackW = 96 - 4;
+        float trackX = barX + 265 + 2;
+        float trackW = 72 - 4;
         float fraction = Math.Clamp((clientX - trackX) / trackW, 0f, 1f);
         currentLineWidth = 1f + fraction * 23f;
     }
@@ -982,6 +1106,32 @@ sealed class ScreenshotEditor
                 return;
             }
             if (!fullScreen) StartWindowDrag();
+            return;
+        }
+
+        if (placedBubbles.Count > 0)
+        {
+            for (int i = placedBubbles.Count - 1; i >= 0; i--)
+            {
+                if (placedBubbles[i].Rect.Contains(point))
+                {
+                    Program.WriteTextToClipboard(placedBubbles[i].Text);
+                    return;
+                }
+            }
+        }
+
+        if (ocrMode)
+        {
+            if (!canvasRect.Contains(point))
+            {
+                if (!fullScreen) StartWindowDrag();
+                return;
+            }
+            PInvoke.SetCapture(Handle);
+            ocrDragging = true;
+            ocrDragStart = ocrDragCurrent = point;
+            Render();
             return;
         }
 
@@ -1054,10 +1204,26 @@ sealed class ScreenshotEditor
         Render();
     }
 
+    void OnRightUp(PointF point)
+    {
+        if (barY <= point.Y && point.Y <= barY + BarHeight && barX <= point.X && point.X <= barX + BarWidth)
+        {
+            foreach (var hit in BarHits())
+            {
+                if (hit.Rect.Contains(point) && hit.Id == "translate")
+                {
+                    ShowTranslationLanguageMenu();
+                    return;
+                }
+            }
+        }
+    }
+
     void HandleBarClick(string id, PointF point)
     {
         if (id.StartsWith("tool:", StringComparison.Ordinal))
         {
+            if (ocrMode) ExitOcrMode();
             var name = id[5..];
             int index = Array.IndexOf(ToolIds, name);
             if (index < 0) return;
@@ -1078,14 +1244,7 @@ sealed class ScreenshotEditor
         }
         if (id == "colorWell")
         {
-            var picked = PickColor(Handle, currentColor);
-            PInvoke.SetForegroundWindow(Handle);
-            PInvoke.SetFocus(Handle);
-            if (picked.HasValue)
-            {
-                currentColor = picked.Value;
-                Render();
-            }
+            ShowPaletteMenu();
             return;
         }
         if (id == "slider")
@@ -1109,6 +1268,8 @@ sealed class ScreenshotEditor
             Undo();
             return;
         }
+        if (id == "ocr") { ToggleOcrMode(); return; }
+        if (id == "translate") { ToggleInlineTranslation(); return; }
         if (id == "copy") { CopyImage(); return; }
         if (id == "pin") { PinImage(); return; }
         if (id == "save") { SaveImage(); return; }
@@ -1147,6 +1308,13 @@ sealed class ScreenshotEditor
             PInvoke.GetCursorPos(out var pc);
             imageOrigin = new PointF(panStartOrigin.X + pc.X - panStartCursor.X, panStartOrigin.Y + pc.Y - panStartCursor.Y);
             ClampOrigin();
+            Render();
+            return;
+        }
+        if (ocrDragging)
+        {
+            ocrDragCurrent = point;
+            UpdateOcrDragSelection();
             Render();
             return;
         }
@@ -1238,6 +1406,14 @@ sealed class ScreenshotEditor
     void OnLeftUp(PointF point)
     {
         PInvoke.ReleaseCapture();
+        if (ocrDragging)
+        {
+            ocrDragging = false;
+            ocrDragCurrent = point;
+            FinishOcrDrag(point);
+            Render();
+            return;
+        }
         if (draggingSlider)
         {
             draggingSlider = false;
@@ -1351,6 +1527,21 @@ sealed class ScreenshotEditor
         bool ctrl = (PInvoke.GetKeyState(VkControl) & 0x8000) != 0;
         if (key == VkEscape)
         {
+            if (translationRunning)
+            {
+                CancelInlineTranslation();
+                return;
+            }
+            if (translationBubbles.Count > 0)
+            {
+                ClearTranslationBubbles();
+                return;
+            }
+            if (ocrMode)
+            {
+                ExitOcrMode();
+                return;
+            }
             Close();
             return;
         }
@@ -1366,6 +1557,7 @@ sealed class ScreenshotEditor
                 case 'Z': Undo(); return;
                 case 'C': CopyImage(); return;
                 case 'S': SaveImage(); return;
+                case 'T': ToggleOcrMode(); return;
                 case VkOemPlus:
                 case VkAdd:
                     ZoomBy(1.25f, new PointF(canvasRect.X + canvasRect.Width / 2f, canvasRect.Y + canvasRect.Height / 2f));
@@ -2033,8 +2225,508 @@ sealed class ScreenshotEditor
 
     public void Close()
     {
+        ocrCts?.Cancel();
+        translationCts?.Cancel();
         CancelText();
         if (!Handle.IsNull)
             PInvoke.DestroyWindow(Handle);
+    }
+
+    // ---------- palette menu ----------
+
+    unsafe void ShowPaletteMenu()
+    {
+        var menu = PInvoke.CreatePopupMenu();
+        for (int i = 0; i < Palette.Length; i++)
+        {
+            var flags = MENU_ITEM_FLAGS.MF_STRING | (SameColor(Palette[i], currentColor) ? MENU_ITEM_FLAGS.MF_CHECKED : 0);
+            fixed (char* txt = PaletteNames[i])
+            {
+                PInvoke.AppendMenu(menu, flags, (nuint)(10 + i), txt);
+            }
+        }
+        PInvoke.AppendMenu(menu, MENU_ITEM_FLAGS.MF_SEPARATOR, 0, default(PCWSTR));
+        fixed (char* customTxt = "自定义颜色…")
+        {
+            PInvoke.AppendMenu(menu, MENU_ITEM_FLAGS.MF_STRING, 99, customTxt);
+        }
+
+        var pt = new Point(windowX + (int)(barX + 226), windowY + (int)(barY + BarHeight));
+        PInvoke.SetForegroundWindow(Handle);
+        int cmd = PInvoke.TrackPopupMenuEx(menu, 0x0100, pt.X, pt.Y, Handle, null);
+        PInvoke.DestroyMenu(menu);
+
+        if (cmd >= 10 && cmd < 10 + Palette.Length)
+        {
+            currentColor = Palette[cmd - 10];
+            Render();
+        }
+        else if (cmd == 99)
+        {
+            var picked = PickColor(Handle, currentColor);
+            PInvoke.SetForegroundWindow(Handle);
+            PInvoke.SetFocus(Handle);
+            if (picked.HasValue)
+            {
+                currentColor = picked.Value;
+                Render();
+            }
+        }
+    }
+
+    // ---------- OCR overlay & selection ----------
+
+    RectangleF OcrViewRect(OcrLine line)
+    {
+        float imgW = source.Width * displayScale;
+        float imgH = source.Height * displayScale;
+        return new RectangleF(
+            imageOrigin.X + line.Box.Left * imgW,
+            imageOrigin.Y + line.Box.Top * imgH,
+            line.Box.Width * imgW,
+            line.Box.Height * imgH);
+    }
+
+    void ToggleOcrMode()
+    {
+        if (ocrMode)
+        {
+            ExitOcrMode();
+            return;
+        }
+        if (ocrLines.Count > 0)
+        {
+            ocrMode = true;
+            ocrSelected.Clear();
+            tool = null;
+            selectedIndex = -1;
+            Render();
+            return;
+        }
+        if (ocrLoading) return;
+        ocrLoading = true;
+        Render();
+        ocrCts?.Cancel();
+        ocrCts = new CancellationTokenSource();
+        var ct = ocrCts.Token;
+        var clone = CaptureItem.CloneBitmap(source);
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                var lines = await WinOcr.RecognizeAsync(clone, ct);
+                Program.RunOnUi(() =>
+                {
+                    if (Current != this) return;
+                    ocrLoading = false;
+                    if (lines.Count == 0)
+                    {
+                        PInvoke.MessageBox(Handle, "没有在截图中识别出文字。", "识别文字", MESSAGEBOX_STYLE.MB_OK | MESSAGEBOX_STYLE.MB_ICONINFORMATION);
+                        Render();
+                        return;
+                    }
+                    ocrLines = lines;
+                    ocrSelected.Clear();
+                    ocrMode = true;
+                    tool = null;
+                    selectedIndex = -1;
+                    Render();
+                });
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            catch (Exception ex)
+            {
+                Program.RunOnUi(() =>
+                {
+                    if (Current != this) return;
+                    ocrLoading = false;
+                    Render();
+                    PInvoke.MessageBox(Handle, "识别失败：" + ex.Message, "识别文字", MESSAGEBOX_STYLE.MB_OK | MESSAGEBOX_STYLE.MB_ICONERROR);
+                });
+            }
+            finally
+            {
+                clone.Dispose();
+            }
+        });
+    }
+
+    void ExitOcrMode()
+    {
+        ocrMode = false;
+        ocrDragging = false;
+        ocrSelected.Clear();
+        Render();
+    }
+
+    void UpdateOcrDragSelection()
+    {
+        var sel = RectBetween(ocrDragStart, ocrDragCurrent);
+        ocrSelected.Clear();
+        for (int i = 0; i < ocrLines.Count; i++)
+        {
+            if (OcrViewRect(ocrLines[i]).IntersectsWith(sel))
+                ocrSelected.Add(i);
+        }
+    }
+
+    void FinishOcrDrag(PointF upPoint)
+    {
+        var sel = RectBetween(ocrDragStart, upPoint);
+        if (sel.Width < 5 && sel.Height < 5)
+        {
+            ocrSelected.Clear();
+            for (int i = ocrLines.Count - 1; i >= 0; i--)
+            {
+                var r = OcrViewRect(ocrLines[i]);
+                r.Inflate(3, 3);
+                if (r.Contains(upPoint))
+                {
+                    ocrSelected.Add(i);
+                    Program.WriteTextToClipboard(ocrLines[i].Text);
+                    return;
+                }
+            }
+            return;
+        }
+        UpdateOcrDragSelection();
+        if (ocrSelected.Count > 0)
+        {
+            var chosen = ocrSelected.OrderBy(i => i).Select(i => ocrLines[i]).ToList();
+            var formatted = WinOcr.FormattedText(chosen);
+            Program.WriteTextToClipboard(formatted.Text, formatted.Html);
+        }
+    }
+
+    void DrawOcrOverlay(Graphics g)
+    {
+        var state = g.Save();
+        g.SetClip(canvasRect);
+        for (int i = 0; i < ocrLines.Count; i++)
+        {
+            var r = OcrViewRect(ocrLines[i]);
+            bool sel = ocrSelected.Contains(i);
+            using var fill = new SolidBrush(Color.FromArgb(sel ? 76 : 36, 0, 122, 255));
+            using var stroke = new Pen(Color.FromArgb(sel ? 240 : 180, 0, 122, 255), sel ? 2f : 1f);
+            g.FillRectangle(fill, r);
+            g.DrawRectangle(stroke, r.X, r.Y, r.Width, r.Height);
+        }
+        if (ocrDragging)
+        {
+            var sel = RectBetween(ocrDragStart, ocrDragCurrent);
+            if (sel.Width >= 2 && sel.Height >= 2)
+            {
+                using var fill = new SolidBrush(Color.FromArgb(40, 0, 122, 255));
+                using var pen = new Pen(Color.FromArgb(0, 122, 255), 1.5f);
+                g.FillRectangle(fill, sel);
+                g.DrawRectangle(pen, sel.X, sel.Y, sel.Width, sel.Height);
+            }
+        }
+        g.Restore(state);
+    }
+
+    // ---------- inline translation & language menu ----------
+
+    unsafe void ShowTranslationLanguageMenu()
+    {
+        var menu = PInvoke.CreatePopupMenu();
+        string[] commonIds = { "zh-Hans", "zh-Hant", "en", "ja", "ko", "fr", "de", "es" };
+        var curId = TranslationLanguage.SavedTarget.Id;
+        for (int i = 0; i < commonIds.Length; i++)
+        {
+            var lang = TranslationLanguage.All.First(l => l.Id == commonIds[i]);
+            var flags = MENU_ITEM_FLAGS.MF_STRING | (lang.Id == curId ? MENU_ITEM_FLAGS.MF_CHECKED : 0);
+            fixed (char* txt = lang.Title)
+            {
+                PInvoke.AppendMenu(menu, flags, (nuint)(100 + i), txt);
+            }
+        }
+
+        var moreMenu = PInvoke.CreatePopupMenu();
+        var others = TranslationLanguage.All.Where(l => !commonIds.Contains(l.Id)).ToArray();
+        for (int i = 0; i < others.Length; i++)
+        {
+            var flags = MENU_ITEM_FLAGS.MF_STRING | (others[i].Id == curId ? MENU_ITEM_FLAGS.MF_CHECKED : 0);
+            fixed (char* txt = others[i].Title)
+            {
+                PInvoke.AppendMenu(moreMenu, flags, (nuint)(200 + i), txt);
+            }
+        }
+        fixed (char* moreTxt = "更多语言")
+        {
+            PInvoke.AppendMenu(menu, MENU_ITEM_FLAGS.MF_POPUP, unchecked((nuint)(long)(IntPtr)moreMenu), moreTxt);
+        }
+        PInvoke.AppendMenu(menu, MENU_ITEM_FLAGS.MF_SEPARATOR, 0, default(PCWSTR));
+        fixed (char* openTxt = "打开翻译面板…")
+        {
+            PInvoke.AppendMenu(menu, MENU_ITEM_FLAGS.MF_STRING, 999, openTxt);
+        }
+
+        float tx = barX + BarWidth - 10 - 30 * 6 - 28;
+        var pt = new Point(windowX + (int)tx, windowY + (int)(barY + BarHeight));
+        PInvoke.SetForegroundWindow(Handle);
+        int cmd = PInvoke.TrackPopupMenuEx(menu, 0x0100, pt.X, pt.Y, Handle, null);
+        PInvoke.DestroyMenu(menu);
+
+        if (cmd >= 100 && cmd < 100 + commonIds.Length)
+        {
+            TranslationLanguage.SavedTarget = TranslationLanguage.All.First(l => l.Id == commonIds[cmd - 100]);
+            TranslationPanelWindow.SyncTargetLanguage();
+        }
+        else if (cmd >= 200 && cmd < 200 + others.Length)
+        {
+            TranslationLanguage.SavedTarget = others[cmd - 200];
+            TranslationPanelWindow.SyncTargetLanguage();
+        }
+        else if (cmd == 999)
+        {
+            TranslationPanelWindow.Show();
+        }
+    }
+
+    void ToggleInlineTranslation()
+    {
+        if (translationRunning)
+        {
+            CancelInlineTranslation();
+            return;
+        }
+        if (translationBubbles.Count > 0)
+        {
+            ClearTranslationBubbles();
+            return;
+        }
+        if (!AiClient.IsConfigured())
+        {
+            var res = PInvoke.MessageBox(
+                Handle,
+                "翻译需要先在「AI 接口与整理设置…」填写兼容 OpenAI 的接口地址和模型。",
+                "需要配置 AI 接口",
+                MESSAGEBOX_STYLE.MB_OKCANCEL | MESSAGEBOX_STYLE.MB_ICONINFORMATION);
+            if (res == MESSAGEBOX_RESULT.IDOK) AiSettingsWindow.Open();
+            return;
+        }
+
+        translationRunning = true;
+        Render();
+        translationCts?.Cancel();
+        translationCts = new CancellationTokenSource();
+        var ct = translationCts.Token;
+        var target = TranslationLanguage.SavedTarget;
+        var endpoint = AiClient.CurrentEndpoint();
+        var chosenLines = ocrMode && ocrSelected.Count > 0
+            ? ocrSelected.OrderBy(i => i).Select(i => ocrLines[i]).ToList()
+            : null;
+        var clone = CaptureItem.CloneBitmap(source);
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                var lines = chosenLines ?? (ocrLines.Count > 0 ? ocrLines : await WinOcr.RecognizeAsync(clone, ct));
+                ct.ThrowIfCancellationRequested();
+                if (lines.Count == 0)
+                {
+                    Program.RunOnUi(() =>
+                    {
+                        if (Current != this) return;
+                        translationRunning = false;
+                        Render();
+                        PInvoke.MessageBox(Handle, "没有在截图中识别出可翻译的文字。", "翻译", MESSAGEBOX_STYLE.MB_OK | MESSAGEBOX_STYLE.MB_ICONINFORMATION);
+                    });
+                    return;
+                }
+                if (ocrLines.Count == 0)
+                {
+                    Program.RunOnUi(() => { if (Current == this) ocrLines = lines; });
+                }
+                var blocks = WinOcr.TextBlocks(lines);
+                var results = new List<TranslationBubble>();
+                foreach (var block in blocks)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    var translated = await AiClient.CompleteAsync(endpoint,
+                    [
+                        AiMessage.System($"你是专业翻译助手。请把用户提供的文本翻译成{target.Prompt}。只输出译文本身，不要加任何解释或前缀。"),
+                        AiMessage.User(AiMessagePart.FromText(block.Text)),
+                    ], ct);
+                    results.Add(new TranslationBubble(block.Box, translated.Trim()));
+                    var snapshot = new List<TranslationBubble>(results);
+                    Program.RunOnUi(() =>
+                    {
+                        if (Current != this || !translationRunning || ct.IsCancellationRequested) return;
+                        translationBubbles = snapshot;
+                        LayoutTranslationBubbles();
+                        Render();
+                    });
+                }
+                Program.RunOnUi(() =>
+                {
+                    if (Current != this || ct.IsCancellationRequested) return;
+                    translationRunning = false;
+                    Render();
+                });
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            catch (Exception ex)
+            {
+                Program.RunOnUi(() =>
+                {
+                    if (Current != this || ct.IsCancellationRequested) return;
+                    translationRunning = false;
+                    Render();
+                    PInvoke.MessageBox(Handle, "翻译失败：" + ex.Message, "翻译", MESSAGEBOX_STYLE.MB_OK | MESSAGEBOX_STYLE.MB_ICONERROR);
+                });
+            }
+            finally
+            {
+                clone.Dispose();
+            }
+        });
+    }
+
+    void CancelInlineTranslation()
+    {
+        translationCts?.Cancel();
+        translationCts = null;
+        translationRunning = false;
+        ClearTranslationBubbles();
+    }
+
+    void ClearTranslationBubbles()
+    {
+        translationBubbles.Clear();
+        placedBubbles.Clear();
+        CollapseCanvasForTranslations();
+        Render();
+    }
+
+    void CollapseCanvasForTranslations()
+    {
+        if (!translationBaseLayout.HasValue) return;
+        var b = translationBaseLayout.Value;
+        translationBaseLayout = null;
+        windowX = b.X;
+        windowY = b.Y;
+        panelW = b.W;
+        panelH = b.H;
+        canvasRect = b.Canvas;
+        barX = b.BarX;
+        barY = b.BarY;
+        imageOrigin = b.Origin;
+        PInvoke.SetWindowPos(Handle, HWND.Null, windowX, windowY, panelW, panelH, SET_WINDOW_POS_FLAGS.SWP_NOZORDER);
+    }
+
+    void LayoutTranslationBubbles()
+    {
+        placedBubbles.Clear();
+        if (translationBubbles.Count == 0) return;
+
+        if (!fullScreen && !translationBaseLayout.HasValue)
+        {
+            translationBaseLayout = (windowX, windowY, panelW, panelH, canvasRect, barX, barY, imageOrigin);
+        }
+
+        float imgW = source.Width * displayScale;
+        float imgH = source.Height * displayScale;
+
+        using var tmpBmp = new Bitmap(1, 1);
+        using var mg = Graphics.FromImage(tmpBmp);
+        using var font = UiFont(12.5f);
+
+        float needTop = 0, needLeft = 0, needRight = 0;
+        var desiredRects = new List<(RectangleF Rect, string Text)>();
+        foreach (var b in translationBubbles)
+        {
+            var srcRect = new RectangleF(
+                imageOrigin.X + b.Box.Left * imgW,
+                imageOrigin.Y + b.Box.Top * imgH,
+                b.Box.Width * imgW,
+                b.Box.Height * imgH);
+            float maxW = Math.Clamp(Math.Max(srcRect.Width + 24, 180), 180, 420);
+            var measured = mg.MeasureString(b.Text, font, (int)maxW - 14);
+            float bw = Math.Max(srcRect.Width, measured.Width + 16);
+            float bh = measured.Height + 10;
+
+            float x = srcRect.Left;
+            float y = srcRect.Bottom + 4;
+            if (y + bh > imageOrigin.Y + imgH && srcRect.Top - 4 - bh >= 8)
+            {
+                y = srcRect.Top - 4 - bh;
+            }
+            else if (y + bh > imageOrigin.Y + imgH)
+            {
+                y = Math.Max(8, srcRect.Top - 4 - bh);
+            }
+            if (!fullScreen)
+            {
+                if (y < 8) needTop = Math.Max(needTop, 8 - y);
+                if (x < 8) needLeft = Math.Max(needLeft, 8 - x);
+                if (x + bw > panelW - 8) needRight = Math.Max(needRight, (x + bw) - (panelW - 8));
+            }
+            desiredRects.Add((new RectangleF(x, y, bw, bh), b.Text));
+        }
+
+        if (!fullScreen && translationBaseLayout.HasValue && (needTop > 0 || needLeft > 0 || needRight > 0))
+        {
+            var baseLayout = translationBaseLayout.Value;
+            var work = ScreenOf(new Point(baseLayout.X + baseLayout.W / 2, baseLayout.Y + baseLayout.H / 2)).work;
+            float expandLeft = Math.Min(needLeft, Math.Max(0, baseLayout.X - (work.X + 8)));
+            float expandRight = Math.Min(needRight, Math.Max(0, (work.Right - 8) - (baseLayout.X + baseLayout.W)));
+            float expandTop = Math.Min(needTop, Math.Max(0, baseLayout.Y - (work.Y + 8)));
+
+            windowX = (int)(baseLayout.X - expandLeft);
+            windowY = (int)(baseLayout.Y - expandTop);
+            panelW = (int)(baseLayout.W + expandLeft + expandRight);
+            panelH = (int)(baseLayout.H + expandTop);
+            canvasRect = new RectangleF(baseLayout.Canvas.X + expandLeft, baseLayout.Canvas.Y + expandTop, baseLayout.Canvas.Width, baseLayout.Canvas.Height);
+            imageOrigin = new PointF(baseLayout.Origin.X + expandLeft, baseLayout.Origin.Y + expandTop);
+            barX = baseLayout.BarX + expandLeft;
+            barY = baseLayout.BarY + expandTop;
+            PInvoke.SetWindowPos(Handle, HWND.Null, windowX, windowY, panelW, panelH, SET_WINDOW_POS_FLAGS.SWP_NOZORDER);
+
+            placedBubbles.Clear();
+            foreach (var (r, txt) in desiredRects)
+            {
+                var shifted = new RectangleF(
+                    Math.Clamp(r.X + expandLeft, 6, Math.Max(6, panelW - r.Width - 6)),
+                    Math.Clamp(r.Y + expandTop, 6, Math.Max(6, barY - r.Height - 4)),
+                    r.Width,
+                    r.Height);
+                placedBubbles.Add(new PlacedBubble(shifted, txt));
+            }
+            return;
+        }
+
+        foreach (var (r, txt) in desiredRects)
+        {
+            var clamped = new RectangleF(
+                Math.Clamp(r.X, 6, Math.Max(6, panelW - r.Width - 6)),
+                Math.Clamp(r.Y, 6, Math.Max(6, barY - r.Height - 4)),
+                r.Width,
+                r.Height);
+            placedBubbles.Add(new PlacedBubble(clamped, txt));
+        }
+    }
+
+    void DrawTranslationBubbles(Graphics g)
+    {
+        if (placedBubbles.Count == 0 && translationBubbles.Count > 0) LayoutTranslationBubbles();
+        using var font = UiFont(12.5f);
+        using var textBrush = new SolidBrush(Color.FromArgb(30, 30, 32));
+        using var bgBrush = new SolidBrush(Color.FromArgb(245, 255, 255, 255));
+        using var borderPen = new Pen(Color.FromArgb(165, 0, 122, 255), 1f);
+        foreach (var p in placedBubbles)
+        {
+            using var path = RoundRect(p.Rect, 6);
+            g.FillPath(bgBrush, path);
+            g.DrawPath(borderPen, path);
+            var textRect = new RectangleF(p.Rect.X + 7, p.Rect.Y + 5, Math.Max(10, p.Rect.Width - 14), Math.Max(10, p.Rect.Height - 10));
+            g.DrawString(p.Text, font, textBrush, textRect);
+        }
     }
 }

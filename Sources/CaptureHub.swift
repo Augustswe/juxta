@@ -326,6 +326,7 @@ final class CaptureHub {
         relaunching = true
         let configuration = NSWorkspace.OpenConfiguration()
         configuration.createsNewApplicationInstance = true
+        configuration.arguments = ["--relaunch"]
         NSWorkspace.shared.openApplication(at: Bundle.main.bundleURL, configuration: configuration) { [weak self] _, error in
             DispatchQueue.main.async {
                 if error == nil {

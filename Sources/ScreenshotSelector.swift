@@ -51,10 +51,12 @@ final class ScreenshotSelector: NSObject {
 
     private func prepare(completion: @escaping @MainActor (Result?) -> Void) {
         self.completion = completion
+        let shots = Self.captureScreenShots()
+        show(targets: [], shots: shots)
         Task { @MainActor [weak self] in
             guard let self else { return }
             let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-            guard ScreenshotSelector.active === self else { return }
+            guard ScreenshotSelector.active === self, self.completion != nil, let view = self.panel?.contentView as? ScreenshotPickerView else { return }
             let candidates = content.map { ScreenRecorder.windowCandidates(in: $0) } ?? []
             var targets: [ScreenshotTarget] = []
             for candidate in candidates {
@@ -77,20 +79,23 @@ final class ScreenshotSelector: NSObject {
                     regionTitle: nil
                 ))
             }
-            guard ScreenshotSelector.active === self else { return }
-            var shots: [ScreenshotScreenShot] = []
-            for screen in NSScreen.screens {
-                guard let displayID = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID,
-                      let image = CGDisplayCreateImage(displayID) else { continue }
-                shots.append(ScreenshotScreenShot(
-                    frame: ScreenGeometry.cgRect(fromAppKit: screen.frame),
-                    scale: max(1, screen.backingScaleFactor),
-                    image: image
-                ))
-            }
-            guard ScreenshotSelector.active === self, self.completion != nil, self.panel == nil else { return }
-            self.show(targets: targets, shots: shots)
+            guard ScreenshotSelector.active === self, self.completion != nil else { return }
+            view.updateTargets(targets)
         }
+    }
+
+    private static func captureScreenShots() -> [ScreenshotScreenShot] {
+        var shots: [ScreenshotScreenShot] = []
+        for screen in NSScreen.screens {
+            guard let displayID = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID,
+                  let image = CGDisplayCreateImage(displayID) else { continue }
+            shots.append(ScreenshotScreenShot(
+                frame: ScreenGeometry.cgRect(fromAppKit: screen.frame),
+                scale: max(1, screen.backingScaleFactor),
+                image: image
+            ))
+        }
+        return shots
     }
 
     private func show(targets: [ScreenshotTarget], shots: [ScreenshotScreenShot]) {
@@ -104,6 +109,7 @@ final class ScreenshotSelector: NSObject {
             defer: false
         )
         panel.level = .screenSaver
+        panel.animationBehavior = .none
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = false
@@ -112,6 +118,7 @@ final class ScreenshotSelector: NSObject {
         panel.hidesOnDeactivate = false
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
         panel.isReleasedWhenClosed = false
+        panel.setFrame(frame, display: false)
 
         let view = ScreenshotPickerView(
             frame: NSRect(origin: .zero, size: frame.size),
@@ -132,10 +139,12 @@ final class ScreenshotSelector: NSObject {
             return event
         }
 
+        view.refreshHover()
+        panel.orderFrontRegardless()
+        panel.displayIfNeeded()
         activateApp()
         panel.makeKeyAndOrderFront(nil)
         panel.makeFirstResponder(view)
-        view.refreshHover()
     }
 
     private func finish(_ result: Result?) {
@@ -297,7 +306,7 @@ private final class ScreenshotPickerView: NSView {
     var onPick: ((ScreenshotSelector.Result) -> Void)?
     var onCancel: (() -> Void)?
 
-    private let targets: [ScreenshotTarget]
+    private var targets: [ScreenshotTarget]
     private let contentOrigin: CGPoint
     private let shots: [ScreenshotScreenShot]
     private var hovered: ScreenshotTarget?
@@ -312,6 +321,13 @@ private final class ScreenshotPickerView: NSView {
         self.contentOrigin = contentOrigin
         self.shots = shots
         super.init(frame: frame)
+    }
+
+    func updateTargets(_ targets: [ScreenshotTarget]) {
+        self.targets = targets
+        if !dragging {
+            refreshHover()
+        }
     }
 
     required init?(coder: NSCoder) {
@@ -412,16 +428,15 @@ private final class ScreenshotPickerView: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         guard let context = NSGraphicsContext.current?.cgContext else { return }
-        context.setFillColor(NSColor.black.withAlphaComponent(0.18).cgColor)
-        context.fill(bounds)
+        drawFrozenScreens(in: context)
 
         if dragging, let rect = dragRect {
             let selection = rect.intersection(bounds)
-            guard selection.width > 1, selection.height > 1 else { return }
-            context.saveGState()
-            context.setBlendMode(.clear)
-            context.fill(selection)
-            context.restoreGState()
+            guard selection.width > 1, selection.height > 1 else {
+                fillScrim(in: context, excluding: nil)
+                return
+            }
+            fillScrim(in: context, excluding: selection)
             context.setStrokeColor(NSColor.white.cgColor)
             context.setLineWidth(1.5)
             context.stroke(selection.insetBy(dx: 0.75, dy: 0.75))
@@ -448,20 +463,47 @@ private final class ScreenshotPickerView: NSView {
         }
 
         if let hovered {
-            let rect = viewRect(for: highlightFrame(for: hovered))
+            let rect = viewRect(for: highlightFrame(for: hovered)).intersection(bounds)
             if !rect.isEmpty {
-                context.saveGState()
-                context.setBlendMode(.clear)
-                context.fill(rect)
-                context.restoreGState()
+                fillScrim(in: context, excluding: rect)
                 context.setFillColor(NSColor.controlAccentColor.withAlphaComponent(0.16).cgColor)
                 context.fill(rect)
                 context.setStrokeColor(NSColor.controlAccentColor.cgColor)
                 context.setLineWidth(3)
                 context.stroke(rect.insetBy(dx: 1.5, dy: 1.5))
+            } else {
+                fillScrim(in: context, excluding: nil)
             }
+        } else {
+            fillScrim(in: context, excluding: nil)
         }
         drawHint(in: context)
+    }
+
+    private func drawFrozenScreens(in context: CGContext) {
+        for shot in shots {
+            let rect = viewRect(for: shot.frame)
+            guard !rect.isEmpty else { continue }
+            context.saveGState()
+            context.translateBy(x: rect.minX, y: rect.maxY)
+            context.scaleBy(x: 1, y: -1)
+            context.interpolationQuality = .high
+            context.draw(shot.image, in: CGRect(x: 0, y: 0, width: rect.width, height: rect.height))
+            context.restoreGState()
+        }
+    }
+
+    private func fillScrim(in context: CGContext, excluding cutout: CGRect?) {
+        context.saveGState()
+        if let cutout = cutout?.intersection(bounds), !cutout.isEmpty {
+            context.beginPath()
+            context.addRect(bounds)
+            context.addRect(cutout)
+            context.clip(using: .evenOdd)
+        }
+        context.setFillColor(NSColor.black.withAlphaComponent(0.18).cgColor)
+        context.fill(bounds)
+        context.restoreGState()
     }
 
     private func drawHint(in context: CGContext) {

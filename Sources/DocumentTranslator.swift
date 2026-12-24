@@ -33,7 +33,8 @@ enum DocumentTranslator {
         target: TranslationLanguage,
         format: TranslationFormat,
         endpoint: AIEndpoint,
-        onProgress: @escaping (Int, Int) -> Void
+        onProgress: @escaping (Int, Int) -> Void,
+        onPartial: ((String) -> Void)? = nil
     ) async throws -> String {
         guard !text.isEmpty else { return text }
         let prepared = prepare(text, format: format)
@@ -46,6 +47,9 @@ enum DocumentTranslator {
             try Task.checkCancellation()
             if !chunk.translatable {
                 translated[index] = chunk.text
+                if let onPartial {
+                    onPartial(renderPrefix(prepared: prepared, translated: translated, through: index, currentText: nil))
+                }
                 continue
             }
             current += 1
@@ -57,25 +61,69 @@ enum DocumentTranslator {
                 chunkIndex: current,
                 chunkCount: total
             )
-            let reply = try await AIClient.complete(
-                endpoint: endpoint,
-                messages: [
-                    .system(prompt),
-                    .user([.text(chunk.text)]),
-                ]
-            )
-            try Task.checkCancellation()
+            let messages: [AIMessage] = [
+                .system(prompt),
+                .user([.text(chunk.text)]),
+            ]
             let leading = String(chunk.text.prefix { $0.isWhitespace && $0 != "\n" && $0 != "\r" })
             let trailing = String(chunk.text.reversed().prefix { $0.isWhitespace && $0 != "\n" && $0 != "\r" }.reversed())
-            let core = reply.trimmingCharacters(in: .whitespacesAndNewlines)
+            var streamed = ""
+            var gotChunk = false
+            do {
+                for try await delta in AIClient.stream(endpoint: endpoint, messages: messages) {
+                    try Task.checkCancellation()
+                    streamed += delta
+                    gotChunk = true
+                    if let onPartial {
+                        let partialCore = streamed.trimmingCharacters(in: .newlines)
+                        onPartial(renderPrefix(
+                            prepared: prepared,
+                            translated: translated,
+                            through: index,
+                            currentText: leading + partialCore
+                        ))
+                    }
+                }
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                if gotChunk { throw error }
+                streamed = try await AIClient.complete(endpoint: endpoint, messages: messages)
+            }
+            try Task.checkCancellation()
+            let core = streamed.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !core.isEmpty else { throw AIError.emptyReply }
             translated[index] = leading + core + trailing
+            if let onPartial {
+                onPartial(renderPrefix(prepared: prepared, translated: translated, through: index, currentText: nil))
+            }
         }
 
         var output = prepared.leading
         for (index, chunk) in prepared.chunks.enumerated() {
             output += translated[index] ?? chunk.text
             output += chunk.separatorAfter
+        }
+        return output
+    }
+
+    private static func renderPrefix(
+        prepared: PreparedDocument,
+        translated: [Int: String],
+        through limitIndex: Int,
+        currentText: String?
+    ) -> String {
+        var output = prepared.leading
+        for index in 0...limitIndex {
+            let chunk = prepared.chunks[index]
+            if index == limitIndex, let currentText {
+                output += currentText
+                continue
+            }
+            output += translated[index] ?? chunk.text
+            if index < limitIndex {
+                output += chunk.separatorAfter
+            }
         }
         return output
     }

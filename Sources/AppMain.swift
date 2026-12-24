@@ -16,12 +16,63 @@ enum AppEntry {
         }
 
         MainActor.assumeIsolated {
+            SingleInstanceGuard.acquireOrExit(isRelaunch: CommandLine.arguments.contains("--relaunch"))
             let delegate = AppDelegate()
             let app = NSApplication.shared
             app.delegate = delegate
             _ = Unmanaged.passRetained(delegate)
             app.run()
         }
+    }
+}
+
+private enum SingleInstanceGuard {
+    private static var lockFD: Int32 = -1
+
+    static func acquireOrExit(isRelaunch: Bool) {
+        let deadline = Date().addingTimeInterval(isRelaunch ? 3.0 : 0)
+        while true {
+            if otherRunningInstances().isEmpty, tryLock() {
+                return
+            }
+            if Date() < deadline {
+                Thread.sleep(forTimeInterval: 0.05)
+                continue
+            }
+            if !isRelaunch, let existing = otherRunningInstances().first {
+                if #available(macOS 14.0, *) {
+                    existing.activate()
+                } else {
+                    existing.activate(options: [.activateIgnoringOtherApps])
+                }
+            }
+            exit(0)
+        }
+    }
+
+    private static func otherRunningInstances() -> [NSRunningApplication] {
+        guard let bundleID = Bundle.main.bundleIdentifier, !bundleID.isEmpty else { return [] }
+        let currentPID = ProcessInfo.processInfo.processIdentifier
+        return NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).filter {
+            $0.processIdentifier != currentPID && !$0.isTerminated
+        }
+    }
+
+    private static func tryLock() -> Bool {
+        if lockFD >= 0 { return true }
+        let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support", isDirectory: true)
+        let dir = support.appendingPathComponent(AppInfo.name, isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let lockURL = dir.appendingPathComponent("instance.lock")
+        let fd = open(lockURL.path, O_CREAT | O_RDWR, 0o600)
+        guard fd >= 0 else { return true }
+        if flock(fd, LOCK_EX | LOCK_NB) == 0 {
+            lockFD = fd
+            return true
+        }
+        close(fd)
+        return false
     }
 }
 
@@ -248,12 +299,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func rebuildMenu() {
         menu.removeAllItems()
-        add(labeled("贴上最近的图片", .pin), action: #selector(pinLatest))
         add(labeled("截图", .capture), action: #selector(capture))
         add(labeled("截取整个屏幕", .captureScreen), action: #selector(captureScreen))
+        add(labeled("贴上最近的图片", .pin), action: #selector(pinLatest))
         let recordTitle = ScreenRecorder.shared.isRecording ? "停止录制屏幕" : "开始录制…"
         add(labeled(recordTitle, .record), action: #selector(toggleRecording))
-        add("从文件贴上…", action: #selector(openFiles))
 
         let recent = NSMenu()
         if CaptureHub.shared.history.isEmpty {
@@ -270,57 +320,75 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 recent.addItem(entry)
             }
             recent.addItem(.separator())
-            let clear = NSMenuItem(title: "清空列表", action: #selector(clearHistory), keyEquivalent: "")
-            clear.target = self
-            recent.addItem(clear)
+            recent.addItem(makeItem("清空列表", action: #selector(clearHistory)))
         }
+        recent.addItem(.separator())
+        recent.addItem(makeItem("从文件贴上…", action: #selector(openFiles)))
         let recentItem = NSMenuItem(title: "最近的图片", action: nil, keyEquivalent: "")
         recentItem.submenu = recent
         menu.addItem(recentItem)
 
         menu.addItem(.separator())
-        add(labeled(NoteCenter.shared.isWindowVisible ? "隐藏速记" : "打开速记", .quickNote), action: #selector(toggleNote))
-        add(labeled("复制选中内容记到速记", .collectToNote), action: #selector(collectToNote))
         add(labeled("翻译面板", .translatePanel), action: #selector(toggleTranslationPanel))
-        let collect = add("复制即记：别的应用里复制的内容都记到速记", action: #selector(toggleAutoCollect))
-        collect.state = NoteCenter.shared.autoCollect ? .on : .off
-        add("AI 整理设置…", action: #selector(showAISettings))
+        add(labeled(NoteCenter.shared.isWindowVisible ? "隐藏速记" : "打开速记", .quickNote), action: #selector(toggleNote))
 
-        menu.addItem(.separator())
-        let clipboard = add("剪贴板一有新图片就自动贴上", action: #selector(toggleAutoClipboard))
-        clipboard.state = CaptureHub.shared.autoPinClipboard ? .on : .off
-        let shots = add("系统新截图自动贴上", action: #selector(toggleAutoShots))
-        shots.state = CaptureHub.shared.autoPinScreenshots ? .on : .off
-        let launchAtLogin = add("开机自动启动", action: #selector(toggleLaunchAtLogin))
-        launchAtLogin.state = SMAppService.mainApp.status == .enabled ? .on : .off
+        if !PinManager.shared.pins.isEmpty {
+            menu.addItem(.separator())
+            let hideName = PinManager.shared.allHidden ? "显示所有贴图" : "暂时隐藏所有贴图"
+            add(labeled(hideName, .toggleHidden), action: #selector(toggleHidden))
+            add("关闭所有贴图", action: #selector(closeAll))
+        }
 
-        menu.addItem(.separator())
-        let hideName = PinManager.shared.allHidden ? "显示所有贴图" : "暂时隐藏所有贴图"
-        let hideTitle = labeled(hideName, .toggleHidden)
-        let hide = add(hideTitle, action: #selector(toggleHidden))
-        hide.isEnabled = !PinManager.shared.pins.isEmpty
-        let close = add("关闭所有贴图", action: #selector(closeAll))
-        close.isEnabled = !PinManager.shared.pins.isEmpty
         menu.addItem(.separator())
         if HotkeyCenter.shared.failed {
-            let warning = NSMenuItem(title: "有快捷键没能注册，请改用这里的菜单", action: nil, keyEquivalent: "")
+            let warning = NSMenuItem(title: "有快捷键未注册，请到设置中修改", action: nil, keyEquivalent: "")
             warning.isEnabled = false
             menu.addItem(warning)
         }
-        add("快捷键设置…", action: #selector(showHotkeySettings))
-        add("辅助功能权限…", action: #selector(openAccessibilitySettings))
-        add("怎么使用", action: #selector(showHelpFromMenu))
-        let updateTitle = UpdateChecker.shared.availableUpdate.map { "发现新版本 v\($0.version)…" } ?? "检查更新…"
-        add(updateTitle, action: #selector(checkUpdates))
+        if let update = UpdateChecker.shared.availableUpdate {
+            add("发现新版本 v\(update.version)…", action: #selector(checkUpdates))
+        }
+
+        let settings = NSMenu()
+        settings.addItem(makeItem("AI 接口与整理设置…", action: #selector(showAISettings)))
+        settings.addItem(makeItem("快捷键设置…", action: #selector(showHotkeySettings)))
+        settings.addItem(.separator())
+        let clipboard = makeItem("剪贴板新图自动贴上", action: #selector(toggleAutoClipboard))
+        clipboard.state = CaptureHub.shared.autoPinClipboard ? .on : .off
+        settings.addItem(clipboard)
+        let shots = makeItem("系统新截图自动贴上", action: #selector(toggleAutoShots))
+        shots.state = CaptureHub.shared.autoPinScreenshots ? .on : .off
+        settings.addItem(shots)
+        let collect = makeItem("复制即记到速记", action: #selector(toggleAutoCollect))
+        collect.state = NoteCenter.shared.autoCollect ? .on : .off
+        settings.addItem(collect)
+        settings.addItem(makeItem(labeled("复制选中内容记到速记", .collectToNote), action: #selector(collectToNote)))
+        settings.addItem(.separator())
+        let launchAtLogin = makeItem("开机自动启动", action: #selector(toggleLaunchAtLogin))
+        launchAtLogin.state = SMAppService.mainApp.status == .enabled ? .on : .off
+        settings.addItem(launchAtLogin)
+        settings.addItem(makeItem("辅助功能权限…", action: #selector(openAccessibilitySettings)))
+        settings.addItem(.separator())
+        settings.addItem(makeItem("怎么使用", action: #selector(showHelpFromMenu)))
+        settings.addItem(makeItem("检查更新…", action: #selector(checkUpdates)))
+        let settingsItem = NSMenuItem(title: "设置与帮助", action: nil, keyEquivalent: "")
+        settingsItem.submenu = settings
+        menu.addItem(settingsItem)
+
         menu.addItem(.separator())
         add("退出\(AppInfo.name)", action: #selector(quit))
     }
 
     @discardableResult
     private func add(_ title: String, action: Selector) -> NSMenuItem {
+        let item = makeItem(title, action: action)
+        menu.addItem(item)
+        return item
+    }
+
+    private func makeItem(_ title: String, action: Selector) -> NSMenuItem {
         let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
         item.target = self
-        menu.addItem(item)
         return item
     }
 

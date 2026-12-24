@@ -1,6 +1,6 @@
 {
-  "version": "1.2.4",
-  "notes": "修复每次启动翻译都要求钥匙串密码授权的问题：API Key 改为保存在当前用户本机目录，旧钥匙串 Key 首次读取后自动迁移一次。",
+  "version": "1.2.5",
+  "notes": "翻译按钮改为开关：点击一次翻译，再次点击取消翻译（翻译进行中也可以立即取消）。",
   "download_url": "https://github.com/Augustswe/juxta/releases/latest",
   "release_url": "https://github.com/Augustswe/juxta/releases/latest"
 }

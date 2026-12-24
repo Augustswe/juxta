@@ -795,10 +795,15 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
             tooltip: canvas.ocrMode ? "退出文字框选 (⌘T)" : "识别文字并在图上框选复制 (⌘T)"
         )
         translateButton.selected = canvas.hasTranslations || translationRunning
-        translateButton.update(
-            symbolName: "translate",
-            tooltip: canvas.hasTranslations ? "清除译文（右键选语言）" : "翻译截图中的文字（右键选语言）"
-        )
+        let translateTip: String
+        if translationRunning {
+            translateTip = "取消翻译（右键选语言）"
+        } else if canvas.hasTranslations {
+            translateTip = "清除译文（右键选语言）"
+        } else {
+            translateTip = "翻译截图中的文字（右键选语言）"
+        }
+        translateButton.update(symbolName: "translate", tooltip: translateTip)
         undoButton.isEnabled = canvas.canUndo
     }
 
@@ -937,14 +942,27 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
 
     @objc private func translateClicked() {
         if translationRunning {
-            HUD.shared.show("正在翻译…")
+            cancelTranslation()
             return
         }
         if canvas.hasTranslations {
             clearTranslationBubbles()
+            HUD.shared.show("已取消翻译")
             return
         }
         translateScreenshot(targetIndex: translationTargetIndex)
+    }
+
+    private func cancelTranslation() {
+        translationTask?.cancel()
+        translationTask = nil
+        translationGeneration += 1
+        ocrGeneration += 1
+        ocrLoading = false
+        translationRunning = false
+        clearTranslationBubbles()
+        refreshControls()
+        HUD.shared.show("已取消翻译")
     }
 
     private func showTranslationMenu(_ event: NSEvent) {
@@ -959,9 +977,10 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
             item.state = index == translationTargetIndex ? .on : .off
             menu.addItem(item)
         }
-        if canvas.hasTranslations {
+        if translationRunning || canvas.hasTranslations {
             menu.addItem(.separator())
-            let clear = NSMenuItem(title: "清除译文", action: #selector(clearTranslationClicked), keyEquivalent: "")
+            let title = translationRunning ? "取消翻译" : "清除译文"
+            let clear = NSMenuItem(title: title, action: #selector(clearTranslationClicked), keyEquivalent: "")
             clear.target = self
             menu.addItem(clear)
         }
@@ -974,7 +993,12 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
     }
 
     @objc private func clearTranslationClicked() {
-        clearTranslationBubbles()
+        if translationRunning {
+            cancelTranslation()
+        } else {
+            clearTranslationBubbles()
+            HUD.shared.show("已取消翻译")
+        }
     }
 
     private func showTranslationBubbles(_ bubbles: [TranslationBubble]) {
@@ -1079,6 +1103,8 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
         ocrLoading = true
         ocrGeneration += 1
         let generation = ocrGeneration
+        translationRunning = true
+        refreshControls()
         HUD.shared.show("正在识别文字…")
         let image = cgImage
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
@@ -1089,6 +1115,8 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
                 self.ocrDidLoad = true
                 self.ocrCache = lines
                 guard !lines.isEmpty else {
+                    self.translationRunning = false
+                    self.refreshControls()
                     HUD.shared.show("没有识别到文字")
                     return
                 }
@@ -1119,6 +1147,7 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
             do {
                 let bubbles = try await Self.makeTranslationBubbles(blocks: blocks, target: target, endpoint: endpoint)
                 guard let self, !Task.isCancelled, generation == self.translationGeneration else { return }
+                self.translationTask = nil
                 self.translationRunning = false
                 if self.canvas.ocrMode {
                     self.canvas.exitOCRMode()
@@ -1127,6 +1156,7 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
                 HUD.shared.show("翻译完成（\(target.name)）")
             } catch {
                 guard let self, !Task.isCancelled, generation == self.translationGeneration else { return }
+                self.translationTask = nil
                 self.translationRunning = false
                 self.refreshControls()
                 HUD.shared.show("翻译失败：\(error.localizedDescription)")

@@ -71,21 +71,25 @@ final class RecordingToolbar: NSObject {
         glass.autoresizingMask = [.width, .height]
         root.addSubview(glass)
 
-        let close = ToolbarIconButton(symbolName: "xmark.circle.fill", tooltip: "取消（Esc）", isSecondary: true)
+        let close = ToolbarIconButton(
+            symbolNames: ["xmark.circle.fill", "xmark.circle", "xmark"],
+            tooltip: "取消（Esc）",
+            isSecondary: true
+        )
         close.frame = NSRect(x: 12, y: (height - 30) / 2, width: 26, height: 30)
         close.target = self
         close.action = #selector(cancelled)
         glass.addSubview(close)
 
-        let items: [(String, String, Selector)] = [
-            ("display", "录制整块屏幕", #selector(choseDisplay)),
-            ("macwindow", "录制所选窗口", #selector(choseWindow)),
-            ("viewfinder", "录制所选区域", #selector(choseRegion)),
+        let items: [([String], String, Selector)] = [
+            (["display", "macwindow.on.rectangle", "desktopcomputer"], "录制整块屏幕", #selector(choseDisplay)),
+            (["macwindow", "rectangle.inset.filled"], "录制所选窗口", #selector(choseWindow)),
+            (["viewfinder", "rectangle.dashed"], "录制所选区域", #selector(choseRegion)),
         ]
         let buttonWidth: CGFloat = 50
         var x: CGFloat = 46
-        for (symbol, tip, action) in items {
-            let button = ToolbarIconButton(symbolName: symbol, tooltip: tip, isSecondary: false)
+        for (symbols, tip, action) in items {
+            let button = ToolbarIconButton(symbolNames: symbols, tooltip: tip, isSecondary: false)
             button.frame = NSRect(x: x, y: (height - 42) / 2, width: buttonWidth, height: 42)
             button.target = self
             button.action = action
@@ -135,15 +139,20 @@ private final class ToolbarPanel: NSPanel {
     override var canBecomeMain: Bool { false }
 }
 
+private final class ToolbarPassthroughImageView: NSImageView {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
 private final class ToolbarIconButton: NSButton {
-    private let symbolName: String
+    private let symbolNames: [String]
     private let tooltipText: String
     private let isSecondary: Bool
+    private let iconView = ToolbarPassthroughImageView()
     private var hovering = false
     private var hoverArea: NSTrackingArea?
 
-    init(symbolName: String, tooltip: String, isSecondary: Bool) {
-        self.symbolName = symbolName
+    init(symbolNames: [String], tooltip: String, isSecondary: Bool) {
+        self.symbolNames = symbolNames
         self.tooltipText = tooltip
         self.isSecondary = isSecondary
         super.init(frame: .zero)
@@ -151,6 +160,18 @@ private final class ToolbarIconButton: NSButton {
         title = ""
         setButtonType(.momentaryChange)
         toolTip = tooltip
+
+        iconView.imageAlignment = .alignCenter
+        iconView.imageScaling = .scaleProportionallyDown
+        iconView.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(iconView)
+        NSLayoutConstraint.activate([
+            iconView.centerXAnchor.constraint(equalTo: centerXAnchor),
+            iconView.centerYAnchor.constraint(equalTo: centerYAnchor),
+            iconView.widthAnchor.constraint(lessThanOrEqualTo: widthAnchor, constant: -4),
+            iconView.heightAnchor.constraint(lessThanOrEqualTo: heightAnchor, constant: -4),
+        ])
+        refreshIcon()
     }
 
     required init?(coder: NSCoder) {
@@ -160,6 +181,11 @@ private final class ToolbarIconButton: NSButton {
     override var acceptsFirstResponder: Bool { false }
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        refreshIcon()
+    }
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
@@ -189,23 +215,62 @@ private final class ToolbarIconButton: NSButton {
         needsDisplay = true
     }
 
+    private func refreshIcon() {
+        let tint: NSColor = isSecondary ? .secondaryLabelColor : .labelColor
+        let pointSize: CGFloat = isSecondary ? 17 : 19
+        let configuration = NSImage.SymbolConfiguration(pointSize: pointSize, weight: .medium)
+        var resolved: NSImage?
+        for name in symbolNames {
+            if let base = NSImage(systemSymbolName: name, accessibilityDescription: tooltipText) {
+                let configured = base.withSymbolConfiguration(configuration) ?? base
+                configured.isTemplate = true
+                resolved = configured
+                break
+            }
+        }
+        iconView.image = resolved ?? fallbackVectorImage()
+        iconView.contentTintColor = tint
+    }
+
+    private func fallbackVectorImage() -> NSImage {
+        let size = NSSize(width: 22, height: 18)
+        let img = NSImage(size: size, flipped: false) { _ in
+            NSColor.black.setStroke()
+            let primary = self.symbolNames.first ?? ""
+            if primary.contains("xmark") {
+                let path = NSBezierPath()
+                path.lineWidth = 1.8
+                path.move(to: NSPoint(x: 6, y: 4))
+                path.line(to: NSPoint(x: 16, y: 14))
+                path.move(to: NSPoint(x: 16, y: 4))
+                path.line(to: NSPoint(x: 6, y: 14))
+                path.stroke()
+            } else if primary == "display" {
+                let screenRect = NSBezierPath(roundedRect: NSRect(x: 2, y: 4.5, width: 18, height: 12), xRadius: 2, yRadius: 2)
+                screenRect.lineWidth = 1.7
+                screenRect.stroke()
+                let stand = NSBezierPath()
+                stand.lineWidth = 1.7
+                stand.move(to: NSPoint(x: 11, y: 4.5))
+                stand.line(to: NSPoint(x: 11, y: 1.5))
+                stand.move(to: NSPoint(x: 7, y: 1.5))
+                stand.line(to: NSPoint(x: 15, y: 1.5))
+                stand.stroke()
+            } else {
+                let rect = NSBezierPath(roundedRect: NSRect(x: 2.5, y: 2.5, width: 17, height: 13), xRadius: 2, yRadius: 2)
+                rect.lineWidth = 1.7
+                rect.stroke()
+            }
+            return true
+        }
+        img.isTemplate = true
+        return img
+    }
+
     override func draw(_ dirtyRect: NSRect) {
         if hovering || isHighlighted {
             NSColor.labelColor.withAlphaComponent(0.10).setFill()
             NSBezierPath(roundedRect: bounds.insetBy(dx: 1, dy: 1), xRadius: 9, yRadius: 9).fill()
         }
-        guard let base = NSImage(systemSymbolName: symbolName, accessibilityDescription: tooltipText) else { return }
-        let tint: NSColor = isSecondary ? .secondaryLabelColor : .labelColor
-        let configuration = NSImage.SymbolConfiguration(pointSize: 19, weight: .medium)
-            .applying(NSImage.SymbolConfiguration(paletteColors: [tint]))
-        let image = base.withSymbolConfiguration(configuration) ?? base
-        let size = image.size
-        let rect = NSRect(
-            x: (bounds.width - size.width) / 2,
-            y: (bounds.height - size.height) / 2,
-            width: size.width,
-            height: size.height
-        )
-        image.draw(in: rect)
     }
 }

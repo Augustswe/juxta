@@ -11,24 +11,71 @@ struct OCRLine {
 }
 
 enum OCRService {
+    private static let preferredLanguages = ["zh-Hans", "zh-Hant", "en-US", "ja-JP", "ko-KR"]
+
     static func recognize(cgImage: CGImage) -> [OCRLine] {
-        if let lines = perform(cgImage: cgImage, automaticLanguage: true) {
+        let prepared = prepareImageIfNeeded(cgImage)
+        if let lines = perform(cgImage: prepared, languages: preferredLanguages, automaticLanguage: false, useRevision3: true),
+           !lines.isEmpty {
             return arrange(lines)
         }
-        return arrange(perform(cgImage: cgImage, automaticLanguage: false) ?? [])
+        if let lines = perform(cgImage: prepared, languages: preferredLanguages, automaticLanguage: false, useRevision3: false),
+           !lines.isEmpty {
+            return arrange(lines)
+        }
+        if let lines = perform(cgImage: prepared, languages: nil, automaticLanguage: true, useRevision3: true),
+           !lines.isEmpty {
+            return arrange(lines)
+        }
+        return []
     }
 
-    private static func perform(cgImage: CGImage, automaticLanguage: Bool) -> [OCRLine]? {
+    /// 太小的截图（单行文字或按钮截片）直接进 Vision 常返回空结果，适当放大并补白边后识别率更高。
+    private static func prepareImageIfNeeded(_ cgImage: CGImage) -> CGImage {
+        let minDim = 96
+        guard cgImage.width < minDim || cgImage.height < minDim else { return cgImage }
+        let scale = max(2, Int(ceil(Double(minDim) / Double(max(1, min(cgImage.width, cgImage.height))))))
+        let cappedScale = min(scale, 4)
+        let width = cgImage.width * cappedScale
+        let height = cgImage.height * cappedScale
+        guard width > 0, height > 0,
+              let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let ctx = CGContext(
+                data: nil,
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bytesPerRow: 0,
+                space: space,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+              ) else {
+            return cgImage
+        }
+        ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+        ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        ctx.interpolationQuality = .high
+        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
+        return ctx.makeImage() ?? cgImage
+    }
+
+    private static func perform(
+        cgImage: CGImage,
+        languages: [String]?,
+        automaticLanguage: Bool,
+        useRevision3: Bool
+    ) -> [OCRLine]? {
         let request = VNRecognizeTextRequest()
         request.recognitionLevel = .accurate
         request.usesLanguageCorrection = true
         request.minimumTextHeight = 0.008
-        request.revision = VNRecognizeTextRequestRevision3
+        if useRevision3 {
+            request.revision = VNRecognizeTextRequestRevision3
+        }
         if automaticLanguage {
             request.automaticallyDetectsLanguage = true
         } else {
             request.automaticallyDetectsLanguage = false
-            request.recognitionLanguages = ["zh-Hans", "zh-Hant", "en-US"]
+            request.recognitionLanguages = languages ?? preferredLanguages
         }
 
         let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])

@@ -22,16 +22,26 @@ enum BrowserRegionDetector {
     ]
 
     static func regions(for window: SCWindow) -> [BrowserRegion]? {
-        guard let owner = window.owningApplication, isBrowserBundle(owner.bundleIdentifier), AXIsProcessTrusted() else {
+        guard let owner = window.owningApplication else { return nil }
+        return regions(
+            pid: owner.processID,
+            bundleID: owner.bundleIdentifier,
+            frame: window.frame,
+            title: window.title ?? ""
+        )
+    }
+
+    static func regions(pid: pid_t, bundleID: String, frame: CGRect, title rawTitle: String) -> [BrowserRegion]? {
+        guard isBrowserBundle(bundleID), AXIsProcessTrusted() else {
             return nil
         }
-        let appElement = AXUIElementCreateApplication(owner.processID)
+        let appElement = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(appElement, 0.05)
         var raw: CFTypeRef?
         guard AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &raw) == .success,
               let axWindows = raw as? [AXUIElement] else { return nil }
 
-        let frame = window.frame
-        let title = (window.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let title = rawTitle.trimmingCharacters(in: .whitespacesAndNewlines)
         var best: (element: AXUIElement, score: CGFloat)?
         for axWindow in axWindows {
             guard let axFrame = frameOf(axWindow) else { continue }

@@ -32,6 +32,7 @@ final class ScreenshotSelector: NSObject {
     private static var active: ScreenshotSelector?
 
     private var panel: ScreenshotPickerPanel?
+    private var pickerView: ScreenshotPickerView?
     private var keyMonitor: Any?
     private var completion: (@MainActor (Result?) -> Void)?
 
@@ -56,13 +57,54 @@ final class ScreenshotSelector: NSObject {
         Task { @MainActor [weak self] in
             guard let self else { return }
             let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-            guard ScreenshotSelector.active === self, self.completion != nil, let view = self.panel?.contentView as? ScreenshotPickerView else { return }
+            guard ScreenshotSelector.active === self, self.completion != nil, let view = self.pickerView else { return }
             let candidates = content.map { ScreenRecorder.windowCandidates(in: $0) } ?? []
-            var targets: [ScreenshotTarget] = []
-            for candidate in candidates {
-                if let regions = BrowserRegionDetector.regions(for: candidate.window), !regions.isEmpty {
+            let baseTargets = candidates.map { candidate in
+                ScreenshotTarget(
+                    window: candidate.window,
+                    windowFrame: candidate.frame,
+                    hitFrame: candidate.frame,
+                    windowTitle: candidate.title,
+                    regionTitle: nil
+                )
+            }
+            view.updateTargets(baseTargets)
+
+            var browserQueries: [(index: Int, pid: pid_t, bundleID: String, frame: CGRect, title: String)] = []
+            for (index, candidate) in candidates.enumerated() {
+                guard let owner = candidate.window.owningApplication,
+                      BrowserRegionDetector.isBrowserBundle(owner.bundleIdentifier) else { continue }
+                browserQueries.append((
+                    index: index,
+                    pid: owner.processID,
+                    bundleID: owner.bundleIdentifier,
+                    frame: candidate.window.frame,
+                    title: candidate.window.title ?? ""
+                ))
+            }
+            guard !browserQueries.isEmpty else { return }
+
+            let regionMap: [Int: [BrowserRegion]] = await Task.detached(priority: .userInitiated) {
+                var result: [Int: [BrowserRegion]] = [:]
+                for q in browserQueries {
+                    if let regions = BrowserRegionDetector.regions(
+                        pid: q.pid,
+                        bundleID: q.bundleID,
+                        frame: q.frame,
+                        title: q.title
+                    ), !regions.isEmpty {
+                        result[q.index] = regions
+                    }
+                }
+                return result
+            }.value
+
+            guard ScreenshotSelector.active === self, self.completion != nil, !regionMap.isEmpty else { return }
+            var enriched: [ScreenshotTarget] = []
+            for (index, candidate) in candidates.enumerated() {
+                if let regions = regionMap[index] {
                     for region in regions {
-                        targets.append(ScreenshotTarget(
+                        enriched.append(ScreenshotTarget(
                             window: candidate.window,
                             windowFrame: candidate.frame,
                             hitFrame: region.frame,
@@ -71,7 +113,7 @@ final class ScreenshotSelector: NSObject {
                         ))
                     }
                 }
-                targets.append(ScreenshotTarget(
+                enriched.append(ScreenshotTarget(
                     window: candidate.window,
                     windowFrame: candidate.frame,
                     hitFrame: candidate.frame,
@@ -79,8 +121,7 @@ final class ScreenshotSelector: NSObject {
                     regionTitle: nil
                 ))
             }
-            guard ScreenshotSelector.active === self, self.completion != nil else { return }
-            view.updateTargets(targets)
+            view.updateTargets(enriched)
         }
     }
 
@@ -120,16 +161,42 @@ final class ScreenshotSelector: NSObject {
         panel.isReleasedWhenClosed = false
         panel.setFrame(frame, display: false)
 
+        let root = NSView(frame: NSRect(origin: .zero, size: frame.size))
+        root.wantsLayer = true
+        let frozenView = NSView(frame: root.bounds)
+        frozenView.wantsLayer = true
+        frozenView.autoresizingMask = [.width, .height]
+        for shot in shots {
+            let appKitShot = ScreenGeometry.appKitRect(fromCG: shot.frame)
+            let subFrame = NSRect(
+                x: appKitShot.minX - frame.minX,
+                y: appKitShot.minY - frame.minY,
+                width: appKitShot.width,
+                height: appKitShot.height
+            )
+            let layer = CALayer()
+            layer.frame = subFrame
+            layer.contents = shot.image
+            layer.contentsScale = shot.scale
+            layer.contentsGravity = .resize
+            layer.isOpaque = true
+            frozenView.layer?.addSublayer(layer)
+        }
+        root.addSubview(frozenView)
+
         let view = ScreenshotPickerView(
-            frame: NSRect(origin: .zero, size: frame.size),
+            frame: root.bounds,
             targets: targets,
             contentOrigin: cgBounds.origin,
             shots: shots
         )
+        view.autoresizingMask = [.width, .height]
         view.onPick = { [weak self] result in self?.finish(result) }
         view.onCancel = { [weak self] in self?.finish(nil) }
-        panel.contentView = view
+        root.addSubview(view)
+        panel.contentView = root
         self.panel = panel
+        self.pickerView = view
 
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             if event.keyCode == 53 {
@@ -141,7 +208,6 @@ final class ScreenshotSelector: NSObject {
 
         view.refreshHover()
         panel.orderFrontRegardless()
-        panel.displayIfNeeded()
         activateApp()
         panel.makeKeyAndOrderFront(nil)
         panel.makeFirstResponder(view)
@@ -157,6 +223,7 @@ final class ScreenshotSelector: NSObject {
         panel?.orderOut(nil)
         panel?.close()
         panel = nil
+        pickerView = nil
         if ScreenshotSelector.active === self {
             ScreenshotSelector.active = nil
         }
@@ -428,7 +495,6 @@ private final class ScreenshotPickerView: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         guard let context = NSGraphicsContext.current?.cgContext else { return }
-        drawFrozenScreens(in: context)
 
         if dragging, let rect = dragRect {
             let selection = rect.intersection(bounds)
@@ -478,19 +544,6 @@ private final class ScreenshotPickerView: NSView {
             fillScrim(in: context, excluding: nil)
         }
         drawHint(in: context)
-    }
-
-    private func drawFrozenScreens(in context: CGContext) {
-        for shot in shots {
-            let rect = viewRect(for: shot.frame)
-            guard !rect.isEmpty else { continue }
-            context.saveGState()
-            context.translateBy(x: rect.minX, y: rect.maxY)
-            context.scaleBy(x: 1, y: -1)
-            context.interpolationQuality = .high
-            context.draw(shot.image, in: CGRect(x: 0, y: 0, width: rect.width, height: rect.height))
-            context.restoreGState()
-        }
     }
 
     private func fillScrim(in context: CGContext, excluding cutout: CGRect?) {

@@ -2894,16 +2894,30 @@ final class AnnotationCanvasView: NSView, NSTextFieldDelegate {
     }
 }
 
+private final class EditorPassthroughImageView: NSImageView {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
 @MainActor
 final class EditorIconButton: NSButton {
     private var symbolName: String
     private var tooltipText: String
     private let secondary: Bool
     private let primary: Bool
+    private let iconView = EditorPassthroughImageView()
     private var hovering = false
     private var tracking: NSTrackingArea?
     var selected = false {
-        didSet { needsDisplay = true }
+        didSet {
+            needsDisplay = true
+            refreshIcon()
+        }
+    }
+    override var isEnabled: Bool {
+        didSet {
+            needsDisplay = true
+            refreshIcon()
+        }
     }
     var onRightClick: ((NSEvent) -> Void)?
 
@@ -2917,6 +2931,18 @@ final class EditorIconButton: NSButton {
         title = ""
         setButtonType(.momentaryChange)
         toolTip = tooltip
+
+        iconView.imageAlignment = .alignCenter
+        iconView.imageScaling = .scaleProportionallyDown
+        iconView.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(iconView)
+        NSLayoutConstraint.activate([
+            iconView.centerXAnchor.constraint(equalTo: centerXAnchor),
+            iconView.centerYAnchor.constraint(equalTo: centerYAnchor),
+            iconView.widthAnchor.constraint(lessThanOrEqualTo: widthAnchor, constant: -4),
+            iconView.heightAnchor.constraint(lessThanOrEqualTo: heightAnchor, constant: -4),
+        ])
+        refreshIcon()
     }
 
     required init?(coder: NSCoder) {
@@ -2925,6 +2951,11 @@ final class EditorIconButton: NSButton {
 
     override var acceptsFirstResponder: Bool { false }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        refreshIcon()
+    }
 
     override func rightMouseDown(with event: NSEvent) {
         if let onRightClick {
@@ -2939,7 +2970,7 @@ final class EditorIconButton: NSButton {
         self.symbolName = symbolName
         tooltipText = tooltip
         toolTip = tooltip
-        needsDisplay = true
+        refreshIcon()
     }
 
     override func updateTrackingAreas() {
@@ -2960,6 +2991,51 @@ final class EditorIconButton: NSButton {
         needsDisplay = true
     }
 
+    override func highlight(_ flag: Bool) {
+        super.highlight(flag)
+        needsDisplay = true
+    }
+
+    private func candidateSymbolNames(for name: String) -> [String] {
+        switch name {
+        case "arrow.uturn.backward":
+            return ["arrow.uturn.backward", "arrow.counterclockwise"]
+        case "translate":
+            return ["translate", "character.bubble", "globe"]
+        case "text.viewfinder":
+            return ["text.viewfinder", "doc.text.viewfinder", "text.magnifyingglass"]
+        default:
+            return [name]
+        }
+    }
+
+    private func refreshIcon() {
+        let tint: NSColor
+        if primary {
+            tint = .white
+        } else if !isEnabled {
+            tint = NSColor.labelColor.withAlphaComponent(0.36)
+        } else if selected {
+            tint = .controlAccentColor
+        } else if secondary {
+            tint = .secondaryLabelColor
+        } else {
+            tint = .labelColor
+        }
+        let configuration = NSImage.SymbolConfiguration(pointSize: 14, weight: primary ? .semibold : .medium)
+        var resolved: NSImage?
+        for name in candidateSymbolNames(for: symbolName) {
+            if let base = NSImage(systemSymbolName: name, accessibilityDescription: tooltipText) {
+                let configured = base.withSymbolConfiguration(configuration) ?? base
+                configured.isTemplate = true
+                resolved = configured
+                break
+            }
+        }
+        iconView.image = resolved
+        iconView.contentTintColor = tint
+    }
+
     override func draw(_ dirtyRect: NSRect) {
         if primary {
             let color = isHighlighted ? NSColor.controlAccentColor.withAlphaComponent(0.85) : NSColor.controlAccentColor
@@ -2972,25 +3048,6 @@ final class EditorIconButton: NSButton {
             NSColor.labelColor.withAlphaComponent(0.10).setFill()
             NSBezierPath(roundedRect: bounds.insetBy(dx: 1, dy: 1), xRadius: 6, yRadius: 6).fill()
         }
-        guard let base = NSImage(systemSymbolName: symbolName, accessibilityDescription: tooltipText) else { return }
-        let tint: NSColor
-        if primary {
-            tint = .white
-        } else if !isEnabled {
-            tint = NSColor.secondaryLabelColor.withAlphaComponent(0.45)
-        } else if selected {
-            tint = .controlAccentColor
-        } else if secondary {
-            tint = .secondaryLabelColor
-        } else {
-            tint = .labelColor
-        }
-        let configuration = NSImage.SymbolConfiguration(pointSize: 14, weight: primary ? .semibold : .medium)
-            .applying(NSImage.SymbolConfiguration(paletteColors: [tint]))
-        let image = base.withSymbolConfiguration(configuration) ?? base
-        let size = image.size
-        let rect = NSRect(x: (bounds.width - size.width) / 2, y: (bounds.height - size.height) / 2, width: size.width, height: size.height)
-        image.draw(in: rect)
     }
 }
 

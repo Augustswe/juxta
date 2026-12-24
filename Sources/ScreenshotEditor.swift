@@ -1960,14 +1960,14 @@ final class AnnotationCanvasView: NSView, NSTextFieldDelegate {
             guard rect.width > 1, rect.height > 1 else { continue }
             let path = NSBezierPath(roundedRect: rect, xRadius: 4, yRadius: 4)
             if selected {
-                NSColor.controlAccentColor.withAlphaComponent(0.18).setFill()
-                NSColor.controlAccentColor.withAlphaComponent(0.80).setStroke()
+                NSColor.controlAccentColor.withAlphaComponent(0.22).setFill()
+                NSColor.controlAccentColor.withAlphaComponent(0.85).setStroke()
                 path.fill()
                 path.lineWidth = 1.25
                 path.stroke()
             } else {
-                NSColor.controlAccentColor.withAlphaComponent(0.10).setFill()
-                NSColor.controlAccentColor.withAlphaComponent(0.45).setStroke()
+                NSColor.controlAccentColor.withAlphaComponent(0.13).setFill()
+                NSColor.controlAccentColor.withAlphaComponent(0.60).setStroke()
                 path.fill()
                 path.lineWidth = 1.0
                 path.stroke()
@@ -3683,7 +3683,8 @@ private final class OCRSideTextView: NSTextView {
             height: bounding.height + 6
         )
         guard highlightRect.intersects(rect) else { return }
-        NSColor.labelColor.withAlphaComponent(0.045).setFill()
+        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        (isDark ? NSColor.white.withAlphaComponent(0.08) : NSColor.black.withAlphaComponent(0.055)).setFill()
         NSBezierPath(roundedRect: highlightRect, xRadius: 7, yRadius: 7).fill()
     }
 
@@ -3709,8 +3710,10 @@ private final class OCRSideCloseButton: NSButton {
         title = ""
         isBordered = false
         setButtonType(.momentaryChange)
-        let config = NSImage.SymbolConfiguration(pointSize: 12, weight: .medium)
-        image = NSImage(systemSymbolName: "xmark", accessibilityDescription: toolTip)?.withSymbolConfiguration(config)
+        let config = NSImage.SymbolConfiguration(pointSize: 11.5, weight: .semibold)
+        let img = NSImage(systemSymbolName: "xmark", accessibilityDescription: toolTip)?.withSymbolConfiguration(config)
+        img?.isTemplate = true
+        image = img
         imagePosition = .imageOnly
         contentTintColor = .secondaryLabelColor
         self.toolTip = toolTip
@@ -3720,7 +3723,7 @@ private final class OCRSideCloseButton: NSButton {
         translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([
             widthAnchor.constraint(equalToConstant: 24),
-            heightAnchor.constraint(equalToConstant: 22),
+            heightAnchor.constraint(equalToConstant: 24),
         ])
     }
 
@@ -3732,11 +3735,12 @@ private final class OCRSideCloseButton: NSButton {
 
     override func updateLayer() {
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            layer?.backgroundColor = (hovered
-                ? NSColor.labelColor.withAlphaComponent(0.08)
-                : NSColor.clear).cgColor
-            layer?.cornerRadius = 6
+            let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            let bgAlpha: CGFloat = hovered ? (isDark ? 0.16 : 0.10) : (isDark ? 0.08 : 0.05)
+            layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(bgAlpha).cgColor
+            layer?.cornerRadius = 12
             layer?.cornerCurve = .continuous
+            contentTintColor = hovered ? .labelColor : .secondaryLabelColor
         }
     }
 
@@ -3767,18 +3771,21 @@ private final class OCRSideCloseButton: NSButton {
 @MainActor
 private final class OCRSidePillButton: NSButton {
     private let isPrimary: Bool
+    private let rawTitle: String
     private var hovered = false
     private var tracking: NSTrackingArea?
 
     override var isEnabled: Bool {
         didSet {
-            alphaValue = isEnabled ? 1 : 0.42
+            alphaValue = isEnabled ? 1 : 0.6
+            refreshTitle()
             needsDisplay = true
         }
     }
 
     init(title: String, primary: Bool) {
         self.isPrimary = primary
+        self.rawTitle = title
         super.init(frame: .zero)
         isBordered = false
         self.title = title
@@ -3787,8 +3794,9 @@ private final class OCRSidePillButton: NSButton {
         wantsLayer = true
         translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([
-            heightAnchor.constraint(equalToConstant: 24),
+            heightAnchor.constraint(equalToConstant: 26),
         ])
+        refreshTitle()
     }
 
     required init?(coder: NSCoder) {
@@ -3796,30 +3804,57 @@ private final class OCRSidePillButton: NSButton {
     }
 
     override var intrinsicContentSize: NSSize {
-        let base = super.intrinsicContentSize
-        return NSSize(width: base.width + 18, height: 24)
+        let size = (rawTitle as NSString).size(withAttributes: [
+            .font: font ?? NSFont.systemFont(ofSize: 11.5, weight: isPrimary ? .semibold : .medium),
+        ])
+        return NSSize(width: ceil(size.width) + 22, height: 26)
     }
 
     override var wantsUpdateLayer: Bool { true }
+
+    private func refreshTitle() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let textColor: NSColor
+            if isPrimary {
+                textColor = .white
+            } else {
+                textColor = isEnabled ? .labelColor : .secondaryLabelColor
+            }
+            let paragraph = NSMutableParagraphStyle()
+            paragraph.alignment = .center
+            attributedTitle = NSAttributedString(
+                string: rawTitle,
+                attributes: [
+                    .font: font ?? NSFont.systemFont(ofSize: 11.5, weight: isPrimary ? .semibold : .medium),
+                    .foregroundColor: textColor,
+                    .paragraphStyle: paragraph,
+                ]
+            )
+        }
+    }
 
     override func updateLayer() {
         effectiveAppearance.performAsCurrentDrawingAppearance {
             let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
             if isPrimary {
-                let alpha: CGFloat = isHighlighted ? 0.26 : (hovered ? 0.20 : 0.13)
-                layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(alpha).cgColor
+                let bg = isHighlighted
+                    ? NSColor.controlAccentColor.withAlphaComponent(0.82)
+                    : (hovered ? NSColor.controlAccentColor.withAlphaComponent(0.92) : NSColor.controlAccentColor)
+                layer?.backgroundColor = bg.cgColor
                 layer?.borderWidth = 0
-                contentTintColor = .controlAccentColor
             } else {
-                let alpha: CGFloat = isDark
-                    ? (isHighlighted ? 0.14 : (hovered && isEnabled ? 0.10 : 0.06))
-                    : (isHighlighted ? 0.10 : (hovered && isEnabled ? 0.07 : 0.04))
-                layer?.backgroundColor = (isDark ? NSColor.white : NSColor.black).withAlphaComponent(alpha).cgColor
-                layer?.borderColor = NSColor.labelColor.withAlphaComponent(0.10).cgColor
-                layer?.borderWidth = 0.5
-                contentTintColor = .labelColor
+                if isDark {
+                    let alpha: CGFloat = isHighlighted ? 0.22 : (hovered && isEnabled ? 0.17 : 0.11)
+                    layer?.backgroundColor = NSColor.white.withAlphaComponent(alpha).cgColor
+                    layer?.borderColor = NSColor.white.withAlphaComponent(0.18).cgColor
+                } else {
+                    let alpha: CGFloat = isHighlighted ? 0.90 : (hovered && isEnabled ? 1.0 : 0.92)
+                    layer?.backgroundColor = NSColor.white.withAlphaComponent(alpha).cgColor
+                    layer?.borderColor = NSColor.black.withAlphaComponent(0.16).cgColor
+                }
+                layer?.borderWidth = 0.75
             }
-            layer?.cornerRadius = 6
+            layer?.cornerRadius = 7
             layer?.cornerCurve = .continuous
         }
     }
@@ -3849,6 +3884,7 @@ private final class OCRSidePillButton: NSButton {
 
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
+        refreshTitle()
         needsDisplay = true
     }
 }

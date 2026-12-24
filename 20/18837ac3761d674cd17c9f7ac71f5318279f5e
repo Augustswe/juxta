@@ -1,0 +1,29 @@
+Info.plist
+  s_5a708069767b31::t_c7eb270697bf6e 12,14
+Sources/ScreenshotEditor.swift
+  s_5a708069767b31::t_9d9a5752737cb3 3780-3781,3799,3815-3835
+  s_5a708069767b31::t_9a383165d8451f 3887
+  s_5a708069767b31::t_c71f041e88e318 3686-3687
+  s_5a708069767b31::t_97cb2628b4a8a2 3713-3716,3726,3738-3741,3743,3774,3788,3797,3807-3810,3840-3843,3846-3855,3857
+  s_5a708069767b31::t_fe8c51c0a58adf 1963-1964,1969-1970
+Windows/Program.cs
+  s_5a708069767b31::t_c7eb270697bf6e 69
+version.json
+  s_5a708069767b31::t_c7eb270697bf6e 2-3
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.4.54-trip",
+  "base_commit_sha": "2018837ac3761d674cd17c9f7ac71f5318279f5e",
+  "prompts": {},
+  "sessions": {
+    "s_5a708069767b31": {
+      "agent_id": {
+        "tool": "chengxiaobang",
+        "id": "s_7if1sks76cy8",
+        "model": "gemini-4-hydrogen"
+      },
+      "human_author": "temptrip <temptrip@users.noreply.github.com>"
+    }
+  }
+}

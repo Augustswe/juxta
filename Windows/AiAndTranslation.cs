@@ -994,6 +994,9 @@ static class DocumentTranslator
 sealed record OcrLine(string Text, RectangleF Box);
 sealed record OcrTextBlock(RectangleF Box, string Text);
 sealed record OcrFormattedText(string Text, string? Html);
+sealed record OcrFormattedParagraph(string Text, int Start, int Length, List<int> LineIndices, RectangleF Box, bool IsTable);
+sealed record OcrFormattedLineSpan(int LineIndex, int Start, int Length);
+sealed record OcrFormattedDocument(string Text, string? Html, List<OcrFormattedParagraph> Paragraphs, List<OcrFormattedLineSpan> LineSpans);
 
 static class WinOcr
 {
@@ -1209,67 +1212,147 @@ static class WinOcr
         return blocks;
     }
 
-    public static OcrFormattedText FormattedText(List<OcrLine> lines)
+    public static OcrFormattedDocument FormattedDocument(List<OcrLine> lines)
     {
-        if (lines.Count == 0) return new OcrFormattedText("", null);
+        if (lines.Count == 0) return new OcrFormattedDocument("", null, [], []);
         var sorted = Arrange(lines);
-        var rows = new List<List<OcrLine>>();
-        foreach (var line in sorted)
+        var indexed = new List<(int OrigIndex, OcrLine Line)>(lines.Count);
+        for (int i = 0; i < lines.Count; i++) indexed.Add((i, lines[i]));
+        indexed.Sort((a, b) =>
         {
-            float midY = line.Box.Top + line.Box.Height / 2f;
+            float ay = a.Line.Box.Top + a.Line.Box.Height / 2f;
+            float by = b.Line.Box.Top + b.Line.Box.Height / 2f;
+            int cmp = ay.CompareTo(by);
+            return cmp != 0 ? cmp : a.Line.Box.Left.CompareTo(b.Line.Box.Left);
+        });
+
+        var rows = new List<List<(int OrigIndex, OcrLine Line)>>();
+        foreach (var item in indexed)
+        {
+            float midY = item.Line.Box.Top + item.Line.Box.Height / 2f;
             if (rows.Count > 0)
             {
-                float prevY = rows[^1].Average(l => l.Box.Top + l.Box.Height / 2f);
-                float prevH = rows[^1].Average(l => l.Box.Height);
-                float threshold = Math.Max(0.012f, Math.Min(line.Box.Height, prevH) * 0.55f);
+                float prevY = rows[^1].Average(x => x.Line.Box.Top + x.Line.Box.Height / 2f);
+                float prevH = rows[^1].Average(x => x.Line.Box.Height);
+                float threshold = Math.Max(0.012f, Math.Min(item.Line.Box.Height, prevH) * 0.55f);
                 if (Math.Abs(midY - prevY) <= threshold)
                 {
-                    rows[^1].Add(line);
+                    rows[^1].Add(item);
                     continue;
                 }
             }
-            rows.Add([line]);
+            rows.Add([item]);
         }
 
-        var textLines = new List<string>();
-        var tableRows = new List<List<string>>();
-        float? prevBottom = null;
+        var builtRows = new List<(
+            string Text,
+            List<(int OrigIndex, int Offset, int Len)> Offsets,
+            RectangleF Box,
+            float Top,
+            float Bottom,
+            float Height,
+            float MinX,
+            float MaxX,
+            bool IsTable,
+            List<string> CellTexts)>();
+
         foreach (var row in rows)
         {
-            var cells = row.OrderBy(l => l.Box.Left).ToList();
-            float rowTop = cells.Min(c => c.Box.Top);
-            float rowHeight = cells.Average(c => c.Box.Height);
-            if (prevBottom.HasValue && rowTop - prevBottom.Value > Math.Max(rowHeight, 0.01f) * 2.8f)
-            {
-                textLines.Add("");
-                tableRows.Add([]);
-            }
+            var cells = row.OrderBy(x => x.Line.Box.Left).ToList();
+            float rowTop = cells.Min(c => c.Line.Box.Top);
+            float rowBottom = cells.Max(c => c.Line.Box.Bottom);
+            float rowHeight = cells.Average(c => c.Line.Box.Height);
+            float minX = cells.Min(c => c.Line.Box.Left);
+            float maxX = cells.Max(c => c.Line.Box.Right);
+            var rowBox = cells[0].Line.Box;
+
             var sb = new StringBuilder();
-            var rowCells = new List<string>();
+            var offsets = new List<(int OrigIndex, int Offset, int Len)>();
+            var cellTexts = new List<string>(cells.Count);
             for (int i = 0; i < cells.Count; i++)
             {
+                rowBox = RectangleF.Union(rowBox, cells[i].Line.Box);
                 if (i > 0)
                 {
-                    float gap = cells[i].Box.Left - cells[i - 1].Box.Right;
-                    sb.Append(gap > Math.Max(rowHeight * 0.6f, 0.012f) ? "\t" : " ");
+                    float gap = cells[i].Line.Box.Left - cells[i - 1].Line.Box.Right;
+                    sb.Append(gap > Math.Max(rowHeight * 0.8f, 0.012f) ? "\t" : " ");
                 }
-                sb.Append(cells[i].Text);
-                rowCells.Add(cells[i].Text);
+                int start = sb.Length;
+                sb.Append(cells[i].Line.Text);
+                offsets.Add((cells[i].OrigIndex, start, cells[i].Line.Text.Length));
+                cellTexts.Add(cells[i].Line.Text);
             }
-            textLines.Add(sb.ToString());
-            tableRows.Add(rowCells);
-            prevBottom = cells.Max(c => c.Box.Bottom);
+            builtRows.Add((sb.ToString(), offsets, rowBox, rowTop, rowBottom, rowHeight, minX, maxX, cells.Count > 1, cellTexts));
         }
 
-        int multiColRows = tableRows.Count(r => r.Count > 1);
+        var groups = new List<List<int>>();
+        for (int i = 0; i < builtRows.Count; i++)
+        {
+            var row = builtRows[i];
+            if (groups.Count > 0)
+            {
+                var cur = groups[^1];
+                var prev = builtRows[cur[^1]];
+                float gap = row.Top - prev.Bottom;
+                float avgH = Math.Max(0.01f, (prev.Height + row.Height) / 2f);
+                float groupMaxX = cur.Max(idx => builtRows[idx].MaxX);
+                bool sameKind = prev.IsTable == row.IsTable;
+                bool smallGap = gap <= avgH * 1.15f;
+                bool aligned = prev.IsTable || Math.Abs(row.MinX - prev.MinX) <= Math.Max(0.06f, avgH * 3.0f);
+                bool prevWrapped = prev.IsTable || prev.MaxX >= groupMaxX - Math.Max(0.09f, avgH * 3.5f);
+                if (sameKind && smallGap && aligned && prevWrapped)
+                {
+                    cur.Add(i);
+                    continue;
+                }
+            }
+            groups.Add([i]);
+        }
+
+        var full = new StringBuilder();
+        var paragraphs = new List<OcrFormattedParagraph>();
+        var lineSpans = new List<OcrFormattedLineSpan>();
+
+        foreach (var group in groups)
+        {
+            if (full.Length > 0) full.Append("\r\n\r\n");
+            int paraStart = full.Length;
+            var paraSb = new StringBuilder();
+            var paraLines = new List<int>();
+            var paraBox = builtRows[group[0]].Box;
+            bool isTable = false;
+
+            for (int r = 0; r < group.Count; r++)
+            {
+                var row = builtRows[group[r]];
+                if (r > 0)
+                {
+                    full.Append("\r\n");
+                    paraSb.Append("\r\n");
+                }
+                int rowBase = full.Length;
+                full.Append(row.Text);
+                paraSb.Append(row.Text);
+                paraBox = RectangleF.Union(paraBox, row.Box);
+                if (row.IsTable) isTable = true;
+                foreach (var (origIdx, offset, len) in row.Offsets)
+                {
+                    paraLines.Add(origIdx);
+                    lineSpans.Add(new OcrFormattedLineSpan(origIdx, rowBase + offset, len));
+                }
+            }
+            paragraphs.Add(new OcrFormattedParagraph(paraSb.ToString(), paraStart, paraSb.Length, paraLines, paraBox, isTable));
+        }
+
+        int multiColRows = builtRows.Count(r => r.IsTable);
         string? html = null;
-        if (multiColRows >= 2)
+        if (multiColRows >= 1)
         {
             var h = new StringBuilder("<table><tbody>");
-            foreach (var r in tableRows.Where(r => r.Count > 0))
+            foreach (var r in builtRows)
             {
                 h.Append("<tr>");
-                foreach (var c in r)
+                foreach (var c in r.CellTexts)
                 {
                     h.Append("<td>").Append(WebUtility.HtmlEncode(c)).Append("</td>");
                 }
@@ -1278,7 +1361,13 @@ static class WinOcr
             h.Append("</tbody></table>");
             html = h.ToString();
         }
-        return new OcrFormattedText(string.Join("\r\n", textLines), html);
+        return new OcrFormattedDocument(full.ToString(), html, paragraphs, lineSpans);
+    }
+
+    public static OcrFormattedText FormattedText(List<OcrLine> lines)
+    {
+        var doc = FormattedDocument(lines);
+        return new OcrFormattedText(doc.Text, doc.Html);
     }
 }
 

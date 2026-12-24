@@ -66,7 +66,7 @@ sealed class AppSettings
 static class Program
 {
     public const string AppName = "浮图";
-    public const string AppVersion = "1.3.5";
+    public const string AppVersion = "1.3.6";
 
     const uint WmHotkey = 0x0312;
     const uint WmClipboard = 0x031D;
@@ -206,6 +206,7 @@ static class Program
         if (AiSettingsWindow.Current != null && AiSettingsWindow.Current.Handle == hwnd) return AiSettingsWindow.Current.HandleMessage(msg, wParam, lParam);
         if (HotkeySettingsWindow.Current != null && HotkeySettingsWindow.Current.Handle == hwnd) return HotkeySettingsWindow.Current.HandleMessage(msg, wParam, lParam);
         if (TranslationPanelWindow.Current != null && TranslationPanelWindow.Current.Handle == hwnd) return TranslationPanelWindow.Current.HandleMessage(msg, wParam, lParam);
+        if (OcrSidePanelWindow.Current != null && OcrSidePanelWindow.Current.Handle == hwnd) return OcrSidePanelWindow.Current.HandleMessage(msg, wParam, lParam);
         return PInvoke.DefWindowProc(hwnd, msg, wParam, lParam);
     }
 

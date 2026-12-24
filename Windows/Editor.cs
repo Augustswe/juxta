@@ -131,10 +131,10 @@ sealed class ScreenshotEditor
     bool ocrMode;
     bool ocrLoading;
     List<OcrLine> ocrLines = [];
-    readonly HashSet<int> ocrSelected = [];
-    bool ocrDragging;
-    PointF ocrDragStart;
-    PointF ocrDragCurrent;
+    HashSet<int> ocrSelected = [];
+    HashSet<int> ocrHovered = [];
+    int hoverOcrIndex = -1;
+    OcrSidePanelWindow? ocrSidePanel;
     CancellationTokenSource? ocrCts;
 
     sealed record TranslationBubble(RectangleF Box, string Text);
@@ -332,6 +332,7 @@ sealed class ScreenshotEditor
             case WmDestroy:
                 ocrCts?.Cancel();
                 translationCts?.Cancel();
+                CloseOcrSidePanel();
                 CancelText();
                 if (Current == this) Current = null;
                 if (Program.Editor == this) Program.Editor = null;
@@ -1123,15 +1124,16 @@ sealed class ScreenshotEditor
 
         if (ocrMode)
         {
-            if (!canvasRect.Contains(point))
+            if (canvasRect.Contains(point))
             {
-                if (!fullScreen) StartWindowDrag();
-                return;
+                int hit = OcrLineIndexAt(point);
+                if (hit >= 0)
+                {
+                    ocrSidePanel?.FocusFromEditor(hit);
+                    return;
+                }
             }
-            PInvoke.SetCapture(Handle);
-            ocrDragging = true;
-            ocrDragStart = ocrDragCurrent = point;
-            Render();
+            if (!fullScreen) StartWindowDrag();
             return;
         }
 
@@ -1296,9 +1298,12 @@ sealed class ScreenshotEditor
         nx = Math.Clamp(nx, vs.Left - panelW + keep, vs.Right - keep);
         ny = Math.Clamp(ny, vs.Top - panelH + keep, vs.Bottom - keep);
         if (nx == windowX && ny == windowY) return;
+        int dx = nx - windowX;
+        int dy = ny - windowY;
         windowX = nx;
         windowY = ny;
         PInvoke.SetWindowPos(Handle, HWND.Null, nx, ny, 0, 0, SET_WINDOW_POS_FLAGS.SWP_NOSIZE | SET_WINDOW_POS_FLAGS.SWP_NOZORDER);
+        ocrSidePanel?.MoveOffset(dx, dy);
     }
 
     void OnMouseMove(PointF point)
@@ -1308,13 +1313,6 @@ sealed class ScreenshotEditor
             PInvoke.GetCursorPos(out var pc);
             imageOrigin = new PointF(panStartOrigin.X + pc.X - panStartCursor.X, panStartOrigin.Y + pc.Y - panStartCursor.Y);
             ClampOrigin();
-            Render();
-            return;
-        }
-        if (ocrDragging)
-        {
-            ocrDragCurrent = point;
-            UpdateOcrDragSelection();
             Render();
             return;
         }
@@ -1401,19 +1399,20 @@ sealed class ScreenshotEditor
             hoverId = nextHover;
             Render();
         }
+        if (ocrMode && !draggingWindow)
+        {
+            int nextOcr = canvasRect.Contains(point) ? OcrLineIndexAt(point) : -1;
+            if (nextOcr != hoverOcrIndex)
+            {
+                hoverOcrIndex = nextOcr;
+                ocrSidePanel?.HighlightFromEditor(nextOcr >= 0 ? nextOcr : null);
+            }
+        }
     }
 
     void OnLeftUp(PointF point)
     {
         PInvoke.ReleaseCapture();
-        if (ocrDragging)
-        {
-            ocrDragging = false;
-            ocrDragCurrent = point;
-            FinishOcrDrag(point);
-            Render();
-            return;
-        }
         if (draggingSlider)
         {
             draggingSlider = false;
@@ -1555,7 +1554,10 @@ sealed class ScreenshotEditor
             switch (key)
             {
                 case 'Z': Undo(); return;
-                case 'C': CopyImage(); return;
+                case 'C':
+                    if (ocrMode && ocrSidePanel?.CopySelectionIfNonEmpty() == true) return;
+                    CopyImage();
+                    return;
                 case 'S': SaveImage(); return;
                 case 'T': ToggleOcrMode(); return;
                 case VkOemPlus:
@@ -2287,6 +2289,27 @@ sealed class ScreenshotEditor
             line.Box.Height * imgH);
     }
 
+    int OcrLineIndexAt(PointF point)
+    {
+        int best = -1;
+        float bestArea = float.MaxValue;
+        for (int i = 0; i < ocrLines.Count; i++)
+        {
+            var r = OcrViewRect(ocrLines[i]);
+            r.Inflate(3, 2);
+            if (r.Contains(point))
+            {
+                float area = Math.Max(1f, r.Width * r.Height);
+                if (area < bestArea)
+                {
+                    bestArea = area;
+                    best = i;
+                }
+            }
+        }
+        return best;
+    }
+
     void ToggleOcrMode()
     {
         if (ocrMode)
@@ -2296,11 +2319,7 @@ sealed class ScreenshotEditor
         }
         if (ocrLines.Count > 0)
         {
-            ocrMode = true;
-            ocrSelected.Clear();
-            tool = null;
-            selectedIndex = -1;
-            Render();
+            OpenOcrMode(ocrLines);
             return;
         }
         if (ocrLoading) return;
@@ -2326,11 +2345,7 @@ sealed class ScreenshotEditor
                         return;
                     }
                     ocrLines = lines;
-                    ocrSelected.Clear();
-                    ocrMode = true;
-                    tool = null;
-                    selectedIndex = -1;
-                    Render();
+                    OpenOcrMode(lines);
                 });
             }
             catch (OperationCanceledException)
@@ -2353,51 +2368,85 @@ sealed class ScreenshotEditor
         });
     }
 
-    void ExitOcrMode()
+    void OpenOcrMode(List<OcrLine> lines)
     {
-        ocrMode = false;
-        ocrDragging = false;
         ocrSelected.Clear();
+        ocrHovered.Clear();
+        hoverOcrIndex = -1;
+        ocrMode = true;
+        tool = null;
+        selectedIndex = -1;
+        ShowOcrSidePanel(lines);
         Render();
     }
 
-    void UpdateOcrDragSelection()
+    void ShowOcrSidePanel(List<OcrLine> lines)
     {
-        var sel = RectBetween(ocrDragStart, ocrDragCurrent);
-        ocrSelected.Clear();
-        for (int i = 0; i < ocrLines.Count; i++)
-        {
-            if (OcrViewRect(ocrLines[i]).IntersectsWith(sel))
-                ocrSelected.Add(i);
-        }
+        CloseOcrSidePanel();
+        var doc = WinOcr.FormattedDocument(lines);
+        var sideRect = PreferredOcrSideRect();
+        ocrSidePanel = new OcrSidePanelWindow(
+            doc,
+            lines.Count,
+            sideRect,
+            onClose: () => { if (Current == this) ExitOcrMode(); },
+            onHighlight: (sel, hov) =>
+            {
+                if (Current != this || !ocrMode) return;
+                ocrSelected = new HashSet<int>(sel);
+                ocrHovered = new HashSet<int>(hov);
+                Render();
+            });
     }
 
-    void FinishOcrDrag(PointF upPoint)
+    void CloseOcrSidePanel()
     {
-        var sel = RectBetween(ocrDragStart, upPoint);
-        if (sel.Width < 5 && sel.Height < 5)
+        if (ocrSidePanel == null) return;
+        var side = ocrSidePanel;
+        ocrSidePanel = null;
+        side.Close();
+    }
+
+    Rectangle PreferredOcrSideRect()
+    {
+        var work = ScreenOf(new Point(windowX + panelW / 2, windowY + panelH / 2)).work;
+        int w = Math.Clamp((int)MathF.Round((work.Width - 48) * 0.34f), 300, 380);
+        int h = Math.Clamp((int)MathF.Round(canvasRect.Height), 280, Math.Max(280, work.Height - 40));
+        const int gap = 10;
+
+        int x;
+        if (windowX + panelW + gap + w <= work.Right - 8)
         {
-            ocrSelected.Clear();
-            for (int i = ocrLines.Count - 1; i >= 0; i--)
-            {
-                var r = OcrViewRect(ocrLines[i]);
-                r.Inflate(3, 3);
-                if (r.Contains(upPoint))
-                {
-                    ocrSelected.Add(i);
-                    Program.WriteTextToClipboard(ocrLines[i].Text);
-                    return;
-                }
-            }
-            return;
+            x = windowX + panelW + gap;
         }
-        UpdateOcrDragSelection();
-        if (ocrSelected.Count > 0)
+        else if (windowX - gap - w >= work.Left + 8)
         {
-            var chosen = ocrSelected.OrderBy(i => i).Select(i => ocrLines[i]).ToList();
-            var formatted = WinOcr.FormattedText(chosen);
-            Program.WriteTextToClipboard(formatted.Text, formatted.Html);
+            x = windowX - gap - w;
         }
+        else if (!fullScreen && panelW + gap + w <= work.Width - 16)
+        {
+            int shiftedX = Math.Max(work.Left + 8, work.Right - w - gap - panelW - 8);
+            windowX = shiftedX;
+            PInvoke.SetWindowPos(Handle, HWND.Null, windowX, windowY, 0, 0, SET_WINDOW_POS_FLAGS.SWP_NOSIZE | SET_WINDOW_POS_FLAGS.SWP_NOZORDER);
+            x = windowX + panelW + gap;
+        }
+        else
+        {
+            x = work.Right - w - 16;
+        }
+
+        int y = Math.Clamp(windowY + (int)canvasRect.Y, work.Top + 8, Math.Max(work.Top + 8, work.Bottom - h - 8));
+        return new Rectangle(x, y, w, h);
+    }
+
+    void ExitOcrMode()
+    {
+        CloseOcrSidePanel();
+        ocrMode = false;
+        ocrSelected.Clear();
+        ocrHovered.Clear();
+        hoverOcrIndex = -1;
+        Render();
     }
 
     void DrawOcrOverlay(Graphics g)
@@ -2406,23 +2455,17 @@ sealed class ScreenshotEditor
         g.SetClip(canvasRect);
         for (int i = 0; i < ocrLines.Count; i++)
         {
-            var r = OcrViewRect(ocrLines[i]);
             bool sel = ocrSelected.Contains(i);
-            using var fill = new SolidBrush(Color.FromArgb(sel ? 76 : 36, 0, 122, 255));
-            using var stroke = new Pen(Color.FromArgb(sel ? 240 : 180, 0, 122, 255), sel ? 2f : 1f);
-            g.FillRectangle(fill, r);
-            g.DrawRectangle(stroke, r.X, r.Y, r.Width, r.Height);
-        }
-        if (ocrDragging)
-        {
-            var sel = RectBetween(ocrDragStart, ocrDragCurrent);
-            if (sel.Width >= 2 && sel.Height >= 2)
-            {
-                using var fill = new SolidBrush(Color.FromArgb(40, 0, 122, 255));
-                using var pen = new Pen(Color.FromArgb(0, 122, 255), 1.5f);
-                g.FillRectangle(fill, sel);
-                g.DrawRectangle(pen, sel.X, sel.Y, sel.Width, sel.Height);
-            }
+            bool hov = ocrHovered.Contains(i) || hoverOcrIndex == i;
+            if (!sel && !hov) continue;
+            var r = OcrViewRect(ocrLines[i]);
+            r.Inflate(2, 1.5f);
+            if (r.Width <= 1 || r.Height <= 1) continue;
+            using var path = RoundRect(r, 4);
+            using var fill = new SolidBrush(Color.FromArgb(sel ? 56 : 33, 0, 122, 255));
+            using var stroke = new Pen(Color.FromArgb(sel ? 215 : 155, 0, 122, 255), sel ? 1.25f : 1f);
+            g.FillPath(fill, path);
+            g.DrawPath(stroke, path);
         }
         g.Restore(state);
     }
@@ -2566,6 +2609,7 @@ sealed class ScreenshotEditor
                 {
                     if (Current != this || ct.IsCancellationRequested) return;
                     translationRunning = false;
+                    if (ocrMode) ExitOcrMode();
                     Render();
                 });
             }

@@ -1,0 +1,34 @@
+Windows/Program.cs
+  s_5a708069767b31::t_eff24269674086 69
+Sources/UpdateChecker.swift
+  s_5a708069767b31::t_8491d811b9682b 7,20,26
+  s_5a708069767b31::t_5147bd504b086a 135-138,147-311,313
+  s_5a708069767b31::t_2ec467bb39ec7a 103-112,116-117
+Windows/AiAndTranslation.cs
+  s_5a708069767b31::t_f3951b30263f64 1292,1294,1306,1341-1342,1347,1353,1373,1375-1384,1387-1405,1407-1508
+release.sh
+  s_5a708069767b31::t_9ffc29676c906e 1-111,116-134
+  s_5a708069767b31::t_97474e5d44f35c 112-115
+Info.plist
+  s_5a708069767b31::t_eff24269674086 12,14
+version.json
+  s_5a708069767b31::t_eff24269674086 2-3,5-7
+README.md
+  s_5a708069767b31::t_5b9afe334f12f7 146,148,150-152
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.4.54-trip",
+  "base_commit_sha": "3458dc47ad095f5b1aefc95350a1487d80b10341",
+  "prompts": {},
+  "sessions": {
+    "s_5a708069767b31": {
+      "agent_id": {
+        "tool": "chengxiaobang",
+        "id": "s_7if1sks76cy8",
+        "model": "gemini-4-hydrogen"
+      },
+      "human_author": "temptrip <temptrip@users.noreply.github.com>"
+    }
+  }
+}

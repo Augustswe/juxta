@@ -1387,19 +1387,15 @@ static class UpdateChecker
 
         if (!string.IsNullOrWhiteSpace(packageUrl))
         {
-            body += "\n\n点「是」立即下载并自动更新；点「否」打开下载页面；点「取消」稍后。";
+            body += "\n\n是否立即更新并重启？";
             var res = Windows.Win32.PInvoke.MessageBox(
                 Program.MessageWindow,
                 body,
                 $"发现新版本 v{version}",
-                Windows.Win32.UI.WindowsAndMessaging.MESSAGEBOX_STYLE.MB_YESNOCANCEL | Windows.Win32.UI.WindowsAndMessaging.MESSAGEBOX_STYLE.MB_ICONINFORMATION);
+                Windows.Win32.UI.WindowsAndMessaging.MESSAGEBOX_STYLE.MB_YESNO | Windows.Win32.UI.WindowsAndMessaging.MESSAGEBOX_STYLE.MB_ICONINFORMATION);
             if (res == Windows.Win32.UI.WindowsAndMessaging.MESSAGEBOX_RESULT.IDYES)
             {
                 _ = InstallAsync(version, packageUrl, downloadUrl);
-            }
-            else if (res == Windows.Win32.UI.WindowsAndMessaging.MESSAGEBOX_RESULT.IDNO)
-            {
-                OpenBrowser(downloadUrl);
             }
         }
         else

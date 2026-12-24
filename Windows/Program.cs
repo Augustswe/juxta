@@ -66,7 +66,7 @@ sealed class AppSettings
 static class Program
 {
     public const string AppName = "浮图";
-    public const string AppVersion = "1.3.2";
+    public const string AppVersion = "1.3.3";
 
     const uint WmHotkey = 0x0312;
     const uint WmClipboard = 0x031D;

@@ -263,6 +263,7 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
     private var ocrDidLoad = false
     private var ocrLoading = false
     private var ocrGeneration = 0
+    private var ocrSidePanel: OCRSidePanelController?
     private var translationTask: Task<Void, Never>?
     private var translationGeneration = 0
     private var translationRunning = false
@@ -381,8 +382,11 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
         canvas.onClose = { [weak self] in
             self?.close()
         }
-        canvas.onCopyOCR = { [weak self] lines in
-            self?.copyOCR(lines)
+        canvas.onHoverOCRLine = { [weak self] lineID in
+            self?.ocrSidePanel?.highlightFromCanvas(lineID: lineID)
+        }
+        canvas.onFocusOCRLine = { [weak self] lineID in
+            self?.ocrSidePanel?.focusFromCanvas(lineID: lineID)
         }
         canvas.onCopyTranslation = { [weak self] text in
             self?.copyTranslationText(text)
@@ -432,6 +436,7 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
         translationGeneration += 1
         translationTask?.cancel()
         translationTask = nil
+        closeOCRSidePanel()
         canvas.cancelText()
         restorePreviousApp()
         onClose?()
@@ -488,7 +493,7 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
         undo.action = #selector(undoClicked)
         undoButton = undo
 
-        let ocr = EditorIconButton(symbolName: "text.viewfinder", tooltip: "识别文字并在图上框选复制 (⌘T)")
+        let ocr = EditorIconButton(symbolName: "text.viewfinder", tooltip: "识别文字并打开侧边窗 (⌘T)")
         ocr.target = self
         ocr.action = #selector(ocrClicked)
         ocrButton = ocr
@@ -531,8 +536,11 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
     private func installKeyMonitor() {
         let monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             MainActor.assumeIsolated {
-                guard let self, event.window === self.panel else { return event }
-                return self.handleKey(event)
+                guard let self else { return event }
+                if event.window === self.panel || event.window === self.ocrSidePanel?.panel {
+                    return self.handleKey(event)
+                }
+                return event
             }
         }
         if let monitor { keyMonitor = monitor }
@@ -652,6 +660,23 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
     }
 
     private func handleKey(_ event: NSEvent) -> NSEvent? {
+        if let side = ocrSidePanel, event.window === side.panel {
+            if event.keyCode == 53 {
+                exitOCRMode()
+                return nil
+            }
+            let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            if flags.contains(.command), let key = event.charactersIgnoringModifiers?.lowercased() {
+                if key == "t" {
+                    exitOCRMode()
+                    return nil
+                }
+                if key == "c", side.copySelectionOrAll() {
+                    return nil
+                }
+            }
+            return event
+        }
         if canvas.isEditingText {
             if event.keyCode == 53 {
                 canvas.cancelText()
@@ -665,8 +690,7 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
         }
         if event.keyCode == 53 {
             if canvas.ocrMode {
-                canvas.exitOCRMode()
-                refreshControls()
+                exitOCRMode()
             } else if canvas.hasTranslations {
                 clearTranslationBubbles()
             } else {
@@ -677,8 +701,7 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         if flags.isEmpty, event.keyCode == 36 || event.keyCode == 76 {
             if canvas.ocrMode {
-                canvas.exitOCRMode()
-                refreshControls()
+                exitOCRMode()
             } else {
                 confirmEdit()
             }
@@ -687,9 +710,10 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
         if flags.contains(.command) {
             switch event.charactersIgnoringModifiers?.lowercased() {
             case "c":
-                if !canvas.copySelectedOCRIfAny() {
-                    copyImage()
+                if let side = ocrSidePanel, side.copySelectionIfNonEmpty() {
+                    return nil
                 }
+                copyImage()
                 return nil
             case "s":
                 saveImage()
@@ -740,7 +764,7 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
     private func select(tool: EditorTool?) {
         canvas.commitText()
         if canvas.ocrMode {
-            canvas.exitOCRMode()
+            exitOCRMode()
         }
         canvas.tool = tool
         panel.makeFirstResponder(canvas)
@@ -770,7 +794,7 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
         ocrButton.selected = canvas.ocrMode
         ocrButton.update(
             symbolName: "text.viewfinder",
-            tooltip: canvas.ocrMode ? "退出文字框选 (⌘T)" : "识别文字并在图上框选复制 (⌘T)"
+            tooltip: canvas.ocrMode ? "关闭文字识别侧边窗 (⌘T)" : "识别文字并打开侧边窗 (⌘T)"
         )
         translateButton.selected = canvas.hasTranslations || translationRunning
         let translateTip: String
@@ -855,8 +879,7 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
 
     private func toggleOCRMode() {
         if canvas.ocrMode {
-            canvas.exitOCRMode()
-            refreshControls()
+            exitOCRMode()
             return
         }
         guard !ocrLoading else {
@@ -869,11 +892,7 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
                 HUD.shared.show("没有识别到文字")
                 return
             }
-            canvas.enterOCRMode(lines: ocrCache)
-            canvas.tool = nil
-            panel.makeFirstResponder(canvas)
-            refreshControls()
-            HUD.shared.show("点击文字复制，或拖选多行")
+            openOCRMode(with: ocrCache)
             return
         }
         ocrLoading = true
@@ -892,30 +911,98 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
                     HUD.shared.show("没有识别到文字")
                     return
                 }
-                self.canvas.enterOCRMode(lines: lines)
-                self.canvas.tool = nil
-                self.panel.makeFirstResponder(self.canvas)
-                self.refreshControls()
-                HUD.shared.show("点击文字复制，或拖选多行")
+                self.openOCRMode(with: lines)
             }
         }
     }
 
-    private func copyOCR(_ lines: [OCRLine]) {
-        guard !lines.isEmpty else { return }
-        let formatted = OCRService.formattedText(from: lines)
-        let text = formatted.text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else {
+    private func openOCRMode(with lines: [OCRLine]) {
+        canvas.enterOCRMode(lines: lines)
+        canvas.tool = nil
+        showOCRSidePanel(lines: lines)
+        refreshControls()
+        HUD.shared.show("侧边窗已打开：点段落或划选即可复制")
+    }
+
+    private func exitOCRMode() {
+        closeOCRSidePanel()
+        canvas.exitOCRMode()
+        panel.makeFirstResponder(canvas)
+        refreshControls()
+    }
+
+    private func showOCRSidePanel(lines: [OCRLine]) {
+        closeOCRSidePanel()
+        let document = OCRService.formattedDocument(from: lines)
+        let side = OCRSidePanelController(document: document, lineCount: lines.count)
+        side.onClose = { [weak self] in
+            self?.exitOCRMode()
+        }
+        side.onCopyText = { [weak self] text, html, notice in
+            self?.copyTextToPasteboard(text: text, html: html, notice: notice)
+        }
+        side.onHighlightLines = { [weak self] selectedIDs, hoveredIDs in
+            self?.canvas.setOCRHighlights(selectedIDs: selectedIDs, hoveredIDs: hoveredIDs)
+        }
+        let sideFrame = preferredSidePanelFrame()
+        side.panel.setFrame(sideFrame, display: false)
+        panel.addChildWindow(side.panel, ordered: .above)
+        side.panel.makeKeyAndOrderFront(nil)
+        side.focusTextView()
+        ocrSidePanel = side
+    }
+
+    private func closeOCRSidePanel() {
+        guard let side = ocrSidePanel else { return }
+        ocrSidePanel = nil
+        panel.removeChildWindow(side.panel)
+        side.panel.orderOut(nil)
+        side.panel.close()
+    }
+
+    private func preferredSidePanelFrame() -> NSRect {
+        let visible = (NSScreen.screens.first { $0.frame.intersects(panel.frame) } ?? NSScreen.main)?.visibleFrame ?? panel.frame
+        let width = min(380, max(290, (visible.width - 48) * 0.34)).rounded()
+        let canvasScreenFrame = NSRect(
+            x: panel.frame.minX + canvas.frame.minX,
+            y: panel.frame.minY + canvas.frame.minY,
+            width: canvas.frame.width,
+            height: canvas.frame.height
+        )
+        let height = min(max(280, canvasScreenFrame.height), max(280, visible.height - 40)).rounded()
+        let gap: CGFloat = 10
+
+        var originX: CGFloat
+        if panel.frame.maxX + gap + width <= visible.maxX - 8 {
+            originX = panel.frame.maxX + gap
+        } else if panel.frame.minX - gap - width >= visible.minX + 8 {
+            originX = panel.frame.minX - gap - width
+        } else if !fullScreen, panel.frame.width + gap + width <= visible.width - 16 {
+            let shiftedX = max(visible.minX + 8, visible.maxX - width - gap - panel.frame.width - 8).rounded()
+            panel.setFrameOrigin(NSPoint(x: shiftedX, y: panel.frame.minY))
+            originX = shiftedX + panel.frame.width + gap
+        } else {
+            originX = visible.maxX - width - 16
+        }
+
+        let desiredY = canvasScreenFrame.maxY - height
+        let originY = min(max(visible.minY + 8, desiredY), max(visible.minY + 8, visible.maxY - height - 8)).rounded()
+        return NSRect(x: originX.rounded(), y: originY, width: width, height: height)
+    }
+
+    private func copyTextToPasteboard(text: String, html: String?, notice: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
             HUD.shared.show("没有可复制的文字")
             return
         }
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
-        pasteboard.setString(text, forType: .string)
-        if let html = formatted.html {
+        pasteboard.setString(trimmed, forType: .string)
+        if let html {
             pasteboard.setString(html, forType: .html)
         }
-        HUD.shared.show(lines.count > 1 ? "已复制 \(lines.count) 段文字" : "已复制文字")
+        HUD.shared.show(notice)
     }
 
     @objc private func translateClicked() {
@@ -1169,7 +1256,7 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
                 self.translationTask = nil
                 self.translationRunning = false
                 if self.canvas.ocrMode {
-                    self.canvas.exitOCRMode()
+                    self.exitOCRMode()
                 }
                 self.showTranslationBubbles(bubbles)
                 HUD.shared.show("翻译完成（\(target.title)）")
@@ -1607,11 +1694,11 @@ final class AnnotationCanvasView: NSView, NSTextFieldDelegate {
     private(set) var ocrMode = false
     private var ocrLines: [OCRLine] = []
     private var selectedOCRIDs: Set<UUID> = []
+    private var hoveredOCRIDs: Set<UUID> = []
     private var hoverOCRID: UUID?
-    private var ocrBandStart: NSPoint?
-    private var ocrBand: NSRect?
     private var ocrTracking: NSTrackingArea?
-    var onCopyOCR: (([OCRLine]) -> Void)?
+    var onHoverOCRLine: ((UUID?) -> Void)?
+    var onFocusOCRLine: ((UUID) -> Void)?
 
     private struct TranslationPlacement {
         let rect: NSRect
@@ -1750,7 +1837,7 @@ final class AnnotationCanvasView: NSView, NSTextFieldDelegate {
 
     override func resetCursorRects() {
         if ocrMode {
-            addCursorRect(bounds, cursor: .iBeam)
+            addCursorRect(bounds, cursor: .arrow)
         } else {
             addCursorRect(bounds, cursor: tool == nil ? .arrow : .crosshair)
         }
@@ -1775,14 +1862,17 @@ final class AnnotationCanvasView: NSView, NSTextFieldDelegate {
         let next = ocrLineID(at: point)
         if next != hoverOCRID {
             hoverOCRID = next
+            hoveredOCRIDs = next.map { [$0] } ?? []
+            onHoverOCRLine?(next)
             needsDisplay = true
-            (next == nil ? NSCursor.arrow : NSCursor.iBeam).set()
         }
     }
 
     override func mouseExited(with event: NSEvent) {
-        guard hoverOCRID != nil else { return }
+        guard hoverOCRID != nil || !hoveredOCRIDs.isEmpty else { return }
         hoverOCRID = nil
+        hoveredOCRIDs.removeAll()
+        onHoverOCRLine?(nil)
         needsDisplay = true
     }
 
@@ -1791,9 +1881,8 @@ final class AnnotationCanvasView: NSView, NSTextFieldDelegate {
         ocrLines = lines
         ocrMode = true
         selectedOCRIDs.removeAll()
+        hoveredOCRIDs.removeAll()
         hoverOCRID = nil
-        ocrBandStart = nil
-        ocrBand = nil
         window?.acceptsMouseMovedEvents = true
         window?.invalidateCursorRects(for: self)
         needsDisplay = true
@@ -1804,19 +1893,17 @@ final class AnnotationCanvasView: NSView, NSTextFieldDelegate {
         ocrMode = false
         ocrLines = []
         selectedOCRIDs.removeAll()
+        hoveredOCRIDs.removeAll()
         hoverOCRID = nil
-        ocrBandStart = nil
-        ocrBand = nil
         window?.invalidateCursorRects(for: self)
         needsDisplay = true
     }
 
-    func copySelectedOCRIfAny() -> Bool {
-        guard ocrMode, !selectedOCRIDs.isEmpty else { return false }
-        let hits = ocrLines.filter { selectedOCRIDs.contains($0.id) }
-        guard !hits.isEmpty else { return false }
-        onCopyOCR?(hits)
-        return true
+    func setOCRHighlights(selectedIDs: Set<UUID>, hoveredIDs: Set<UUID>) {
+        guard ocrMode else { return }
+        selectedOCRIDs = selectedIDs
+        hoveredOCRIDs = hoveredIDs
+        needsDisplay = true
     }
 
     func selectedOCRLines() -> [OCRLine] {
@@ -1870,27 +1957,19 @@ final class AnnotationCanvasView: NSView, NSTextFieldDelegate {
             guard rect.width > 1, rect.height > 1 else { continue }
             let path = NSBezierPath(roundedRect: rect, xRadius: 3, yRadius: 3)
             let selected = selectedOCRIDs.contains(line.id)
-            let hovered = hoverOCRID == line.id
+            let hovered = hoveredOCRIDs.contains(line.id) || hoverOCRID == line.id
             if selected {
-                NSColor.controlAccentColor.withAlphaComponent(0.30).setFill()
+                NSColor.controlAccentColor.withAlphaComponent(0.28).setFill()
                 NSColor.controlAccentColor.setStroke()
             } else if hovered {
                 NSColor.systemYellow.withAlphaComponent(0.28).setFill()
                 NSColor.systemYellow.setStroke()
             } else {
-                NSColor.white.withAlphaComponent(0.10).setFill()
-                NSColor.black.withAlphaComponent(0.55).setStroke()
+                NSColor.white.withAlphaComponent(0.05).setFill()
+                NSColor.black.withAlphaComponent(0.25).setStroke()
             }
             path.fill()
-            path.lineWidth = selected || hovered ? 2 : 1
-            path.stroke()
-        }
-        if let band = ocrBand, band.width > 1, band.height > 1 {
-            let path = NSBezierPath(rect: band)
-            NSColor.controlAccentColor.withAlphaComponent(0.16).setFill()
-            NSColor.controlAccentColor.setStroke()
-            path.fill()
-            path.lineWidth = 1
+            path.lineWidth = selected || hovered ? 2 : 0.8
             path.stroke()
         }
     }
@@ -2121,11 +2200,14 @@ final class AnnotationCanvasView: NSView, NSTextFieldDelegate {
 
     override func mouseDown(with event: NSEvent) {
         if ocrMode {
-            window?.makeFirstResponder(self)
             let point = convert(event.locationInWindow, from: nil)
-            ocrBandStart = point
-            ocrBand = nil
-            needsDisplay = true
+            if let id = ocrLineID(at: point) {
+                onFocusOCRLine?(id)
+                return
+            }
+            if allowsWindowDrag, let window {
+                windowDragStart = (NSEvent.mouseLocation, window.frame.origin)
+            }
             return
         }
         if activeField != nil {
@@ -2186,20 +2268,6 @@ final class AnnotationCanvasView: NSView, NSTextFieldDelegate {
     }
 
     override func mouseDragged(with event: NSEvent) {
-        if ocrMode {
-            guard let start = ocrBandStart else { return }
-            let point = convert(event.locationInWindow, from: nil)
-            let band = NSRect(
-                x: min(start.x, point.x),
-                y: min(start.y, point.y),
-                width: abs(point.x - start.x),
-                height: abs(point.y - start.y)
-            )
-            ocrBand = band
-            selectedOCRIDs = Set(ocrLines.filter { ocrViewRect(for: $0.box).intersects(band) }.map(\.id))
-            needsDisplay = true
-            return
-        }
         if let drag = windowDragStart, let window {
             dragOverlayWindow(window, from: drag.mouse, originStart: drag.origin)
             return
@@ -2257,30 +2325,6 @@ final class AnnotationCanvasView: NSView, NSTextFieldDelegate {
     }
 
     override func mouseUp(with event: NSEvent) {
-        if ocrMode {
-            guard let start = ocrBandStart else { return }
-            let point = convert(event.locationInWindow, from: nil)
-            ocrBandStart = nil
-            ocrBand = nil
-            let distance = hypot(point.x - start.x, point.y - start.y)
-            if distance < 4 {
-                if let id = ocrLineID(at: point), let line = ocrLines.first(where: { $0.id == id }) {
-                    selectedOCRIDs = [id]
-                    needsDisplay = true
-                    onCopyOCR?([line])
-                } else {
-                    selectedOCRIDs.removeAll()
-                    needsDisplay = true
-                }
-            } else {
-                let hits = ocrLines.filter { selectedOCRIDs.contains($0.id) }
-                needsDisplay = true
-                if !hits.isEmpty {
-                    onCopyOCR?(hits)
-                }
-            }
-            return
-        }
         if windowDragStart != nil {
             windowDragStart = nil
             return
@@ -3212,5 +3256,479 @@ final class ColorSwatchButton: NSButton {
         NSColor.labelColor.withAlphaComponent(0.25).setStroke()
         circle.lineWidth = 0.75
         circle.stroke()
+    }
+}
+
+@MainActor
+private final class OCRSidePanelController: NSObject, NSTextViewDelegate {
+    let panel: OverlayPanel
+    var onClose: (() -> Void)?
+    var onCopyText: ((String, String?, String) -> Void)?
+    var onHighlightLines: ((Set<UUID>, Set<UUID>) -> Void)?
+
+    private let document: OCRService.FormattedDocument
+    private let textView: OCRSideTextView
+    private let copySelectedButton: OCRSidePillButton
+    private let copyAllButton: OCRSidePillButton
+    private var hoveredLineIDs: Set<UUID> = []
+    private var selectedLineIDs: Set<UUID> = []
+
+    init(document: OCRService.FormattedDocument, lineCount: Int) {
+        self.document = document
+        panel = OverlayPanel(
+            contentRect: NSRect(x: 0, y: 0, width: 340, height: 420),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        panel.level = .statusBar
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = true
+        panel.isReleasedWhenClosed = false
+        panel.hidesOnDeactivate = false
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+
+        textView = OCRSideTextView(frame: NSRect(x: 0, y: 0, width: 310, height: 320))
+        copySelectedButton = OCRSidePillButton(title: "复制选中", primary: false)
+        copyAllButton = OCRSidePillButton(title: "全部复制", primary: true)
+        super.init()
+
+        let glass = NSVisualEffectView(frame: NSRect(x: 0, y: 0, width: 340, height: 420))
+        glass.material = .popover
+        glass.blendingMode = .behindWindow
+        glass.state = .active
+        glass.wantsLayer = true
+        glass.layer?.cornerRadius = 12
+        glass.layer?.masksToBounds = true
+        glass.layer?.borderWidth = 0.5
+        glass.layer?.borderColor = NSColor.labelColor.withAlphaComponent(0.16).cgColor
+        glass.autoresizingMask = [.width, .height]
+        panel.contentView = glass
+
+        let titleLabel = NSTextField(labelWithString: "识别文字")
+        titleLabel.font = NSFont.systemFont(ofSize: 13, weight: .semibold)
+        titleLabel.textColor = .labelColor
+
+        let metaLabel = NSTextField(labelWithString: "\(document.paragraphs.count) 段 · \(lineCount) 行")
+        metaLabel.font = NSFont.systemFont(ofSize: 11, weight: .regular)
+        metaLabel.textColor = .secondaryLabelColor
+
+        let titleStack = NSStackView(views: [titleLabel, metaLabel])
+        titleStack.orientation = .horizontal
+        titleStack.alignment = .firstBaseline
+        titleStack.spacing = 6
+
+        copySelectedButton.isEnabled = false
+        copySelectedButton.target = self
+        copySelectedButton.action = #selector(copySelectedClicked)
+
+        copyAllButton.target = self
+        copyAllButton.action = #selector(copyAllClicked)
+
+        let closeButton = EditorIconButton(symbolName: "xmark", tooltip: "关闭文字侧边窗 (Esc)", isSecondary: true)
+        closeButton.target = self
+        closeButton.action = #selector(closeClicked)
+        closeButton.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            closeButton.widthAnchor.constraint(equalToConstant: 24),
+            closeButton.heightAnchor.constraint(equalToConstant: 24),
+        ])
+
+        let header = NSView()
+        header.translatesAutoresizingMaskIntoConstraints = false
+        let actionsStack = NSStackView(views: [copySelectedButton, copyAllButton, closeButton])
+        actionsStack.orientation = .horizontal
+        actionsStack.alignment = .centerY
+        actionsStack.spacing = 6
+        titleStack.translatesAutoresizingMaskIntoConstraints = false
+        actionsStack.translatesAutoresizingMaskIntoConstraints = false
+        header.addSubview(titleStack)
+        header.addSubview(actionsStack)
+
+        let topDivider = NSView()
+        topDivider.wantsLayer = true
+        topDivider.layer?.backgroundColor = NSColor.separatorColor.cgColor
+        topDivider.translatesAutoresizingMaskIntoConstraints = false
+
+        let scrollView = NSScrollView()
+        scrollView.hasVerticalScroller = true
+        scrollView.hasHorizontalScroller = false
+        scrollView.autohidesScrollers = true
+        scrollView.drawsBackground = false
+        scrollView.borderType = .noBorder
+        scrollView.translatesAutoresizingMaskIntoConstraints = false
+
+        configureTextView(in: scrollView)
+        scrollView.documentView = textView
+
+        let bottomDivider = NSView()
+        bottomDivider.wantsLayer = true
+        bottomDivider.layer?.backgroundColor = NSColor.separatorColor.cgColor
+        bottomDivider.translatesAutoresizingMaskIntoConstraints = false
+
+        let hintLabel = NSTextField(labelWithString: "单击段落复制 · 鼠标划选部分文字自动复制 · ⌘C 复制")
+        hintLabel.font = NSFont.systemFont(ofSize: 11)
+        hintLabel.textColor = .secondaryLabelColor
+        hintLabel.lineBreakMode = .byTruncatingTail
+        hintLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        glass.addSubview(header)
+        glass.addSubview(topDivider)
+        glass.addSubview(scrollView)
+        glass.addSubview(bottomDivider)
+        glass.addSubview(hintLabel)
+
+        NSLayoutConstraint.activate([
+            header.topAnchor.constraint(equalTo: glass.topAnchor),
+            header.leadingAnchor.constraint(equalTo: glass.leadingAnchor),
+            header.trailingAnchor.constraint(equalTo: glass.trailingAnchor),
+            header.heightAnchor.constraint(equalToConstant: 42),
+
+            titleStack.leadingAnchor.constraint(equalTo: header.leadingAnchor, constant: 12),
+            titleStack.centerYAnchor.constraint(equalTo: header.centerYAnchor),
+            actionsStack.trailingAnchor.constraint(equalTo: header.trailingAnchor, constant: -10),
+            actionsStack.centerYAnchor.constraint(equalTo: header.centerYAnchor),
+            titleStack.trailingAnchor.constraint(lessThanOrEqualTo: actionsStack.leadingAnchor, constant: -8),
+
+            topDivider.topAnchor.constraint(equalTo: header.bottomAnchor),
+            topDivider.leadingAnchor.constraint(equalTo: glass.leadingAnchor),
+            topDivider.trailingAnchor.constraint(equalTo: glass.trailingAnchor),
+            topDivider.heightAnchor.constraint(equalToConstant: 1),
+
+            scrollView.topAnchor.constraint(equalTo: topDivider.bottomAnchor),
+            scrollView.leadingAnchor.constraint(equalTo: glass.leadingAnchor),
+            scrollView.trailingAnchor.constraint(equalTo: glass.trailingAnchor),
+            scrollView.bottomAnchor.constraint(equalTo: bottomDivider.topAnchor),
+
+            bottomDivider.leadingAnchor.constraint(equalTo: glass.leadingAnchor),
+            bottomDivider.trailingAnchor.constraint(equalTo: glass.trailingAnchor),
+            bottomDivider.heightAnchor.constraint(equalToConstant: 1),
+            bottomDivider.bottomAnchor.constraint(equalTo: hintLabel.topAnchor, constant: -6),
+
+            hintLabel.leadingAnchor.constraint(equalTo: glass.leadingAnchor, constant: 12),
+            hintLabel.trailingAnchor.constraint(equalTo: glass.trailingAnchor, constant: -12),
+            hintLabel.bottomAnchor.constraint(equalTo: glass.bottomAnchor, constant: -6),
+        ])
+    }
+
+    private func configureTextView(in scrollView: NSScrollView) {
+        textView.isEditable = false
+        textView.isSelectable = true
+        textView.drawsBackground = false
+        textView.isRichText = true
+        textView.usesFindBar = true
+        textView.isAutomaticLinkDetectionEnabled = false
+        textView.isAutomaticDataDetectionEnabled = false
+        textView.textContainerInset = NSSize(width: 12, height: 10)
+        textView.minSize = NSSize(width: 0, height: 0)
+        textView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+        textView.isVerticallyResizable = true
+        textView.isHorizontallyResizable = false
+        textView.autoresizingMask = [.width]
+        textView.textContainer?.widthTracksTextView = true
+        textView.textContainer?.containerSize = NSSize(width: 300, height: CGFloat.greatestFiniteMagnitude)
+        textView.delegate = self
+        textView.paragraphs = document.paragraphs
+
+        let paragraphStyle = NSMutableParagraphStyle()
+        paragraphStyle.lineSpacing = 3
+        paragraphStyle.paragraphSpacing = 4
+        paragraphStyle.tabStops = stride(from: 72.0, through: 504.0, by: 72.0).map {
+            NSTextTab(textAlignment: .left, location: $0)
+        }
+        paragraphStyle.defaultTabInterval = 72
+        let attributed = NSAttributedString(
+            string: document.text,
+            attributes: [
+                .font: NSFont.systemFont(ofSize: 13),
+                .foregroundColor: NSColor.labelColor,
+                .paragraphStyle: paragraphStyle,
+            ]
+        )
+        textView.textStorage?.setAttributedString(attributed)
+
+        textView.onHoverParagraph = { [weak self] idx in
+            guard let self else { return }
+            if let idx, self.document.paragraphs.indices.contains(idx) {
+                self.hoveredLineIDs = Set(self.document.paragraphs[idx].lineIDs)
+            } else {
+                self.hoveredLineIDs.removeAll()
+            }
+            self.onHighlightLines?(self.selectedLineIDs, self.hoveredLineIDs)
+        }
+        textView.onParagraphClicked = { [weak self] idx in
+            guard let self, self.document.paragraphs.indices.contains(idx) else { return }
+            let para = self.document.paragraphs[idx]
+            let html = para.isTable ? OCRService.htmlTable(fromText: para.text) : nil
+            self.onCopyText?(para.text, html, "已复制第 \(idx + 1) 段文字")
+        }
+        textView.onSelectionCompletedCopy = { [weak self] range in
+            self?.copyRange(range, notice: "已复制选中文字")
+        }
+    }
+
+    func focusTextView() {
+        panel.makeFirstResponder(textView)
+    }
+
+    func highlightFromCanvas(lineID: UUID?) {
+        guard let lineID else {
+            hoveredLineIDs.removeAll()
+            textView.hoveredParagraphIndex = nil
+            onHighlightLines?(selectedLineIDs, hoveredLineIDs)
+            return
+        }
+        if let idx = document.paragraphs.firstIndex(where: { $0.lineIDs.contains(lineID) }) {
+            textView.hoveredParagraphIndex = idx
+            hoveredLineIDs = [lineID]
+        } else {
+            textView.hoveredParagraphIndex = nil
+            hoveredLineIDs = [lineID]
+        }
+        onHighlightLines?(selectedLineIDs, hoveredLineIDs)
+    }
+
+    func focusFromCanvas(lineID: UUID) {
+        guard let idx = document.paragraphs.firstIndex(where: { $0.lineIDs.contains(lineID) }) else { return }
+        let para = document.paragraphs[idx]
+        panel.makeKeyAndOrderFront(nil)
+        panel.makeFirstResponder(textView)
+        textView.setSelectedRange(para.range)
+        textView.scrollRangeToVisible(para.range)
+        syncSelectionHighlight(for: para.range)
+    }
+
+    func copySelectionIfNonEmpty() -> Bool {
+        let range = textView.selectedRange()
+        guard range.length > 0 else { return false }
+        copyRange(range, notice: "已复制选中文字")
+        return true
+    }
+
+    func copySelectionOrAll() -> Bool {
+        if copySelectionIfNonEmpty() {
+            return true
+        }
+        copyAll()
+        return true
+    }
+
+    func textViewDidChangeSelection(_ notification: Notification) {
+        let range = textView.selectedRange()
+        copySelectedButton.isEnabled = range.length > 0
+        syncSelectionHighlight(for: range)
+    }
+
+    private func syncSelectionHighlight(for range: NSRange) {
+        if range.length == 0 {
+            selectedLineIDs.removeAll()
+        } else {
+            selectedLineIDs = Set(document.lineSpans.compactMap { span in
+                NSIntersectionRange(span.range, range).length > 0 ? span.lineID : nil
+            })
+        }
+        onHighlightLines?(selectedLineIDs, hoveredLineIDs)
+    }
+
+    private func copyRange(_ range: NSRange, notice: String) {
+        let ns = document.text as NSString
+        guard range.location != NSNotFound, NSMaxRange(range) <= ns.length, range.length > 0 else { return }
+        let selected = ns.substring(with: range)
+        let html = OCRService.htmlTable(fromText: selected)
+        onCopyText?(selected, html, notice)
+    }
+
+    private func copyAll() {
+        let length = (document.text as NSString).length
+        if length > 0 {
+            textView.setSelectedRange(NSRange(location: 0, length: length))
+        }
+        onCopyText?(document.text, document.html, "已复制全部文字")
+    }
+
+    @objc private func copySelectedClicked() {
+        _ = copySelectionIfNonEmpty()
+    }
+
+    @objc private func copyAllClicked() {
+        copyAll()
+    }
+
+    @objc private func closeClicked() {
+        onClose?()
+    }
+}
+
+@MainActor
+private final class OCRSideTextView: NSTextView {
+    var paragraphs: [OCRService.FormattedParagraph] = []
+    var onHoverParagraph: ((Int?) -> Void)?
+    var onParagraphClicked: ((Int) -> Void)?
+    var onSelectionCompletedCopy: ((NSRange) -> Void)?
+    private var hoverArea: NSTrackingArea?
+
+    var hoveredParagraphIndex: Int? {
+        didSet {
+            if oldValue != hoveredParagraphIndex {
+                needsDisplay = true
+            }
+        }
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let hoverArea { removeTrackingArea(hoverArea) }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseMoved, .mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        hoverArea = area
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        let point = convert(event.locationInWindow, from: nil)
+        let next = paragraphIndex(at: point)
+        if next != hoveredParagraphIndex {
+            hoveredParagraphIndex = next
+            onHoverParagraph?(next)
+        }
+        super.mouseMoved(with: event)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        if hoveredParagraphIndex != nil {
+            hoveredParagraphIndex = nil
+            onHoverParagraph?(nil)
+        }
+        super.mouseExited(with: event)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        let downPoint = convert(event.locationInWindow, from: nil)
+        let downParagraph = paragraphIndex(at: downPoint)
+        super.mouseDown(with: event)
+
+        let releaseWindowPoint = window?.mouseLocationOutsideOfEventStream ?? event.locationInWindow
+        let upPoint = convert(releaseWindowPoint, from: nil)
+        let distance = hypot(upPoint.x - downPoint.x, upPoint.y - downPoint.y)
+        let selection = selectedRange()
+
+        if distance >= 4, selection.length > 0 {
+            onSelectionCompletedCopy?(selection)
+        } else if distance < 4, event.clickCount == 1, !event.modifierFlags.contains(.shift),
+                  let idx = downParagraph, paragraphs.indices.contains(idx) {
+            setSelectedRange(paragraphs[idx].range)
+            onParagraphClicked?(idx)
+        }
+    }
+
+    override func drawBackground(in rect: NSRect) {
+        super.drawBackground(in: rect)
+        guard let idx = hoveredParagraphIndex, paragraphs.indices.contains(idx),
+              let layoutManager, let textContainer else { return }
+        let glyphRange = layoutManager.glyphRange(forCharacterRange: paragraphs[idx].range, actualCharacterRange: nil)
+        var bounding = layoutManager.boundingRect(forGlyphRange: glyphRange, in: textContainer)
+        bounding.origin.x += textContainerOrigin.x
+        bounding.origin.y += textContainerOrigin.y
+        let highlightRect = bounding.insetBy(dx: -6, dy: -3)
+        guard highlightRect.intersects(rect) else { return }
+        NSColor.labelColor.withAlphaComponent(0.06).setFill()
+        NSBezierPath(roundedRect: highlightRect, xRadius: 6, yRadius: 6).fill()
+    }
+
+    private func paragraphIndex(at point: NSPoint) -> Int? {
+        guard let layoutManager, let textContainer else { return nil }
+        let adjusted = NSPoint(x: point.x - textContainerOrigin.x, y: point.y - textContainerOrigin.y)
+        let glyphIndex = layoutManager.glyphIndex(for: adjusted, in: textContainer, fractionOfDistanceThroughGlyph: nil)
+        guard glyphIndex < layoutManager.numberOfGlyphs else { return nil }
+        let glyphRect = layoutManager.boundingRect(forGlyphRange: NSRange(location: glyphIndex, length: 1), in: textContainer)
+        guard glyphRect.insetBy(dx: -8, dy: -4).contains(adjusted) else { return nil }
+        let charIndex = layoutManager.characterIndexForGlyph(at: glyphIndex)
+        return paragraphs.firstIndex { NSLocationInRange(charIndex, $0.range) }
+    }
+}
+
+@MainActor
+private final class OCRSidePillButton: NSButton {
+    private let isPrimary: Bool
+    private var hovering = false
+    private var tracking: NSTrackingArea?
+
+    override var isEnabled: Bool {
+        didSet { needsDisplay = true }
+    }
+
+    init(title: String, primary: Bool) {
+        self.isPrimary = primary
+        super.init(frame: .zero)
+        isBordered = false
+        self.title = title
+        setButtonType(.momentaryChange)
+        font = NSFont.systemFont(ofSize: 11.5, weight: .medium)
+        translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            heightAnchor.constraint(equalToConstant: 24),
+        ])
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override var intrinsicContentSize: NSSize {
+        let textWidth = (title as NSString).size(withAttributes: [.font: font ?? NSFont.systemFont(ofSize: 11.5)]).width
+        return NSSize(width: ceil(textWidth) + 18, height: 24)
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let tracking { removeTrackingArea(tracking) }
+        let area = NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self, userInfo: nil)
+        addTrackingArea(area)
+        tracking = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        hovering = true
+        needsDisplay = true
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        hovering = false
+        needsDisplay = true
+    }
+
+    override func highlight(_ flag: Bool) {
+        super.highlight(flag)
+        needsDisplay = true
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 6, yRadius: 6)
+        if isPrimary {
+            let bg = isHighlighted ? NSColor.controlAccentColor.withAlphaComponent(0.85)
+                : (hovering ? NSColor.controlAccentColor.withAlphaComponent(0.92) : NSColor.controlAccentColor)
+            bg.setFill()
+            path.fill()
+        } else {
+            let fillAlpha: CGFloat = !isEnabled ? 0.04 : (isHighlighted ? 0.14 : (hovering ? 0.10 : 0.06))
+            NSColor.labelColor.withAlphaComponent(fillAlpha).setFill()
+            path.fill()
+            NSColor.labelColor.withAlphaComponent(isEnabled ? 0.14 : 0.06).setStroke()
+            path.lineWidth = 0.5
+            path.stroke()
+        }
+        let textColor: NSColor = isPrimary ? .white : (isEnabled ? .labelColor : .tertiaryLabelColor)
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: font ?? NSFont.systemFont(ofSize: 11.5, weight: .medium),
+            .foregroundColor: textColor,
+        ]
+        let size = (title as NSString).size(withAttributes: attrs)
+        let textRect = NSRect(x: (bounds.width - size.width) / 2, y: (bounds.height - size.height) / 2, width: size.width, height: size.height)
+        (title as NSString).draw(in: textRect, withAttributes: attrs)
     }
 }

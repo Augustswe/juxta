@@ -99,6 +99,26 @@ enum OCRService {
         let html: String?
     }
 
+    struct FormattedParagraph {
+        let text: String
+        let range: NSRange
+        let lineIDs: [UUID]
+        let box: CGRect
+        let isTable: Bool
+    }
+
+    struct FormattedLineSpan {
+        let lineID: UUID
+        let range: NSRange
+    }
+
+    struct FormattedDocument {
+        let text: String
+        let html: String?
+        let paragraphs: [FormattedParagraph]
+        let lineSpans: [FormattedLineSpan]
+    }
+
     struct TextBlock {
         let box: CGRect
         let text: String
@@ -173,15 +193,19 @@ enum OCRService {
         return blocks
     }
 
-    /// 按 OCR 框的位置还原行和列：同一行的多列用制表符分隔，行间保留换行；看起来像表格时同时生成 HTML 表格。
-    static func formattedText(from lines: [OCRLine]) -> FormattedText {
-        guard !lines.isEmpty else { return FormattedText(text: "", html: nil) }
+    /// 按 OCR 框的位置还原段落、行和列，并保留每个段落与每行在最终文本中的精确区间映射。
+    static func formattedDocument(from lines: [OCRLine]) -> FormattedDocument {
+        guard !lines.isEmpty else {
+            return FormattedDocument(text: "", html: nil, paragraphs: [], lineSpans: [])
+        }
         struct Row {
             var lines: [OCRLine]
             var midY: CGFloat
             var height: CGFloat
             var top: CGFloat
             var bottom: CGFloat
+            var minX: CGFloat
+            var maxX: CGFloat
         }
 
         let sorted = lines.sorted { $0.box.midY > $1.box.midY }
@@ -196,6 +220,8 @@ enum OCRService {
                 row.height = row.lines.reduce(0) { $0 + $1.box.height } / count
                 row.top = row.lines.map(\.box.maxY).max() ?? line.box.maxY
                 row.bottom = row.lines.map(\.box.minY).min() ?? line.box.minY
+                row.minX = row.lines.map(\.box.minX).min() ?? line.box.minX
+                row.maxX = row.lines.map(\.box.maxX).max() ?? line.box.maxX
                 rows[rows.count - 1] = row
             } else {
                 rows.append(Row(
@@ -203,41 +229,124 @@ enum OCRService {
                     midY: line.box.midY,
                     height: line.box.height,
                     top: line.box.maxY,
-                    bottom: line.box.minY
+                    bottom: line.box.minY,
+                    minX: line.box.minX,
+                    maxX: line.box.maxX
                 ))
             }
         }
 
-        var textLines: [String] = []
+        struct BuiltRow {
+            let text: String
+            let cells: [OCRLine]
+            let cellOffsets: [(UUID, Int, Int)]
+            let box: CGRect
+            let top: CGFloat
+            let bottom: CGFloat
+            let height: CGFloat
+            let minX: CGFloat
+            let maxX: CGFloat
+            var isTable: Bool { cells.count > 1 }
+        }
+
+        var builtRows: [BuiltRow] = []
         var tableRows: [[String]] = []
-        var previousBottom: CGFloat?
         for row in rows {
             let cells = row.lines.sorted { $0.box.minX < $1.box.minX }
-            if let previousBottom {
-                let gap = previousBottom - row.top
-                if gap > max(row.height, 0.01) * 2.8 {
-                    textLines.append("")
-                    tableRows.append([])
-                }
-            }
             var lineText = ""
+            var offsets: [(UUID, Int, Int)] = []
+            var rowBox = cells[0].box
             for (index, cell) in cells.enumerated() {
+                rowBox = rowBox.union(cell.box)
                 if index > 0 {
                     let previous = cells[index - 1]
                     let gap = cell.box.minX - previous.box.maxX
                     let averageHeight = (cell.box.height + previous.box.height) / 2
                     lineText += gap > max(0.012, averageHeight * 0.8) ? "\t" : " "
                 }
+                let start = (lineText as NSString).length
                 lineText += cell.text
+                let len = (cell.text as NSString).length
+                offsets.append((cell.id, start, len))
             }
-            textLines.append(lineText)
+            builtRows.append(BuiltRow(
+                text: lineText,
+                cells: cells,
+                cellOffsets: offsets,
+                box: rowBox,
+                top: row.top,
+                bottom: row.bottom,
+                height: row.height,
+                minX: row.minX,
+                maxX: row.maxX
+            ))
             tableRows.append(cells.map(\.text))
-            previousBottom = row.bottom
         }
 
-        let text = textLines.joined(separator: "\n")
+        var groups: [[BuiltRow]] = []
+        for row in builtRows {
+            if var current = groups.last, let prev = current.last {
+                let gap = prev.bottom - row.top
+                let avgHeight = max(0.01, (prev.height + row.height) / 2)
+                let groupMaxX = current.map(\.maxX).max() ?? prev.maxX
+                let sameKind = prev.isTable == row.isTable
+                let smallGap = gap <= avgHeight * 1.15
+                let aligned = prev.isTable || abs(row.minX - prev.minX) <= max(0.06, avgHeight * 3.0)
+                let prevWrapped = prev.isTable || prev.maxX >= groupMaxX - max(0.09, avgHeight * 3.5)
+                if sameKind && smallGap && aligned && prevWrapped {
+                    current.append(row)
+                    groups[groups.count - 1] = current
+                    continue
+                }
+            }
+            groups.append([row])
+        }
+
+        var fullText = ""
+        var paragraphs: [FormattedParagraph] = []
+        var lineSpans: [FormattedLineSpan] = []
+
+        for (groupIndex, group) in groups.enumerated() {
+            if groupIndex > 0 {
+                fullText += "\n\n"
+            }
+            let paraStart = (fullText as NSString).length
+            var paraText = ""
+            var paraLineIDs: [UUID] = []
+            var paraBox = group[0].box
+
+            for (rowIndex, row) in group.enumerated() {
+                if rowIndex > 0 {
+                    fullText += "\n"
+                    paraText += "\n"
+                }
+                let rowBase = (fullText as NSString).length
+                fullText += row.text
+                paraText += row.text
+                paraBox = paraBox.union(row.box)
+                for (id, offset, len) in row.cellOffsets {
+                    paraLineIDs.append(id)
+                    lineSpans.append(FormattedLineSpan(lineID: id, range: NSRange(location: rowBase + offset, length: len)))
+                }
+            }
+            let paraLen = (paraText as NSString).length
+            paragraphs.append(FormattedParagraph(
+                text: paraText,
+                range: NSRange(location: paraStart, length: paraLen),
+                lineIDs: paraLineIDs,
+                box: paraBox,
+                isTable: group.contains(where: \.isTable)
+            ))
+        }
+
         let html = tableRows.contains(where: { $0.count > 1 }) ? htmlTable(rows: tableRows) : nil
-        return FormattedText(text: text, html: html)
+        return FormattedDocument(text: fullText, html: html, paragraphs: paragraphs, lineSpans: lineSpans)
+    }
+
+    /// 按 OCR 框的位置还原行和列：同一行的多列用制表符分隔，行间保留换行；看起来像表格时同时生成 HTML 表格。
+    static func formattedText(from lines: [OCRLine]) -> FormattedText {
+        let doc = formattedDocument(from: lines)
+        return FormattedText(text: doc.text, html: doc.html)
     }
 
     static func htmlTable(fromText text: String) -> String? {

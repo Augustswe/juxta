@@ -146,13 +146,9 @@ final class UpdateChecker {
         alert.informativeText = body
         if update.packageURL != nil {
             alert.addButton(withTitle: "立即更新")
-            alert.addButton(withTitle: "打开下载页")
             alert.addButton(withTitle: "稍后")
-            let response = alert.runModal()
-            if response == .alertFirstButtonReturn {
+            if alert.runModal() == .alertFirstButtonReturn {
                 install(update)
-            } else if response == .alertSecondButtonReturn {
-                NSWorkspace.shared.open(update.downloadURL)
             }
         } else {
             alert.addButton(withTitle: "去下载")

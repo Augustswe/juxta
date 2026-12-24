@@ -1,0 +1,42 @@
+Sources/RecordingToolbar.swift
+  s_5a708069767b31::t_58acf18da7ea4b 142-145,150
+  s_5a708069767b31::t_0bc91a50e7f10d 147,154-155,163-174,185-189,218-243,245,247-267
+  s_5a708069767b31::t_3e0e45c0f38a38 244,246
+  s_5a708069767b31::t_ac4d9ade77aa19 74-78,84-87,91-92
+  s_7c278a1a75b1b8::t_d1afa9e9590ff1 268-269
+Sources/BrowserRegions.swift
+  s_5a708069767b31::t_e3b9128f8e0b50 25-35,38-39,44
+Sources/OCRService.swift
+  s_5a708069767b31::t_8613f8f3aa5116 14-15,17-27,30,33-66,71-73,78
+Sources/ScreenshotEditor.swift
+  s_5a708069767b31::t_45f6bcbf3cc4b4 2911-2920,2934-2945,2955-2959,2973,2999-3008,3010-3012,3017,3026-3050
+  s_5a708069767b31::t_41bf67acb26976 2994-2998
+  s_5a708069767b31::t_574814d7dfcd22 2897-2900,2907
+Sources/ScreenshotSelector.swift
+  s_5a708069767b31::t_0339e4768e19fd 164-186,188,193,196-197,199,226
+  s_5a708069767b31::t_7c90e39dd2f659 35,60,62-105,107,116,124
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.4.54-trip",
+  "base_commit_sha": "050d08fb303b4b4f869c6c7318c8dab1a2d8c0a2",
+  "prompts": {},
+  "sessions": {
+    "s_5a708069767b31": {
+      "agent_id": {
+        "tool": "chengxiaobang",
+        "id": "s_7if1sks76cy8",
+        "model": "gemini-4-hydrogen"
+      },
+      "human_author": "temptrip <temptrip@users.noreply.github.com>"
+    },
+    "s_7c278a1a75b1b8": {
+      "agent_id": {
+        "tool": "chengxiaobang",
+        "id": "s_x7l5127r6zmt",
+        "model": "kr-claude-opus-5.5"
+      },
+      "human_author": "temptrip <temptrip@users.noreply.github.com>"
+    }
+  }
+}

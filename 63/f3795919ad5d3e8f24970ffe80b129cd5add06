@@ -1,0 +1,48 @@
+version.json
+  s_5a708069767b31::t_208cfaabfe0f0c 2-3
+Sources/ScreenshotEditor.swift
+  s_5a708069767b31::t_9635c63ab114ef 439
+  s_5a708069767b31::t_0f923a64927274 767
+  s_5a708069767b31::t_ef25ea9bfa0214 496
+  s_5a708069767b31::t_0edb65cafa4145 1840,1865-1866,1872,1874-1875,1884,1896,1902-1906
+  s_5a708069767b31::t_85c18a8decf1aa 1697,1700-1701
+  s_5a708069767b31::t_cd4b976e260018 3261-3734
+  s_5a708069767b31::t_93213e958fea3e 266
+  s_5a708069767b31::t_6504f0f002f7fa 1960,1962,1968-1969,1972
+  s_5a708069767b31::t_766e50722910b2 797
+  s_5a708069767b31::t_2c8361b3482f9e 385-389
+  s_5a708069767b31::t_0100b049dd8069 663-679,693,704,713-714,716
+  s_5a708069767b31::t_55cf796e747673 539-543
+  s_5a708069767b31::t_5dc0da4e098137 882,895,914,919-995,1001-1002,1005
+  s_5a708069767b31::t_6b281d9e48cf18 1259
+  s_5a708069767b31::t_584a1bdc8acb17 2204-2210
+Info.plist
+  s_5a708069767b31::t_208cfaabfe0f0c 12,14
+Sources/UpdateChecker.swift
+  s_5a708069767b31::t_0408fd0ed48606 150
+Sources/OCRService.swift
+  s_5a708069767b31::t_0316375869297e 196-200,207-208,223-224,232-234,239-252,257-258,260,267,269-270,272-282,286-341,343-349
+  s_5a708069767b31::t_a4115a1ab85ddd 102-121
+Windows/AiAndTranslation.cs
+  s_5a708069767b31::t_325b3858d28192 1390,1395
+Windows/Program.cs
+  s_5a708069767b31::t_208cfaabfe0f0c 69
+README.md
+  s_5a708069767b31::t_f5de900f5e9d7d 146
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.4.54-trip",
+  "base_commit_sha": "63f3795919ad5d3e8f24970ffe80b129cd5add06",
+  "prompts": {},
+  "sessions": {
+    "s_5a708069767b31": {
+      "agent_id": {
+        "tool": "chengxiaobang",
+        "id": "s_7if1sks76cy8",
+        "model": "gemini-4-hydrogen"
+      },
+      "human_author": "temptrip <temptrip@users.noreply.github.com>"
+    }
+  }
+}

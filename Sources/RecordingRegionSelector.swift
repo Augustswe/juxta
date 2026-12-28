@@ -1,18 +1,20 @@
 import AppKit
 
-/// 在指定屏幕上全屏覆盖一层半透明遮罩，拖动框选录制区域；Esc 或右键取消。
+/// 在所有屏幕上覆盖半透明遮罩，在任意屏幕拖动框选录制区域；Esc 或右键取消。
 @MainActor
 final class RecordingRegionSelector: NSObject {
     private static var active: RecordingRegionSelector?
 
-    private var panel: SelectionPanel?
-    private var completion: (@MainActor (CGRect?) -> Void)?
+    private var panels: [SelectionPanel] = []
+    private var selectionViews: [RegionSelectionView] = []
+    private var keyMonitor: Any?
+    private var completion: (@MainActor ((NSScreen, CGRect)?) -> Void)?
 
-    static func select(on screen: NSScreen, completion: @escaping @MainActor (CGRect?) -> Void) {
+    static func select(completion: @escaping @MainActor ((NSScreen, CGRect)?) -> Void) {
         active?.finish(nil)
         let selector = RecordingRegionSelector()
         active = selector
-        selector.begin(on: screen, completion: completion)
+        selector.begin(completion: completion)
     }
 
     /// 关闭正在显示的框选界面；返回是否真的有关闭了一个。
@@ -23,61 +25,138 @@ final class RecordingRegionSelector: NSObject {
         return true
     }
 
-    private func begin(on screen: NSScreen, completion: @escaping @MainActor (CGRect?) -> Void) {
+    private func begin(completion: @escaping @MainActor ((NSScreen, CGRect)?) -> Void) {
+        guard !NSScreen.screens.isEmpty else {
+            completion(nil)
+            RecordingRegionSelector.active = nil
+            return
+        }
         self.completion = completion
-        let panel = SelectionPanel(
-            contentRect: screen.frame,
-            styleMask: [.borderless, .nonactivatingPanel],
-            backing: .buffered,
-            defer: false
-        )
-        panel.level = .statusBar
-        panel.isOpaque = false
-        panel.backgroundColor = .clear
-        panel.hasShadow = false
-        panel.ignoresMouseEvents = false
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
-        panel.isReleasedWhenClosed = false
+        let mouse = NSEvent.mouseLocation
+        var createdPanels: [SelectionPanel] = []
+        var createdViews: [RegionSelectionView] = []
 
-        let view = RegionSelectionView(frame: NSRect(origin: .zero, size: screen.frame.size))
-        view.onFinish = { [weak self] rect in self?.finish(rect) }
-        view.onCancel = { [weak self] in self?.finish(nil) }
-        panel.contentView = view
-        self.panel = panel
+        for screen in NSScreen.screens {
+            let panel = SelectionPanel(
+                contentRect: screen.frame,
+                styleMask: [.borderless, .nonactivatingPanel],
+                backing: .buffered,
+                defer: false
+            )
+            panel.level = .screenSaver
+            panel.isOpaque = false
+            panel.backgroundColor = .clear
+            panel.hasShadow = false
+            panel.ignoresMouseEvents = false
+            panel.acceptsMouseMovedEvents = true
+            panel.hidesOnDeactivate = false
+            panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+            panel.isReleasedWhenClosed = false
+            panel.setFrame(screen.frame, display: false)
 
+            let view = RegionSelectionView(
+                frame: NSRect(origin: .zero, size: screen.frame.size),
+                screen: screen
+            )
+            view.onFinish = { [weak self] pickedScreen, rect in self?.finish((pickedScreen, rect)) }
+            view.onCancel = { [weak self] in self?.finish(nil) }
+            panel.contentView = view
+            createdPanels.append(panel)
+            createdViews.append(view)
+        }
+
+        panels = createdPanels
+        selectionViews = createdViews
+
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            if event.keyCode == 53 {
+                MainActor.assumeIsolated { self?.finish(nil) }
+                return nil
+            }
+            return event
+        }
+
+        for panel in panels {
+            panel.orderFrontRegardless()
+        }
         activateApp()
-        panel.makeKeyAndOrderFront(nil)
-        panel.makeFirstResponder(view)
+        if let idx = NSScreen.screens.firstIndex(where: { $0.frame.contains(mouse) }), panels.indices.contains(idx) {
+            panels[idx].makeKeyAndOrderFront(nil)
+            panels[idx].makeFirstResponder(selectionViews[idx])
+        } else if let firstPanel = panels.first, let firstView = selectionViews.first {
+            firstPanel.makeKeyAndOrderFront(nil)
+            firstPanel.makeFirstResponder(firstView)
+        }
     }
 
-    private func finish(_ rect: CGRect?) {
+    private func finish(_ result: (NSScreen, CGRect)?) {
         let callback = completion
         completion = nil
-        panel?.orderOut(nil)
-        panel?.close()
-        panel = nil
+        if let keyMonitor {
+            NSEvent.removeMonitor(keyMonitor)
+            self.keyMonitor = nil
+        }
+        for panel in panels {
+            panel.orderOut(nil)
+            panel.close()
+        }
+        panels.removeAll()
+        selectionViews.removeAll()
         RecordingRegionSelector.active = nil
-        callback?(rect)
+        callback?(result)
     }
 }
 
 private final class SelectionPanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
+        frameRect
+    }
 }
 
 private final class RegionSelectionView: NSView {
-    var onFinish: ((CGRect) -> Void)?
+    var onFinish: ((NSScreen, CGRect) -> Void)?
     var onCancel: (() -> Void)?
 
+    private let screen: NSScreen
     private var anchor: NSPoint?
     private var selectionRect = NSRect.zero
+    private var trackingAreaRef: NSTrackingArea?
+
+    init(frame: NSRect, screen: NSScreen) {
+        self.screen = screen
+        super.init(frame: frame)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
 
     override var acceptsFirstResponder: Bool { true }
     override var isOpaque: Bool { false }
 
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let trackingAreaRef { removeTrackingArea(trackingAreaRef) }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingAreaRef = area
+    }
+
     override func resetCursorRects() {
         addCursorRect(bounds, cursor: .crosshair)
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        if window?.isKeyWindow == false {
+            window?.makeKey()
+        }
     }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -114,6 +193,7 @@ private final class RegionSelectionView: NSView {
     }
 
     override func mouseDown(with event: NSEvent) {
+        window?.makeFirstResponder(self)
         anchor = convert(event.locationInWindow, from: nil)
         selectionRect = .zero
         needsDisplay = true
@@ -134,11 +214,11 @@ private final class RegionSelectionView: NSView {
     override func mouseUp(with event: NSEvent) {
         guard anchor != nil else { return }
         anchor = nil
-        let rect = selectionRect.integral
+        let rect = selectionRect.intersection(bounds).integral
         selectionRect = .zero
         needsDisplay = true
         if rect.width >= 8, rect.height >= 8 {
-            onFinish?(rect)
+            onFinish?(screen, rect)
         } else {
             onCancel?()
         }

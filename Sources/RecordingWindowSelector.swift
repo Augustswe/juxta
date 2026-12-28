@@ -33,11 +33,13 @@ final class RecordingWindowSelector: NSObject {
 
     private static var active: RecordingWindowSelector?
 
-    private var panel: WindowPickerPanel?
+    private var panels: [WindowPickerPanel] = []
+    private var pickerViews: [WindowPickerView] = []
     private var keyMonitor: Any?
     private var completion: (@MainActor (SCWindow?) -> Void)?
 
     static func select(candidates: [Candidate], completion: @escaping @MainActor (SCWindow?) -> Void) {
+        active?.finish(nil)
         let selector = RecordingWindowSelector()
         active = selector
         selector.begin(candidates: candidates, completion: completion)
@@ -53,34 +55,45 @@ final class RecordingWindowSelector: NSObject {
 
     private func begin(candidates: [Candidate], completion: @escaping @MainActor (SCWindow?) -> Void) {
         self.completion = completion
-        let cgBounds = NSScreen.screens.reduce(CGRect.null) { $0.union(ScreenGeometry.cgRect(fromAppKit: $1.frame)) }
-        let frame = ScreenGeometry.appKitRect(fromCG: cgBounds)
+        let mouseCG = ScreenGeometry.cgPoint(fromAppKit: NSEvent.mouseLocation)
+        var createdPanels: [WindowPickerPanel] = []
+        var createdViews: [WindowPickerView] = []
 
-        let panel = WindowPickerPanel(
-            contentRect: frame,
-            styleMask: [.borderless, .nonactivatingPanel],
-            backing: .buffered,
-            defer: false
-        )
-        panel.level = .screenSaver
-        panel.isOpaque = false
-        panel.backgroundColor = .clear
-        panel.hasShadow = false
-        panel.ignoresMouseEvents = false
-        panel.acceptsMouseMovedEvents = true
-        panel.hidesOnDeactivate = false
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
-        panel.isReleasedWhenClosed = false
+        for screen in NSScreen.screens {
+            let screenCG = ScreenGeometry.cgRect(fromAppKit: screen.frame)
+            let frame = screen.frame
+            let panel = WindowPickerPanel(
+                contentRect: frame,
+                styleMask: [.borderless, .nonactivatingPanel],
+                backing: .buffered,
+                defer: false
+            )
+            panel.level = .screenSaver
+            panel.isOpaque = false
+            panel.backgroundColor = .clear
+            panel.hasShadow = false
+            panel.ignoresMouseEvents = false
+            panel.acceptsMouseMovedEvents = true
+            panel.hidesOnDeactivate = false
+            panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+            panel.isReleasedWhenClosed = false
+            panel.setFrame(frame, display: false)
 
-        let view = WindowPickerView(
-            frame: NSRect(origin: .zero, size: frame.size),
-            candidates: candidates,
-            contentOrigin: cgBounds.origin
-        )
-        view.onPick = { [weak self] window in self?.finish(window) }
-        view.onCancel = { [weak self] in self?.finish(nil) }
-        panel.contentView = view
-        self.panel = panel
+            let view = WindowPickerView(
+                frame: NSRect(origin: .zero, size: frame.size),
+                candidates: candidates,
+                screenCGFrame: screenCG
+            )
+            view.onPick = { [weak self] window in self?.finish(window) }
+            view.onCancel = { [weak self] in self?.finish(nil) }
+            panel.contentView = view
+
+            createdPanels.append(panel)
+            createdViews.append(view)
+        }
+
+        panels = createdPanels
+        pickerViews = createdViews
 
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             if event.keyCode == 53 {
@@ -90,10 +103,20 @@ final class RecordingWindowSelector: NSObject {
             return event
         }
 
+        for view in pickerViews {
+            view.refreshHover()
+        }
+        for panel in panels {
+            panel.orderFrontRegardless()
+        }
         activateApp()
-        panel.makeKeyAndOrderFront(nil)
-        panel.makeFirstResponder(view)
-        view.refreshHover()
+        if let idx = pickerViews.firstIndex(where: { $0.containsCGPoint(mouseCG) }) {
+            panels[idx].makeKeyAndOrderFront(nil)
+            panels[idx].makeFirstResponder(pickerViews[idx])
+        } else if let firstPanel = panels.first, let firstView = pickerViews.first {
+            firstPanel.makeKeyAndOrderFront(nil)
+            firstPanel.makeFirstResponder(firstView)
+        }
     }
 
     private func finish(_ window: SCWindow?) {
@@ -103,9 +126,12 @@ final class RecordingWindowSelector: NSObject {
             NSEvent.removeMonitor(keyMonitor)
             self.keyMonitor = nil
         }
-        panel?.orderOut(nil)
-        panel?.close()
-        panel = nil
+        for panel in panels {
+            panel.orderOut(nil)
+            panel.close()
+        }
+        panels.removeAll()
+        pickerViews.removeAll()
         RecordingWindowSelector.active = nil
         callback?(window)
     }
@@ -114,6 +140,9 @@ final class RecordingWindowSelector: NSObject {
 private final class WindowPickerPanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
+        frameRect
+    }
 }
 
 @MainActor
@@ -122,7 +151,8 @@ private final class WindowPickerView: NSView {
     var onCancel: (() -> Void)?
 
     private let candidates: [RecordingWindowSelector.Candidate]
-    private let contentOrigin: CGPoint
+    private let screenCGFrame: CGRect
+    private var contentOrigin: CGPoint { screenCGFrame.origin }
     private var hovered: RecordingWindowSelector.Candidate?
     private var trackingAreaRef: NSTrackingArea?
 
@@ -146,9 +176,9 @@ private final class WindowPickerView: NSView {
         return NSCursor(image: image, hotSpot: NSPoint(x: 14, y: 12))
     }()
 
-    init(frame: NSRect, candidates: [RecordingWindowSelector.Candidate], contentOrigin: CGPoint) {
+    init(frame: NSRect, candidates: [RecordingWindowSelector.Candidate], screenCGFrame: CGRect) {
         self.candidates = candidates
-        self.contentOrigin = contentOrigin
+        self.screenCGFrame = screenCGFrame
         super.init(frame: frame)
     }
 
@@ -177,8 +207,13 @@ private final class WindowPickerView: NSView {
         addCursorRect(bounds, cursor: Self.cameraCursor)
     }
 
+    func containsCGPoint(_ cg: CGPoint) -> Bool {
+        screenCGFrame.contains(cg)
+    }
+
     func refreshHover() {
-        hovered = candidate(at: ScreenGeometry.cgPoint(fromAppKit: NSEvent.mouseLocation))
+        let cg = ScreenGeometry.cgPoint(fromAppKit: NSEvent.mouseLocation)
+        hovered = containsCGPoint(cg) ? candidate(at: cg) : nil
         needsDisplay = true
     }
 
@@ -223,11 +258,21 @@ private final class WindowPickerView: NSView {
     }
 
     override func mouseMoved(with event: NSEvent) {
+        if window?.isKeyWindow == false {
+            window?.makeKey()
+        }
         let next = candidate(at: event)
         if next?.window.windowID != hovered?.window.windowID {
             hovered = next
             needsDisplay = true
         }
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        if window?.isKeyWindow == false {
+            window?.makeKey()
+        }
+        refreshHover()
     }
 
     override func mouseExited(with event: NSEvent) {

@@ -635,9 +635,9 @@ final class NoteCenter {
     func showWindow() { windowController().show() }
     func saveNow() { controller?.saveNow() }
 
-    func showAISettings() {
+    func showAISettings(tab: AISettingsController.SettingsTab = .ai) {
         if aiSettings == nil { aiSettings = AISettingsController() }
-        aiSettings?.show()
+        aiSettings?.show(tab: tab)
     }
 
     /// 快捷键：先替前台应用按一次 ⌘C，再把复制到的内容记下来。

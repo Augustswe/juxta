@@ -207,13 +207,14 @@ enum AIClient {
         return URLSession(configuration: configuration)
     }()
 
-    private static func validateScheme(_ url: URL) throws {
+    private static func validateScheme(_ url: URL, allowHTTP: Bool? = nil) throws {
         guard let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http" else {
             throw AIError.badURL
         }
         guard scheme == "http" else { return }
         let host = (url.host ?? "").lowercased()
-        if isLocalHost(host) || UserDefaults.standard.bool(forKey: "aiAllowHTTP") {
+        let allowed = allowHTTP ?? UserDefaults.standard.bool(forKey: "aiAllowHTTP")
+        if isLocalHost(host) || allowed {
             return
         }
         throw AIError.insecureHTTP(host.isEmpty ? "这个地址" : host)
@@ -233,13 +234,13 @@ enum AIClient {
     }
 
     /// 流式请求，逐段返回正文（已去掉思考内容）。
-    static func stream(endpoint: AIEndpoint, messages: [AIMessage]) -> AsyncThrowingStream<String, Error> {
+    static func stream(endpoint: AIEndpoint, messages: [AIMessage], allowHTTP: Bool? = nil) -> AsyncThrowingStream<String, Error> {
         AsyncThrowingStream { continuation in
             let task = Task {
                 do {
                     guard !endpoint.model.isEmpty else { throw AIError.notConfigured }
                     guard let url = endpoint.chatURL else { throw AIError.badURL }
-                    try validateScheme(url)
+                    try validateScheme(url, allowHTTP: allowHTTP)
                     let body = requestBody(model: endpoint.model, messages: messages, stream: true)
                     let (bytes, response) = try await session.bytes(for: request(url, endpoint: endpoint, body: body, timeout: 180))
                     try await check(response, bytes: bytes)
@@ -291,11 +292,11 @@ enum AIClient {
     }
 
     /// 普通（非流式）请求。流式失败时用它重试一次。
-    static func complete(endpoint: AIEndpoint, messages: [AIMessage]) async throws -> String {
+    static func complete(endpoint: AIEndpoint, messages: [AIMessage], allowHTTP: Bool? = nil) async throws -> String {
         do {
             guard !endpoint.model.isEmpty else { throw AIError.notConfigured }
             guard let url = endpoint.chatURL else { throw AIError.badURL }
-            try validateScheme(url)
+            try validateScheme(url, allowHTTP: allowHTTP)
             let body = requestBody(model: endpoint.model, messages: messages, stream: false)
             let (data, response) = try await session.data(for: request(url, endpoint: endpoint, body: body, timeout: 300))
             try checkStatus(response, body: data)
@@ -309,10 +310,10 @@ enum AIClient {
         }
     }
 
-    static func listModels(endpoint: AIEndpoint) async throws -> [String] {
+    static func listModels(endpoint: AIEndpoint, allowHTTP: Bool? = nil) async throws -> [String] {
         do {
             guard let url = endpoint.modelsURL else { throw AIError.badURL }
-            try validateScheme(url)
+            try validateScheme(url, allowHTTP: allowHTTP)
             let (data, response) = try await session.data(for: request(url, endpoint: endpoint, body: nil, timeout: 30))
             try checkStatus(response, body: data)
             guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],

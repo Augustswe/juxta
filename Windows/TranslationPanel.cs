@@ -568,7 +568,27 @@ sealed class TranslationPanelWindow
     {
         if (modelCombo.IsNull) return;
         PInvoke.SendMessage(modelCombo, CbResetContent, 0, 0);
-        var current = Program.Settings.AiModel.Trim();
+        var backend = TranslationRouter.ActiveBackend();
+        if (backend == null)
+        {
+            AddComboString(modelCombo, "配置翻译/AI 接口…");
+            AddComboString(modelCombo, "翻译接口设置…");
+            AddComboString(modelCombo, "AI 接口与整理设置…");
+            PInvoke.SendMessage(modelCombo, CbSetCurSel, 0, 0);
+            return;
+        }
+        if (backend.Config != null)
+        {
+            AddComboString(modelCombo, $"翻译：{backend.Config.Provider.ShortTitle()}");
+            if (AiClient.IsConfigured()) AddComboString(modelCombo, "改用 AI 接口翻译");
+            AddComboString(modelCombo, "翻译接口设置…");
+            AddComboString(modelCombo, "AI 接口与整理设置…");
+            PInvoke.SendMessage(modelCombo, CbSetCurSel, 0, 0);
+            return;
+        }
+
+        var ep = backend.Endpoint!;
+        var current = ep.Model.Trim();
         var items = new List<string>();
         if (!string.IsNullOrEmpty(current)) items.Add(current);
         foreach (var m in cachedModels)
@@ -577,30 +597,35 @@ sealed class TranslationPanelWindow
         }
         if (items.Count == 0)
         {
-            AddComboString(modelCombo, AiClient.IsConfigured() ? "选择模型" : "配置 AI 模型…");
+            AddComboString(modelCombo, "选择模型");
         }
         else
         {
             foreach (var m in items) AddComboString(modelCombo, m);
         }
         AddComboString(modelCombo, "刷新模型列表");
-        AddComboString(modelCombo, "AI 接口设置…");
+        if (backend.IsDedicated && AiClient.IsConfigured()) AddComboString(modelCombo, "改用 AI 接口翻译");
+        AddComboString(modelCombo, "翻译接口设置…");
+        AddComboString(modelCombo, "AI 接口与整理设置…");
         PInvoke.SendMessage(modelCombo, CbSetCurSel, 0, 0);
     }
 
     void PrefetchModelsIfNeeded()
     {
-        var baseUrl = Program.Settings.AiEndpoint.Trim();
+        var backend = TranslationRouter.ActiveBackend();
+        if (backend?.Endpoint == null) return;
+        var ep = backend.Endpoint;
+        var baseUrl = ep.BaseUrl.Trim();
         if (string.IsNullOrEmpty(baseUrl) || (baseUrl == modelsLoadedBase && cachedModels.Count > 0)) return;
-        var ep = AiClient.CurrentEndpoint();
         modelCts?.Cancel();
         modelCts = new CancellationTokenSource();
         var ct = modelCts.Token;
+        bool allowHttp = backend.AllowHttp;
         _ = Task.Run(async () =>
         {
             try
             {
-                var list = await AiClient.ListModelsAsync(ep, ct);
+                var list = await AiClient.ListModelsAsync(ep, ct, allowHttp);
                 Program.RunOnUi(() =>
                 {
                     if (Current != this) return;
@@ -627,10 +652,27 @@ sealed class TranslationPanelWindow
             PInvoke.SendMessage(modelCombo, 0x0148, (nuint)sel, (nint)p); // CB_GETLBTEXT
         }
         var title = new string(buf, 0, len).Trim();
-        if (title is "AI 接口设置…" or "配置 AI 模型…")
+        if (title is "翻译接口设置…" or "配置翻译/AI 接口…")
         {
             RefreshModelMenu();
-            AiSettingsWindow.Open();
+            AiSettingsWindow.Open(0);
+            return;
+        }
+        if (title == "AI 接口与整理设置…")
+        {
+            RefreshModelMenu();
+            AiSettingsWindow.Open(1);
+            return;
+        }
+        if (title == "改用 AI 接口翻译")
+        {
+            Program.Settings.TranslationApiEnabled = false;
+            Program.SaveSettings();
+            modelsLoadedBase = "";
+            cachedModels = [];
+            RefreshModelMenu();
+            PrefetchModelsIfNeeded();
+            SetStatus("已切换为使用 AI 接口翻译");
             return;
         }
         if (title == "刷新模型列表")
@@ -641,8 +683,16 @@ sealed class TranslationPanelWindow
             SetStatus("正在刷新模型列表…");
             return;
         }
-        if (title == "选择模型") return;
-        Program.Settings.AiModel = title;
+        if (title == "选择模型" || title.StartsWith("翻译：", StringComparison.Ordinal))
+        {
+            RefreshModelMenu();
+            return;
+        }
+        var backend = TranslationRouter.ActiveBackend();
+        if (backend != null && backend.IsDedicated && backend.Endpoint != null)
+            Program.Settings.TranslationApiModel = title;
+        else
+            Program.Settings.AiModel = title;
         Program.SaveSettings();
         RefreshModelMenu();
         SetStatus($"已切换模型：{title}");
@@ -712,14 +762,15 @@ sealed class TranslationPanelWindow
             PInvoke.SetFocus(inputEdit);
             return;
         }
-        if (!AiClient.IsConfigured())
+        var backend = TranslationRouter.ActiveBackend();
+        if (backend == null)
         {
             var res = PInvoke.MessageBox(
                 Handle,
-                "翻译需要先在「AI 接口与整理设置…」填写兼容 OpenAI 的接口地址与模型。",
-                "需要配置 AI 接口",
+                "可以在「翻译接口」单独配置 DeepL / Azure / Google / 百度 / 有道 / DeepLX / 独立模型，也可以在「AI 接口与整理」配置通用大模型（配置任意一个即可使用翻译）。",
+                "需要先配置翻译或 AI 接口",
                 MESSAGEBOX_STYLE.MB_OKCANCEL | MESSAGEBOX_STYLE.MB_ICONINFORMATION);
-            if (res == MESSAGEBOX_RESULT.IDOK) AiSettingsWindow.Open();
+            if (res == MESSAGEBOX_RESULT.IDOK) AiSettingsWindow.Open(0);
             return;
         }
 
@@ -729,7 +780,6 @@ sealed class TranslationPanelWindow
         lastOutputFormat = resolvedFormat;
         lastInputText = text;
         lastTranslatedText = "";
-        var endpoint = AiClient.CurrentEndpoint();
 
         if (viewMode == ViewMode.Source)
         {
@@ -752,7 +802,7 @@ sealed class TranslationPanelWindow
             try
             {
                 var result = await DocumentTranslator.TranslateAsync(
-                    text, source, target, resolvedFormat, endpoint,
+                    text, source, target, resolvedFormat, backend,
                     (cur, total) => Program.RunOnUi(() =>
                     {
                         if (Current == this && running && generation == gen)

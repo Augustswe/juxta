@@ -5,6 +5,7 @@ using System.Net;
 using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Runtime.CompilerServices;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -159,16 +160,17 @@ static class AiClient
         Model = Program.Settings.AiModel.Trim(),
     };
 
-    static void ValidateUri(string urlText, out Uri uri)
+    static void ValidateUri(string urlText, out Uri uri, bool? allowHttpOverride = null)
     {
         if (!Uri.TryCreate(urlText, UriKind.Absolute, out uri!) ||
             (uri.Scheme != Uri.UriSchemeHttps && uri.Scheme != Uri.UriSchemeHttp))
         {
             throw new InvalidOperationException("接口地址看起来不对，一般形如 https://api.example.com/v1");
         }
-        if (uri.Scheme == Uri.UriSchemeHttp && !IsLocalHost(uri.Host) && !Program.Settings.AiAllowHttp)
+        bool allowHttp = allowHttpOverride ?? Program.Settings.AiAllowHttp;
+        if (uri.Scheme == Uri.UriSchemeHttp && !IsLocalHost(uri.Host) && !allowHttp)
         {
-            throw new InvalidOperationException($"默认只允许 https 接口；{uri.Host} 用的是 HTTP。如果这是内网服务，请在「AI 整理设置…」里勾选「允许 HTTP 明文接口」");
+            throw new InvalidOperationException($"默认只允许 https 接口；{uri.Host} 用的是 HTTP。如果这是内网服务，请在设置里勾选「允许 HTTP 明文接口」");
         }
     }
 
@@ -235,11 +237,12 @@ static class AiClient
     public static async IAsyncEnumerable<string> StreamAsync(
         AiEndpoint endpoint,
         List<AiMessage> messages,
-        [EnumeratorCancellation] CancellationToken ct = default)
+        [EnumeratorCancellation] CancellationToken ct = default,
+        bool? allowHttpOverride = null)
     {
         if (string.IsNullOrWhiteSpace(endpoint.Model))
             throw new InvalidOperationException("还没有设置接口地址和模型");
-        ValidateUri(endpoint.ChatUrl, out var uri);
+        ValidateUri(endpoint.ChatUrl, out var uri, allowHttpOverride);
         using var req = MakeRequest(uri, endpoint, BuildBody(endpoint.Model.Trim(), messages, stream: true));
         using var resp = await Client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct);
         if (!resp.IsSuccessStatusCode)
@@ -329,11 +332,11 @@ static class AiClient
         if (!produced) throw new InvalidOperationException("模型没有返回内容");
     }
 
-    public static async Task<string> CompleteAsync(AiEndpoint endpoint, List<AiMessage> messages, CancellationToken ct = default)
+    public static async Task<string> CompleteAsync(AiEndpoint endpoint, List<AiMessage> messages, CancellationToken ct = default, bool? allowHttpOverride = null)
     {
         if (string.IsNullOrWhiteSpace(endpoint.Model))
             throw new InvalidOperationException("还没有设置接口地址和模型");
-        ValidateUri(endpoint.ChatUrl, out var uri);
+        ValidateUri(endpoint.ChatUrl, out var uri, allowHttpOverride);
         using var req = MakeRequest(uri, endpoint, BuildBody(endpoint.Model.Trim(), messages, stream: false));
         using var resp = await Client.SendAsync(req, ct);
         var json = await resp.Content.ReadAsStringAsync(ct);
@@ -348,9 +351,9 @@ static class AiClient
         return visible;
     }
 
-    public static async Task<List<string>> ListModelsAsync(AiEndpoint endpoint, CancellationToken ct = default)
+    public static async Task<List<string>> ListModelsAsync(AiEndpoint endpoint, CancellationToken ct = default, bool? allowHttpOverride = null)
     {
-        ValidateUri(endpoint.ModelsUrl, out var uri);
+        ValidateUri(endpoint.ModelsUrl, out var uri, allowHttpOverride);
         using var req = MakeRequest(uri, endpoint, body: null);
         using var resp = await Client.SendAsync(req, ct);
         var json = await resp.Content.ReadAsStringAsync(ct);
@@ -667,7 +670,7 @@ static class DocumentTranslator
     sealed record PreparedDocument(string Leading, List<Chunk> Chunks);
     sealed record Piece(string Text, string Separator);
 
-    public static async Task<string> TranslateAsync(
+    public static Task<string> TranslateAsync(
         string text,
         TranslationLanguage? source,
         TranslationLanguage target,
@@ -677,8 +680,32 @@ static class DocumentTranslator
         Action<string>? onPartial,
         CancellationToken ct)
     {
+        return TranslateAsync(
+            text, source, target, format,
+            TranslationBackend.FromOpenAi(endpoint, Program.Settings.AiAllowHttp, isDedicated: false),
+            onProgress, onPartial, ct);
+    }
+
+    static int MaxCharacters(TranslationBackend backend) => backend.Config?.Provider switch
+    {
+        TranslationProviderKind.Baidu => 1800,
+        TranslationProviderKind.Youdao => 3000,
+        _ => MaxChunkCharacters,
+    };
+
+    public static async Task<string> TranslateAsync(
+        string text,
+        TranslationLanguage? source,
+        TranslationLanguage target,
+        TranslationFormat format,
+        TranslationBackend backend,
+        Action<int, int> onProgress,
+        Action<string>? onPartial,
+        CancellationToken ct)
+    {
         if (string.IsNullOrEmpty(text)) return text;
-        var prepared = Prepare(text, format);
+        int chunkLimit = MaxCharacters(backend);
+        var prepared = Prepare(text, format, chunkLimit);
         int total = prepared.Chunks.Count(c => c.Translatable);
         if (total == 0) return text;
 
@@ -697,42 +724,56 @@ static class DocumentTranslator
             }
             current++;
             onProgress(current, total);
-            var prompt = MakePrompt(source, target, format, current, total);
-            var messages = new List<AiMessage>
-            {
-                AiMessage.System(prompt),
-                AiMessage.User(AiMessagePart.FromText(chunk.Text)),
-            };
             string leading = new([.. chunk.Text.TakeWhile(c => char.IsWhiteSpace(c) && c != '\n' && c != '\r')]);
             string trailing = new([.. chunk.Text.Reverse().TakeWhile(c => char.IsWhiteSpace(c) && c != '\n' && c != '\r').Reverse()]);
 
-            var streamed = new StringBuilder();
-            bool gotChunk = false;
-            try
+            string core;
+            if (backend.Config != null)
             {
-                await foreach (var delta in AiClient.StreamAsync(endpoint, messages, ct))
+                if (current > 1 && backend.Config.Provider == TranslationProviderKind.Baidu) await Task.Delay(1050, ct);
+                else if (current > 1 && backend.Config.Provider == TranslationProviderKind.Youdao) await Task.Delay(350, ct);
+                var inner = chunk.Text.Trim();
+                var result = await TranslationClient.TranslateAsync(inner, source, target, backend.Config, ct, isHtml: format == TranslationFormat.Html);
+                var trimmed = result.Trim();
+                core = format == TranslationFormat.Markdown ? RestoreMarkdownPrefixes(inner, trimmed) : trimmed;
+            }
+            else
+            {
+                var endpoint = backend.Endpoint!;
+                var prompt = MakePrompt(source, target, format, current, total);
+                var messages = new List<AiMessage>
                 {
-                    ct.ThrowIfCancellationRequested();
-                    streamed.Append(delta);
-                    gotChunk = true;
-                    onPartial?.Invoke(RenderPrefix(prepared, translated, index, leading + streamed.ToString().Trim('\r', '\n')));
+                    AiMessage.System(prompt),
+                    AiMessage.User(AiMessagePart.FromText(chunk.Text)),
+                };
+                var streamed = new StringBuilder();
+                bool gotChunk = false;
+                try
+                {
+                    await foreach (var delta in AiClient.StreamAsync(endpoint, messages, ct, backend.AllowHttp))
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        streamed.Append(delta);
+                        gotChunk = true;
+                        onPartial?.Invoke(RenderPrefix(prepared, translated, index, leading + streamed.ToString().Trim('\r', '\n')));
+                    }
                 }
-            }
-            catch (OperationCanceledException)
-            {
-                throw;
-            }
-            catch
-            {
-                if (gotChunk) throw;
-                var fallback = await AiClient.CompleteAsync(endpoint, messages, ct);
-                streamed.Clear();
-                streamed.Append(fallback);
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch
+                {
+                    if (gotChunk) throw;
+                    var fallback = await AiClient.CompleteAsync(endpoint, messages, ct, backend.AllowHttp);
+                    streamed.Clear();
+                    streamed.Append(fallback);
+                }
+                core = streamed.ToString().Trim();
             }
 
             ct.ThrowIfCancellationRequested();
-            var core = streamed.ToString().Trim();
-            if (core.Length == 0) throw new InvalidOperationException("模型没有返回内容");
+            if (core.Length == 0) throw new InvalidOperationException("翻译接口没有返回内容");
             translated[index] = leading + core + trailing;
             onPartial?.Invoke(RenderPrefix(prepared, translated, index, null));
         }
@@ -786,7 +827,7 @@ static class DocumentTranslator
         return string.Join("\n", parts);
     }
 
-    static PreparedDocument Prepare(string text, TranslationFormat format)
+    static PreparedDocument Prepare(string text, TranslationFormat format, int maxCharacters)
     {
         var normalized = text.Replace("\r\n", "\n");
         var lines = normalized.Split('\n');
@@ -860,9 +901,9 @@ static class DocumentTranslator
                 idx++;
                 continue;
             }
-            if (unit.Text.Length > MaxChunkCharacters)
+            if (unit.Text.Length > maxCharacters)
             {
-                var pieces = SplitOversized(unit.Text, format);
+                var pieces = SplitOversized(unit.Text, format, maxCharacters);
                 for (int p = 0; p < pieces.Count; p++)
                 {
                     var sep = p == pieces.Count - 1 ? unit.SeparatorAfter : pieces[p].Separator;
@@ -877,7 +918,7 @@ static class DocumentTranslator
             while (next < units.Count && !units[next].Skip)
             {
                 var cand = units[next];
-                if (combined.Length + sepAfter.Length + cand.Text.Length > MaxChunkCharacters) break;
+                if (combined.Length + sepAfter.Length + cand.Text.Length > maxCharacters) break;
                 combined += sepAfter + cand.Text;
                 sepAfter = cand.SeparatorAfter;
                 next++;
@@ -888,10 +929,27 @@ static class DocumentTranslator
         return new PreparedDocument(leading, chunks);
     }
 
+    static readonly Regex MarkdownLinePrefixRegex = new(@"^(\s*(?:#{1,6}|>|[-*+]|\d+\.)\s+)", RegexOptions.Compiled);
+
     static bool IsSkippableBlock(string text, TranslationFormat format)
     {
         var trimmed = text.Trim();
         if (trimmed.Length == 0) return false;
+        if (!trimmed.Contains('\n'))
+        {
+            var lower = trimmed.ToLowerInvariant();
+            if ((lower.StartsWith("http://", StringComparison.Ordinal) || lower.StartsWith("https://", StringComparison.Ordinal))
+                && !trimmed.Contains(' '))
+            {
+                return true;
+            }
+            if (format is TranslationFormat.Markdown or TranslationFormat.Auto)
+            {
+                var compact = trimmed.Replace(" ", "");
+                if (compact.Length >= 3 && (compact.All(c => c == '-') || compact.All(c => c == '*') || compact.All(c => c == '_')))
+                    return true;
+            }
+        }
         if (format is TranslationFormat.Markdown or TranslationFormat.Auto)
         {
             var lines = trimmed.Split('\n');
@@ -917,7 +975,33 @@ static class DocumentTranslator
         return false;
     }
 
-    static List<Piece> SplitOversized(string text, TranslationFormat format)
+    static string RestoreMarkdownPrefixes(string source, string translated)
+    {
+        var srcLines = source.Split('\n');
+        var tgtLines = translated.Split('\n');
+        if (srcLines.Length != tgtLines.Length) return translated;
+        var output = new string[srcLines.Length];
+        for (int i = 0; i < srcLines.Length; i++)
+        {
+            var m = MarkdownLinePrefixRegex.Match(srcLines[i]);
+            if (m.Success)
+            {
+                var prefix = m.Groups[1].Value;
+                var marker = prefix.Trim();
+                var body = tgtLines[i].TrimStart();
+                if (body.StartsWith(marker, StringComparison.Ordinal))
+                {
+                    body = body[marker.Length..].TrimStart();
+                    output[i] = prefix + body;
+                    continue;
+                }
+            }
+            output[i] = tgtLines[i];
+        }
+        return string.Join("\n", output);
+    }
+
+    static List<Piece> SplitOversized(string text, TranslationFormat format, int maxCharacters)
     {
         if (text.Contains('\n'))
         {
@@ -927,7 +1011,7 @@ static class DocumentTranslator
             int currentLen = 0;
             foreach (var line in lines)
             {
-                if (line.Length > MaxChunkCharacters)
+                if (line.Length > maxCharacters)
                 {
                     if (currentLines.Count > 0)
                     {
@@ -935,13 +1019,13 @@ static class DocumentTranslator
                         currentLines.Clear();
                         currentLen = 0;
                     }
-                    var split = SplitLongLine(line, format);
+                    var split = SplitLongLine(line, format, maxCharacters);
                     for (int i = 0; i < split.Count; i++)
                         pieces.Add(new Piece(split[i], i == split.Count - 1 ? "\n" : ""));
                     continue;
                 }
                 int added = currentLines.Count == 0 ? line.Length : line.Length + 1;
-                if (currentLen + added > MaxChunkCharacters && currentLines.Count > 0)
+                if (currentLen + added > maxCharacters && currentLines.Count > 0)
                 {
                     pieces.Add(new Piece(string.Join("\n", currentLines), "\n"));
                     currentLines = [line];
@@ -956,12 +1040,12 @@ static class DocumentTranslator
             if (currentLines.Count > 0) pieces.Add(new Piece(string.Join("\n", currentLines), "\n"));
             return pieces;
         }
-        return SplitLongLine(text, format).Select(p => new Piece(p, "")).ToList();
+        return SplitLongLine(text, format, maxCharacters).Select(p => new Piece(p, "")).ToList();
     }
 
-    static List<string> SplitLongLine(string line, TranslationFormat format)
+    static List<string> SplitLongLine(string line, TranslationFormat format, int maxCharacters)
     {
-        if (line.Length <= MaxChunkCharacters) return [line];
+        if (line.Length <= maxCharacters) return [line];
         var breaks = new HashSet<char> { '.', '!', '?', '。', '！', '？', ';', '；' };
         var pieces = new List<string>();
         int start = 0;
@@ -973,7 +1057,7 @@ static class DocumentTranslator
             count++;
             if (format == TranslationFormat.Html && c == '>') lastBreak = i + 1;
             else if (format != TranslationFormat.Html && breaks.Contains(c)) lastBreak = i + 1;
-            if (count >= MaxChunkCharacters)
+            if (count >= maxCharacters)
             {
                 int cut = lastBreak ?? (i + 1);
                 if (cut > start)

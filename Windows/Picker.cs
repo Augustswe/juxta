@@ -434,11 +434,12 @@ sealed class ScreenshotPicker
             }
             if (!captured || IsMostlyBlank(image))
             {
-                var src = LocalRect(bounds);
-                src.Intersect(new Rectangle(0, 0, snapshot.Width, snapshot.Height));
+                var localBounds = LocalRect(bounds);
+                var src = Rectangle.Intersect(localBounds, new Rectangle(0, 0, snapshot.Width, snapshot.Height));
                 if (src.Width > 0 && src.Height > 0)
                 {
-                    g.DrawImage(snapshot, new Rectangle(0, 0, bounds.Width, bounds.Height), src, GraphicsUnit.Pixel);
+                    var dest = new Rectangle(src.X - localBounds.X, src.Y - localBounds.Y, src.Width, src.Height);
+                    g.DrawImage(snapshot, dest, src, GraphicsUnit.Pixel);
                     captured = true;
                 }
                 else

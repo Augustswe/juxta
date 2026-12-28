@@ -45,6 +45,11 @@ final class ScreenRecorder: NSObject {
 
     func start() {
         guard !isRecording, !stopping, !choosing else { return }
+        if ScreenshotEditor.shared.hasOpenEditor {
+            ScreenshotEditor.shared.focusOpenEditor()
+            HUD.shared.show("请先完成或取消当前截图")
+            return
+        }
         ScreenshotSelector.cancelActive()
         guard CaptureHub.shared.prepareScreenCapture(feature: "录制屏幕") else { return }
         guard let screen = ScreenLocator.underMouse() ?? NSScreen.main else {
@@ -69,12 +74,12 @@ final class ScreenRecorder: NSObject {
                     await self?.chooseWindow()
                 }
             case .region:
-                RecordingRegionSelector.select(on: screen) { [weak self] rect in
+                RecordingRegionSelector.select { [weak self] outcome in
                     guard let self else { return }
                     self.choosing = false
                     self.restorePreviousApp()
-                    guard let rect else { return }
-                    self.begin(.region(screen, rect))
+                    guard let (pickedScreen, rect) = outcome else { return }
+                    self.begin(.region(pickedScreen, rect))
                 }
             }
         }
@@ -212,16 +217,20 @@ final class ScreenRecorder: NSObject {
     }
 
     private func displayScale(for window: SCWindow) -> CGFloat {
-        var best: (scale: CGFloat, area: CGFloat)?
+        Self.bestScreen(for: window.frame)?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
+    }
+
+    private static func bestScreen(for cgRect: CGRect) -> NSScreen? {
+        var best: (screen: NSScreen, area: CGFloat)?
         for screen in NSScreen.screens {
-            let overlap = ScreenGeometry.cgRect(fromAppKit: screen.frame).intersection(window.frame)
+            let overlap = ScreenGeometry.cgRect(fromAppKit: screen.frame).intersection(cgRect)
             guard !overlap.isNull, overlap.width > 0, overlap.height > 0 else { continue }
             let area = overlap.width * overlap.height
             if best == nil || area > best!.area {
-                best = (screen.backingScaleFactor, area)
+                best = (screen, area)
             }
         }
-        return best?.scale ?? NSScreen.main?.backingScaleFactor ?? 2
+        return best?.screen
     }
 
     private func beginCapture(_ target: Target) async {
@@ -274,7 +283,7 @@ final class ScreenRecorder: NSObject {
                         }
                     }
                     // macOS 13 没有单帧抓取接口，只能按窗口所在的屏幕区域录。
-                    guard let screen = ScreenLocator.underMouse() ?? NSScreen.main else {
+                    guard let screen = Self.bestScreen(for: window.frame) ?? ScreenLocator.underMouse() ?? NSScreen.main else {
                         throw NSError(domain: "local.tietu.pin", code: 7)
                     }
                     let cgFrame = ScreenGeometry.cgRect(fromAppKit: screen.frame)

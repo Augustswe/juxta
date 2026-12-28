@@ -134,6 +134,15 @@ final class CaptureHub {
 
     /// 截图：鼠标移到窗口上高亮，单击截这个窗口；按住拖动框选区域。
     func captureRegion(intoNote: Bool = false) {
+        if ScreenshotSelector.isActive || isCapturingWindow || ScreenshotEditor.shared.hasOpenEditor {
+            if ScreenshotSelector.isActive {
+                ScreenshotSelector.focusActive()
+            } else if ScreenshotEditor.shared.hasOpenEditor {
+                ScreenshotEditor.shared.focusOpenEditor()
+            }
+            HUD.shared.show("请先完成或取消当前截图")
+            return
+        }
         ScreenRecorder.shared.cancelChoosing()
         guard prepareScreenCapture(feature: "截图") else { return }
         ScreenshotSelector.begin { [weak self] result in
@@ -147,8 +156,10 @@ final class CaptureHub {
                     anchorFrame: ScreenGeometry.appKitRect(fromCG: frame)
                 )
             case .window(let window, let title, let crop, let frame):
+                self.isCapturingWindow = true
                 Task { @MainActor [weak self] in
                     guard let self else { return }
+                    defer { self.isCapturingWindow = false }
                     if let captured = await ScreenshotSelector.captureWindow(window, crop: crop) {
                         let anchorFrame: NSRect
                         if let local = captured.localContentFrame {
@@ -190,8 +201,16 @@ final class CaptureHub {
     }
 
     func captureFullScreen() {
+        if ScreenshotSelector.isActive || isCapturingWindow || ScreenshotEditor.shared.hasOpenEditor {
+            if ScreenshotSelector.isActive {
+                ScreenshotSelector.focusActive()
+            } else if ScreenshotEditor.shared.hasOpenEditor {
+                ScreenshotEditor.shared.focusOpenEditor()
+            }
+            HUD.shared.show("请先完成或取消当前截图")
+            return
+        }
         ScreenRecorder.shared.cancelChoosing()
-        ScreenshotSelector.cancelActive()
         guard prepareScreenCapture(feature: "截取整个屏幕") else { return }
         guard let screen = ScreenLocator.underMouse() ?? NSScreen.main,
               let displayID = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID,
@@ -233,6 +252,7 @@ final class CaptureHub {
     private var avoidCaptureAPI = false
     private var showingPermissionHelp = false
     private var relaunching = false
+    private var isCapturingWindow = false
     private var activationObserver: NSObjectProtocol?
 
     /// 当前这次启动还没有录屏权限时，不要反复调用截屏接口，否则系统权限框会一直出现。

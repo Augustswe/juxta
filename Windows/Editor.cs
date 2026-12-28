@@ -1106,7 +1106,7 @@ sealed class ScreenshotEditor
                 HandleBarClick(hit.Id, point);
                 return;
             }
-            if (!fullScreen) StartWindowDrag();
+            StartWindowDrag();
             return;
         }
 
@@ -1133,13 +1133,13 @@ sealed class ScreenshotEditor
                     return;
                 }
             }
-            if (!fullScreen) StartWindowDrag();
+            StartWindowDrag();
             return;
         }
 
         if (!canvasRect.Contains(point))
         {
-            if (!fullScreen) StartWindowDrag();
+            StartWindowDrag();
             return;
         }
 
@@ -1174,7 +1174,7 @@ sealed class ScreenshotEditor
         selectedIndex = -1;
         if (tool == null)
         {
-            if (!fullScreen) StartWindowDrag();
+            StartWindowDrag();
             Render();
             return;
         }
@@ -2517,16 +2517,31 @@ sealed class ScreenshotEditor
         {
             TranslationLanguage.SavedTarget = TranslationLanguage.All.First(l => l.Id == commonIds[cmd - 100]);
             TranslationPanelWindow.SyncTargetLanguage();
+            RestartInlineTranslation();
         }
         else if (cmd >= 200 && cmd < 200 + others.Length)
         {
             TranslationLanguage.SavedTarget = others[cmd - 200];
             TranslationPanelWindow.SyncTargetLanguage();
+            RestartInlineTranslation();
         }
         else if (cmd == 999)
         {
             TranslationPanelWindow.Show();
         }
+    }
+
+    void RestartInlineTranslation()
+    {
+        if (translationRunning)
+        {
+            CancelInlineTranslation();
+        }
+        else if (translationBubbles.Count > 0)
+        {
+            ClearTranslationBubbles();
+        }
+        ToggleInlineTranslation();
     }
 
     void ToggleInlineTranslation()
@@ -2541,14 +2556,15 @@ sealed class ScreenshotEditor
             ClearTranslationBubbles();
             return;
         }
-        if (!AiClient.IsConfigured())
+        var backend = TranslationRouter.ActiveBackend();
+        if (backend == null)
         {
             var res = PInvoke.MessageBox(
                 Handle,
-                "翻译需要先在「AI 接口与整理设置…」填写兼容 OpenAI 的接口地址和模型。",
-                "需要配置 AI 接口",
+                "可以在「翻译接口」单独配置 DeepL / Azure / Google / 百度 / 有道 / DeepLX / 独立模型，也可以在「AI 接口与整理」配置通用大模型（配置任意一个即可使用翻译）。",
+                "需要先配置翻译或 AI 接口",
                 MESSAGEBOX_STYLE.MB_OKCANCEL | MESSAGEBOX_STYLE.MB_ICONINFORMATION);
-            if (res == MESSAGEBOX_RESULT.IDOK) AiSettingsWindow.Open();
+            if (res == MESSAGEBOX_RESULT.IDOK) AiSettingsWindow.Open(0);
             return;
         }
 
@@ -2558,7 +2574,6 @@ sealed class ScreenshotEditor
         translationCts = new CancellationTokenSource();
         var ct = translationCts.Token;
         var target = TranslationLanguage.SavedTarget;
-        var endpoint = AiClient.CurrentEndpoint();
         var chosenLines = ocrMode && ocrSelected.Count > 0
             ? ocrSelected.OrderBy(i => i).Select(i => ocrLines[i]).ToList()
             : null;
@@ -2587,15 +2602,14 @@ sealed class ScreenshotEditor
                 }
                 var blocks = WinOcr.TextBlocks(lines);
                 var results = new List<TranslationBubble>();
-                foreach (var block in blocks)
+                if (backend.Config != null)
                 {
-                    ct.ThrowIfCancellationRequested();
-                    var translated = await AiClient.CompleteAsync(endpoint,
-                    [
-                        AiMessage.System($"你是专业翻译助手。请把用户提供的文本翻译成{target.Prompt}。只输出译文本身，不要加任何解释或前缀。"),
-                        AiMessage.User(AiMessagePart.FromText(block.Text)),
-                    ], ct);
-                    results.Add(new TranslationBubble(block.Box, translated.Trim()));
+                    var translated = await TranslationClient.TranslateBatchAsync(blocks.Select(b => b.Text).ToList(), null, target, backend.Config, ct);
+                    for (int i = 0; i < blocks.Count && i < translated.Count; i++)
+                    {
+                        if (!string.IsNullOrWhiteSpace(translated[i]))
+                            results.Add(new TranslationBubble(blocks[i].Box, translated[i].Trim()));
+                    }
                     var snapshot = new List<TranslationBubble>(results);
                     Program.RunOnUi(() =>
                     {
@@ -2604,6 +2618,28 @@ sealed class ScreenshotEditor
                         LayoutTranslationBubbles();
                         Render();
                     });
+                }
+                else
+                {
+                    var endpoint = backend.Endpoint!;
+                    foreach (var block in blocks)
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        var translated = await AiClient.CompleteAsync(endpoint,
+                        [
+                            AiMessage.System($"你是专业翻译助手。请把用户提供的文本翻译成{target.Prompt}。只输出译文本身，不要加任何解释或前缀。"),
+                            AiMessage.User(AiMessagePart.FromText(block.Text)),
+                        ], ct, backend.AllowHttp);
+                        results.Add(new TranslationBubble(block.Box, translated.Trim()));
+                        var snapshot = new List<TranslationBubble>(results);
+                        Program.RunOnUi(() =>
+                        {
+                            if (Current != this || !translationRunning || ct.IsCancellationRequested) return;
+                            translationBubbles = snapshot;
+                            LayoutTranslationBubbles();
+                            Render();
+                        });
+                    }
                 }
                 Program.RunOnUi(() =>
                 {

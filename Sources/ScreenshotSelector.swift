@@ -31,13 +31,23 @@ final class ScreenshotSelector: NSObject {
 
     private static var active: ScreenshotSelector?
 
-    private var panel: ScreenshotPickerPanel?
-    private var pickerView: ScreenshotPickerView?
+    static var isActive: Bool { active != nil }
+
+    static func focusActive() {
+        active?.focusUnderMouse()
+    }
+
+    private var panels: [ScreenshotPickerPanel] = []
+    private var pickerViews: [ScreenshotPickerView] = []
     private var keyMonitor: Any?
+    private var flagsMonitor: Any?
     private var completion: (@MainActor (Result?) -> Void)?
 
     static func begin(completion: @escaping @MainActor (Result?) -> Void) {
-        active?.finish(nil)
+        guard active == nil else {
+            active?.focusUnderMouse()
+            return
+        }
         let selector = ScreenshotSelector()
         active = selector
         selector.prepare(completion: completion)
@@ -50,14 +60,38 @@ final class ScreenshotSelector: NSObject {
         return true
     }
 
+    private func focusUnderMouse() {
+        activateApp()
+        let mouseCG = ScreenGeometry.cgPoint(fromAppKit: NSEvent.mouseLocation)
+        for panel in panels {
+            panel.orderFrontRegardless()
+        }
+        if let idx = pickerViews.firstIndex(where: { $0.containsCGPoint(mouseCG) }) {
+            panels[idx].makeKeyAndOrderFront(nil)
+            panels[idx].makeFirstResponder(pickerViews[idx])
+            pickerViews[idx].refreshHover()
+        } else if let firstPanel = panels.first, let firstView = pickerViews.first {
+            firstPanel.makeKeyAndOrderFront(nil)
+            firstPanel.makeFirstResponder(firstView)
+        }
+    }
+
     private func prepare(completion: @escaping @MainActor (Result?) -> Void) {
         self.completion = completion
         let shots = Self.captureScreenShots()
+        guard !shots.isEmpty else {
+            finish(nil)
+            return
+        }
         show(targets: [], shots: shots)
+        guard !self.pickerViews.isEmpty else {
+            finish(nil)
+            return
+        }
         Task { @MainActor [weak self] in
             guard let self else { return }
             let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-            guard ScreenshotSelector.active === self, self.completion != nil, let view = self.pickerView else { return }
+            guard ScreenshotSelector.active === self, self.completion != nil, !self.pickerViews.isEmpty else { return }
             let candidates = content.map { ScreenRecorder.windowCandidates(in: $0) } ?? []
             let baseTargets = candidates.map { candidate in
                 ScreenshotTarget(
@@ -68,7 +102,9 @@ final class ScreenshotSelector: NSObject {
                     regionTitle: nil
                 )
             }
-            view.updateTargets(baseTargets)
+            for view in self.pickerViews {
+                view.updateTargets(baseTargets)
+            }
 
             var browserQueries: [(index: Int, pid: pid_t, bundleID: String, frame: CGRect, title: String)] = []
             for (index, candidate) in candidates.enumerated() {
@@ -121,7 +157,9 @@ final class ScreenshotSelector: NSObject {
                     regionTitle: nil
                 ))
             }
-            view.updateTargets(enriched)
+            for view in self.pickerViews {
+                view.updateTargets(enriched)
+            }
         }
     }
 
@@ -140,63 +178,62 @@ final class ScreenshotSelector: NSObject {
     }
 
     private func show(targets: [ScreenshotTarget], shots: [ScreenshotScreenShot]) {
-        let cgBounds = NSScreen.screens.reduce(CGRect.null) { $0.union(ScreenGeometry.cgRect(fromAppKit: $1.frame)) }
-        let frame = ScreenGeometry.appKitRect(fromCG: cgBounds)
+        let mouseCG = ScreenGeometry.cgPoint(fromAppKit: NSEvent.mouseLocation)
+        var createdPanels: [ScreenshotPickerPanel] = []
+        var createdViews: [ScreenshotPickerView] = []
 
-        let panel = ScreenshotPickerPanel(
-            contentRect: frame,
-            styleMask: [.borderless, .nonactivatingPanel],
-            backing: .buffered,
-            defer: false
-        )
-        panel.level = .screenSaver
-        panel.animationBehavior = .none
-        panel.isOpaque = false
-        panel.backgroundColor = .clear
-        panel.hasShadow = false
-        panel.ignoresMouseEvents = false
-        panel.acceptsMouseMovedEvents = true
-        panel.hidesOnDeactivate = false
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
-        panel.isReleasedWhenClosed = false
-        panel.setFrame(frame, display: false)
-
-        let root = NSView(frame: NSRect(origin: .zero, size: frame.size))
-        root.wantsLayer = true
-        let frozenView = NSView(frame: root.bounds)
-        frozenView.wantsLayer = true
-        frozenView.autoresizingMask = [.width, .height]
         for shot in shots {
-            let appKitShot = ScreenGeometry.appKitRect(fromCG: shot.frame)
-            let subFrame = NSRect(
-                x: appKitShot.minX - frame.minX,
-                y: appKitShot.minY - frame.minY,
-                width: appKitShot.width,
-                height: appKitShot.height
+            let panelFrame = ScreenGeometry.appKitRect(fromCG: shot.frame)
+            let panel = ScreenshotPickerPanel(
+                contentRect: panelFrame,
+                styleMask: [.borderless, .nonactivatingPanel],
+                backing: .buffered,
+                defer: false
             )
+            panel.level = .screenSaver
+            panel.animationBehavior = .none
+            panel.isOpaque = false
+            panel.backgroundColor = .clear
+            panel.hasShadow = false
+            panel.ignoresMouseEvents = false
+            panel.acceptsMouseMovedEvents = true
+            panel.hidesOnDeactivate = false
+            panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+            panel.isReleasedWhenClosed = false
+            panel.setFrame(panelFrame, display: false)
+
+            let root = NSView(frame: NSRect(origin: .zero, size: panelFrame.size))
+            root.wantsLayer = true
+            let frozenView = NSView(frame: root.bounds)
+            frozenView.wantsLayer = true
+            frozenView.autoresizingMask = [.width, .height]
             let layer = CALayer()
-            layer.frame = subFrame
+            layer.frame = root.bounds
             layer.contents = shot.image
             layer.contentsScale = shot.scale
             layer.contentsGravity = .resize
             layer.isOpaque = true
             frozenView.layer?.addSublayer(layer)
-        }
-        root.addSubview(frozenView)
+            root.addSubview(frozenView)
 
-        let view = ScreenshotPickerView(
-            frame: root.bounds,
-            targets: targets,
-            contentOrigin: cgBounds.origin,
-            shots: shots
-        )
-        view.autoresizingMask = [.width, .height]
-        view.onPick = { [weak self] result in self?.finish(result) }
-        view.onCancel = { [weak self] in self?.finish(nil) }
-        root.addSubview(view)
-        panel.contentView = root
-        self.panel = panel
-        self.pickerView = view
+            let view = ScreenshotPickerView(
+                frame: root.bounds,
+                targets: targets,
+                contentOrigin: shot.frame.origin,
+                shots: [shot]
+            )
+            view.autoresizingMask = [.width, .height]
+            view.onPick = { [weak self] result in self?.finish(result) }
+            view.onCancel = { [weak self] in self?.finish(nil) }
+            root.addSubview(view)
+            panel.contentView = root
+
+            createdPanels.append(panel)
+            createdViews.append(view)
+        }
+
+        panels = createdPanels
+        pickerViews = createdViews
 
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             if event.keyCode == 53 {
@@ -205,12 +242,27 @@ final class ScreenshotSelector: NSObject {
             }
             return event
         }
+        flagsMonitor = NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) { [weak self] event in
+            MainActor.assumeIsolated {
+                self?.pickerViews.forEach { $0.needsDisplay = true }
+            }
+            return event
+        }
 
-        view.refreshHover()
-        panel.orderFrontRegardless()
+        for view in pickerViews {
+            view.refreshHover()
+        }
+        for panel in panels {
+            panel.orderFrontRegardless()
+        }
         activateApp()
-        panel.makeKeyAndOrderFront(nil)
-        panel.makeFirstResponder(view)
+        if let idx = pickerViews.firstIndex(where: { $0.containsCGPoint(mouseCG) }) {
+            panels[idx].makeKeyAndOrderFront(nil)
+            panels[idx].makeFirstResponder(pickerViews[idx])
+        } else if let firstPanel = panels.first, let firstView = pickerViews.first {
+            firstPanel.makeKeyAndOrderFront(nil)
+            firstPanel.makeFirstResponder(firstView)
+        }
     }
 
     private func finish(_ result: Result?) {
@@ -220,10 +272,16 @@ final class ScreenshotSelector: NSObject {
             NSEvent.removeMonitor(keyMonitor)
             self.keyMonitor = nil
         }
-        panel?.orderOut(nil)
-        panel?.close()
-        panel = nil
-        pickerView = nil
+        if let flagsMonitor {
+            NSEvent.removeMonitor(flagsMonitor)
+            self.flagsMonitor = nil
+        }
+        for panel in panels {
+            panel.orderOut(nil)
+            panel.close()
+        }
+        panels.removeAll()
+        pickerViews.removeAll()
         if ScreenshotSelector.active === self {
             ScreenshotSelector.active = nil
         }
@@ -338,10 +396,16 @@ final class ScreenshotSelector: NSObject {
     }
 
     private static func captureWindowFromScreen(_ window: SCWindow) -> CGImage? {
-        guard let screen = NSScreen.screens.max(by: { a, b in
-            ScreenGeometry.cgRect(fromAppKit: a.frame).intersection(window.frame).width
-                < ScreenGeometry.cgRect(fromAppKit: b.frame).intersection(window.frame).width
-        }) else { return nil }
+        var best: (screen: NSScreen, area: CGFloat)?
+        for candidate in NSScreen.screens {
+            let overlap = ScreenGeometry.cgRect(fromAppKit: candidate.frame).intersection(window.frame)
+            guard !overlap.isNull, overlap.width > 0, overlap.height > 0 else { continue }
+            let area = overlap.width * overlap.height
+            if best == nil || area > best!.area {
+                best = (candidate, area)
+            }
+        }
+        guard let screen = best?.screen else { return nil }
         guard let displayID = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID,
               let full = CGDisplayCreateImage(displayID) else { return nil }
         let screenCG = ScreenGeometry.cgRect(fromAppKit: screen.frame)
@@ -366,6 +430,9 @@ final class ScreenshotSelector: NSObject {
 private final class ScreenshotPickerPanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
+        frameRect
+    }
 }
 
 @MainActor
@@ -422,11 +489,17 @@ private final class ScreenshotPickerView: NSView {
         addCursorRect(bounds, cursor: .crosshair)
     }
 
+    func containsCGPoint(_ cg: CGPoint) -> Bool {
+        shots.contains { $0.frame.contains(cg) }
+    }
+
     func refreshHover() {
         let cg = ScreenGeometry.cgPoint(fromAppKit: NSEvent.mouseLocation)
         mouseLocal = NSPoint(x: cg.x - contentOrigin.x, y: cg.y - contentOrigin.y)
-        hovered = target(atCG: cg)
-        updateCursor()
+        hovered = containsCGPoint(cg) ? target(atCG: cg) : nil
+        if containsCGPoint(cg) {
+            updateCursor()
+        }
         needsDisplay = true
     }
 
@@ -560,6 +633,7 @@ private final class ScreenshotPickerView: NSView {
     }
 
     private func drawHint(in context: CGContext) {
+        guard bounds.contains(mouseLocal) else { return }
         let hint: String
         if let hovered {
             if optionHeld, hovered.regionTitle != nil {
@@ -593,10 +667,21 @@ private final class ScreenshotPickerView: NSView {
 
     override func mouseMoved(with event: NSEvent) {
         guard anchorLocal == nil else { return }
+        if window?.isKeyWindow == false {
+            window?.makeKey()
+        }
         mouseLocal = convert(event.locationInWindow, from: nil)
         hovered = target(at: event)
         updateCursor()
         needsDisplay = true
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        guard anchorLocal == nil else { return }
+        if window?.isKeyWindow == false {
+            window?.makeKey()
+        }
+        refreshHover()
     }
 
     override func flagsChanged(with event: NSEvent) {
@@ -605,10 +690,9 @@ private final class ScreenshotPickerView: NSView {
 
     override func mouseExited(with event: NSEvent) {
         guard anchorLocal == nil else { return }
-        if hovered != nil {
-            hovered = nil
-            needsDisplay = true
-        }
+        mouseLocal = NSPoint(x: -1, y: -1)
+        hovered = nil
+        needsDisplay = true
         NSCursor.crosshair.set()
     }
 

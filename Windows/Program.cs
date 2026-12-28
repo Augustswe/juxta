@@ -53,6 +53,13 @@ sealed class AppSettings
     public bool AiAllowHttp { get; set; }
     public bool AiSendImages { get; set; } = true;
     public string AiInstruction { get; set; } = DefaultAiInstruction;
+    public bool TranslationApiEnabled { get; set; }
+    public string TranslationApiProvider { get; set; } = "deepl";
+    public string TranslationApiEndpoint { get; set; } = "";
+    public string TranslationApiKey { get; set; } = "";
+    public string TranslationApiSecret { get; set; } = "";
+    public string TranslationApiModel { get; set; } = "";
+    public bool TranslationApiAllowHttp { get; set; }
     public string TranslationSourceTitle { get; set; } = TranslationLanguage.AutoTitle;
     public string TranslationTargetTitle { get; set; } = "简体中文";
     public string TranslationPanelFormat { get; set; } = "auto";
@@ -66,7 +73,7 @@ sealed class AppSettings
 static class Program
 {
     public const string AppName = "浮图";
-    public const string AppVersion = "1.3.6";
+    public const string AppVersion = "1.3.7";
 
     const uint WmHotkey = 0x0312;
     const uint WmClipboard = 0x031D;
@@ -370,10 +377,26 @@ static class Program
 
     // ---------- screenshot / recording ----------
 
+    static void FocusActiveScreenshot()
+    {
+        if (Picker != null && !Picker.Handle.IsNull)
+        {
+            PInvoke.SetForegroundWindow(Picker.Handle);
+            return;
+        }
+        if (Editor != null && !Editor.Handle.IsNull)
+        {
+            PInvoke.SetForegroundWindow(Editor.Handle);
+        }
+    }
+
     static void StartScreenshotPicker()
     {
-        if (Picker != null) return;
-        CloseEditor();
+        if (Picker != null || Editor != null)
+        {
+            FocusActiveScreenshot();
+            return;
+        }
         new ScreenshotPicker(PickerMode.Screenshot, outcome =>
         {
             if (outcome == null) return;
@@ -385,6 +408,11 @@ static class Program
 
     static void CaptureFullScreen()
     {
+        if (Picker != null || Editor != null)
+        {
+            FocusActiveScreenshot();
+            return;
+        }
         if (!PInvoke.GetCursorPos(out var point)) return;
         var monitor = PInvoke.MonitorFromPoint(point, MONITOR_FROM_FLAGS.MONITOR_DEFAULTTONEAREST);
         var info = new MONITORINFO { cbSize = (uint)Marshal.SizeOf<MONITORINFO>() };
@@ -401,7 +429,6 @@ static class Program
         TrySavePng(bitmap, pictures: true);
         var item = Remember(bitmap, "整个屏幕", pin: false);
         bitmap.Dispose();
-        CloseEditor();
         ScreenshotEditor.Open(
             item,
             fullScreen: true,
@@ -410,7 +437,11 @@ static class Program
 
     static void StartRecordPicker()
     {
-        if (Picker != null || Editor != null) return;
+        if (Picker != null || Editor != null)
+        {
+            FocusActiveScreenshot();
+            return;
+        }
         new ScreenshotPicker(PickerMode.Record, outcome =>
         {
             if (outcome == null) return;
@@ -422,6 +453,11 @@ static class Program
 
     static void StartRecordingWholeScreen()
     {
+        if (Picker != null || Editor != null)
+        {
+            FocusActiveScreenshot();
+            return;
+        }
         if (!PInvoke.GetCursorPos(out var point)) return;
         var monitor = PInvoke.MonitorFromPoint(point, MONITOR_FROM_FLAGS.MONITOR_DEFAULTTONEAREST);
         var info = new MONITORINFO { cbSize = (uint)Marshal.SizeOf<MONITORINFO>() };
@@ -989,6 +1025,7 @@ static class Program
         }
 
         var settingsMenu = PInvoke.CreatePopupMenu();
+        AddMenuItem(settingsMenu, MENU_ITEM_FLAGS.MF_STRING, 57, "翻译接口设置…");
         AddMenuItem(settingsMenu, MENU_ITEM_FLAGS.MF_STRING, 53, "AI 接口与整理设置…");
         AddMenuItem(settingsMenu, MENU_ITEM_FLAGS.MF_STRING, 54, "快捷键设置…");
         AddMenuItem(settingsMenu, MENU_ITEM_FLAGS.MF_SEPARATOR, 0, null);
@@ -1027,10 +1064,11 @@ static class Program
             case 50: NoteWindow.Toggle(); break;
             case 51: OrganizeNote(); break;
             case 52: NoteWindow.RestoreBeforeAi(); break;
-            case 53: AiSettingsWindow.Open(); break;
+            case 53: AiSettingsWindow.Open(1); break;
             case 54: HotkeySettingsWindow.Open(); break;
             case 55: TranslationPanelWindow.Toggle(); break;
             case 56: CollectSelectionToNote(); break;
+            case 57: AiSettingsWindow.Open(0); break;
             case 30:
                 hidden = !hidden;
                 foreach (var p in pins) p.SetHidden(hidden);

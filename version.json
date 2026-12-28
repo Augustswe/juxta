@@ -1,6 +1,6 @@
 {
-  "version": "1.3.6",
-  "notes": "Windows 版同步截图编辑页 OCR 侧边窗（格式匹配、全部复制、点段复制、划选复制及双向高亮）",
+  "version": "1.3.7",
+  "notes": "双端新增独立翻译 API 接口（优先使用、无则降级 AI、均未配跳转设置），修复外接多屏跨屏截图/录屏、全屏编辑页拖动及快捷键防叠加，并优化设置隔离与机器翻译分批限流",
   "download_url": "https://github.com/Augustswe/juxta/releases/latest",
   "release_url": "https://github.com/Augustswe/juxta/releases/latest",
   "macos_url": "https://github.com/Augustswe/juxta/releases/latest/download/juxta-macOS.zip",

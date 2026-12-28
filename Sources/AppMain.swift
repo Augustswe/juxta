@@ -350,6 +350,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         let settings = NSMenu()
+        settings.addItem(makeItem("翻译接口设置…", action: #selector(showTranslationSettings)))
         settings.addItem(makeItem("AI 接口与整理设置…", action: #selector(showAISettings)))
         settings.addItem(makeItem("快捷键设置…", action: #selector(showHotkeySettings)))
         settings.addItem(.separator())
@@ -488,7 +489,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func toggleTranslationPanel() { TranslationPanelController.shared.toggle() }
     @objc private func collectToNote() { NoteCenter.shared.collectSelection() }
     @objc private func toggleAutoCollect() { NoteCenter.shared.autoCollect.toggle() }
-    @objc private func showAISettings() { NoteCenter.shared.showAISettings() }
+    @objc private func showTranslationSettings() { NoteCenter.shared.showAISettings(tab: .translation) }
+    @objc private func showAISettings() { NoteCenter.shared.showAISettings(tab: .ai) }
 
     @objc private func toggleAutoClipboard() {
         CaptureHub.shared.autoPinClipboard.toggle()

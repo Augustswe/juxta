@@ -209,7 +209,7 @@ static class HotkeyManager
     }
 }
 
-/// <summary>AI 接口与整理设置窗口：常用预设、模型拉取、连接测试、识图/HTTP开关、默认整理要求。</summary>
+/// <summary>接口与翻译设置窗口：支持「翻译接口」（独立各种翻译 API）与「AI 接口与整理」双页签，翻译优先用翻译接口、未配时降级用 AI 接口。</summary>
 sealed class AiSettingsWindow
 {
     const uint WmDestroy = 0x0002;
@@ -223,6 +223,18 @@ sealed class AiSettingsWindow
     const uint BmGetCheck = 0x00F0;
     const uint BmSetCheck = 0x00F1;
 
+    const int IdTabTrans = 200;
+    const int IdTabAi = 201;
+
+    // Translation tab IDs
+    const int IdTransEnable = 210;
+    const int IdTransProvider = 211;
+    const int IdTransPreset = 212;
+    const int IdTransFetchModels = 213;
+    const int IdTransTest = 214;
+    const int IdTransClear = 215;
+
+    // AI tab IDs
     const int IdPreset = 101;
     const int IdFetchModels = 102;
     const int IdResetInstruction = 103;
@@ -233,6 +245,22 @@ sealed class AiSettingsWindow
     public HWND Handle { get; }
     public static AiSettingsWindow? Current;
 
+    readonly HWND tabTransBtn, tabAiBtn;
+    readonly List<HWND> transControls = [];
+    readonly List<HWND> aiControls = [];
+    readonly Dictionary<TranslationProviderKind, TranslationConfig> providerDrafts = [];
+    TranslationProviderKind activeDraftProvider = TranslationProviderKind.DeepL;
+    int activeTab = 1;
+    bool initializing = true;
+
+    // Translation tab controls
+    readonly HWND transEnableCheck, transProviderCombo;
+    readonly HWND transUrlLabel, transUrlEdit, transPresetCombo;
+    readonly HWND transKeyLabel, transKeyEdit;
+    readonly HWND transExtraLabel, transModelCombo, transFetchButton, transSecretEdit, transRegionEdit;
+    readonly HWND transAllowHttpCheck, transStatusLabel, transTestButton, transClearButton;
+
+    // AI tab controls
     readonly HWND presetCombo;
     readonly HWND endpointEdit;
     readonly HWND keyEdit;
@@ -243,24 +271,25 @@ sealed class AiSettingsWindow
     readonly HWND instructionEdit;
     readonly HWND statusLabel;
     readonly HWND testButton;
+
     IDisposable? font;
     nint fontHandle;
     HBRUSH bgBrush;
     CancellationTokenSource? taskCts;
 
-    AiSettingsWindow()
+    AiSettingsWindow(int initialTab)
     {
         int screenW = Math.Max(800, PInvoke.GetSystemMetrics(SYSTEM_METRICS_INDEX.SM_CXSCREEN));
         int screenH = Math.Max(600, PInvoke.GetSystemMetrics(SYSTEM_METRICS_INDEX.SM_CYSCREEN));
-        int width = 560;
-        int height = 500;
+        int width = 580;
+        int height = 530;
         int x = (screenW - width) / 2;
         int y = (screenH - height) / 2;
 
         Handle = Program.CreateRawWindow(
             WINDOW_EX_STYLE.WS_EX_TOPMOST,
             "TietuWindow",
-            "AI 接口与整理设置",
+            "接口与翻译设置",
             WINDOW_STYLE.WS_POPUP | WINDOW_STYLE.WS_CAPTION | WINDOW_STYLE.WS_SYSMENU,
             x, y, width, height,
             HWND.Null);
@@ -283,74 +312,397 @@ sealed class AiSettingsWindow
         int fx = 114;
         int fw = width - fx - 18;
 
-        AddLabel("接口地址", lx, 20, 88);
-        endpointEdit = AddEdit(fx, 16, fw - 116, settings.AiEndpoint, password: false, multiline: false);
-        presetCombo = AddCombo(fx + fw - 110, 16, 110, dropList: true, IdPreset);
+        tabTransBtn = AddButton("翻译接口", IdTabTrans, 18, 12, 110, 28);
+        tabAiBtn = AddButton("AI 接口与整理", IdTabAi, 134, 12, 130, 28);
+
+        int yOff = 54;
+
+        // ---------- Tab 0: Translation API ----------
+        transEnableCheck = Program.CreateControl(
+            Handle, "BUTTON",
+            "启用单独的翻译接口（优先使用；未启用或留空时自动降级用 AI 接口）",
+            WINDOW_STYLE.WS_CHILD | WINDOW_STYLE.WS_VISIBLE | WINDOW_STYLE.WS_TABSTOP | (WINDOW_STYLE)0x0003u,
+            lx, yOff, width - 36, 24, IdTransEnable);
+        ApplyFont(transEnableCheck);
+        PInvoke.SendMessage(transEnableCheck, BmSetCheck, (nuint)(settings.TranslationApiEnabled ? 1 : 0), 0);
+        transControls.Add(transEnableCheck);
+
+        transControls.Add(AddLabel("服务类型", lx, yOff + 36, 88));
+        transProviderCombo = AddCombo(fx, yOff + 32, fw, dropList: true, IdTransProvider);
+        foreach (var k in TranslationProviderExtensions.All) AddComboItem(transProviderCombo, k.Title());
+        var curKind = TranslationProviderExtensions.Parse(settings.TranslationApiProvider);
+        activeDraftProvider = curKind;
+        providerDrafts[curKind] = TranslationRouter.CurrentConfig();
+        int curKindIdx = Array.IndexOf(TranslationProviderExtensions.All, curKind);
+        PInvoke.SendMessage(transProviderCombo, CbSetCurSel, (nuint)Math.Max(0, curKindIdx), 0);
+        transControls.Add(transProviderCombo);
+
+        transUrlLabel = AddLabel("接口地址", lx, yOff + 72, 88);
+        transControls.Add(transUrlLabel);
+        transUrlEdit = AddEdit(fx, yOff + 68, fw - 116, settings.TranslationApiEndpoint, password: false, multiline: false);
+        transControls.Add(transUrlEdit);
+        transPresetCombo = AddCombo(fx + fw - 110, yOff + 68, 110, dropList: true, IdTransPreset);
+        AddComboItem(transPresetCombo, "常用服务");
+        foreach (var p in AiEndpoint.Presets) AddComboItem(transPresetCombo, p.Name);
+        PInvoke.SendMessage(transPresetCombo, CbSetCurSel, 0, 0);
+        transControls.Add(transPresetCombo);
+
+        transKeyLabel = AddLabel("API Key", lx, yOff + 108, 88);
+        transControls.Add(transKeyLabel);
+        transKeyEdit = AddEdit(fx, yOff + 104, fw, settings.TranslationApiKey, password: true, multiline: false);
+        transControls.Add(transKeyEdit);
+
+        transExtraLabel = AddLabel("模型", lx, yOff + 144, 88);
+        transControls.Add(transExtraLabel);
+        transModelCombo = AddCombo(fx, yOff + 140, fw - 116, dropList: false, 216);
+        PInvoke.SetWindowText(transModelCombo, settings.TranslationApiModel);
+        transControls.Add(transModelCombo);
+        transFetchButton = AddButton("获取模型列表", IdTransFetchModels, fx + fw - 110, yOff + 139, 110, 26);
+        transControls.Add(transFetchButton);
+        var savedSecret = curKind is TranslationProviderKind.Baidu or TranslationProviderKind.Youdao ? settings.TranslationApiSecret : "";
+        var savedRegion = curKind == TranslationProviderKind.Azure ? settings.TranslationApiSecret : "";
+        transSecretEdit = AddEdit(fx, yOff + 140, fw, savedSecret, password: true, multiline: false);
+        transControls.Add(transSecretEdit);
+        transRegionEdit = AddEdit(fx, yOff + 140, fw, savedRegion, password: false, multiline: false);
+        transControls.Add(transRegionEdit);
+
+        transControls.Add(AddLabel("网络", lx, yOff + 180, 88));
+        transAllowHttpCheck = Program.CreateControl(
+            Handle, "BUTTON",
+            "允许 HTTP 明文接口（自建 DeepLX / 内网服务等）",
+            WINDOW_STYLE.WS_CHILD | WINDOW_STYLE.WS_VISIBLE | WINDOW_STYLE.WS_TABSTOP | (WINDOW_STYLE)0x0003u,
+            fx, yOff + 178, fw, 24, 217);
+        ApplyFont(transAllowHttpCheck);
+        PInvoke.SendMessage(transAllowHttpCheck, BmSetCheck, (nuint)(settings.TranslationApiAllowHttp ? 1 : 0), 0);
+        transControls.Add(transAllowHttpCheck);
+
+        transStatusLabel = Program.CreateRawWindow(
+            (WINDOW_EX_STYLE)0, "STATIC", "",
+            WINDOW_STYLE.WS_CHILD | WINDOW_STYLE.WS_VISIBLE,
+            lx, 336, width - 36, 78, Handle);
+        ApplyFont(transStatusLabel);
+        transControls.Add(transStatusLabel);
+
+        transTestButton = AddButton("测试翻译", IdTransTest, lx, 434, 96, 30);
+        transClearButton = AddButton("清空配置", IdTransClear, lx + 104, 434, 96, 30);
+        transControls.Add(transTestButton);
+        transControls.Add(transClearButton);
+
+        // ---------- Tab 1: AI API ----------
+        aiControls.Add(AddLabel("接口地址", lx, yOff + 4, 88));
+        endpointEdit = AddEdit(fx, yOff, fw - 116, settings.AiEndpoint, password: false, multiline: false);
+        aiControls.Add(endpointEdit);
+        presetCombo = AddCombo(fx + fw - 110, yOff, 110, dropList: true, IdPreset);
         AddComboItem(presetCombo, "常用服务");
         foreach (var p in AiEndpoint.Presets) AddComboItem(presetCombo, p.Name);
         PInvoke.SendMessage(presetCombo, CbSetCurSel, 0, 0);
+        aiControls.Add(presetCombo);
 
-        AddLabel("API Key", lx, 54, 88);
-        keyEdit = AddEdit(fx, 50, fw, settings.AiKey, password: true, multiline: false);
+        aiControls.Add(AddLabel("API Key", lx, yOff + 38, 88));
+        keyEdit = AddEdit(fx, yOff + 34, fw, settings.AiKey, password: true, multiline: false);
+        aiControls.Add(keyEdit);
 
-        AddLabel("模型", lx, 88, 88);
-        modelCombo = AddCombo(fx, 84, fw - 116, dropList: false, 105);
+        aiControls.Add(AddLabel("模型", lx, yOff + 72, 88));
+        modelCombo = AddCombo(fx, yOff + 68, fw - 116, dropList: false, 105);
         PInvoke.SetWindowText(modelCombo, settings.AiModel);
-        fetchButton = AddButton("获取模型列表", IdFetchModels, fx + fw - 110, 83, 110, 26);
+        aiControls.Add(modelCombo);
+        fetchButton = AddButton("获取模型列表", IdFetchModels, fx + fw - 110, yOff + 67, 110, 26);
+        aiControls.Add(fetchButton);
 
-        AddLabel("图片模式", lx, 122, 88);
-        imageModeCombo = AddCombo(fx, 118, fw, dropList: true, 106);
+        aiControls.Add(AddLabel("图片模式", lx, yOff + 106, 88));
+        imageModeCombo = AddCombo(fx, yOff + 102, fw, dropList: true, 106);
         AddComboItem(imageModeCombo, "把图片发给模型（模型要能识图）");
         AddComboItem(imageModeCombo, "只发图片里识别出的文字");
         PInvoke.SendMessage(imageModeCombo, CbSetCurSel, (nuint)(settings.AiSendImages ? 0 : 1), 0);
+        aiControls.Add(imageModeCombo);
 
-        AddLabel("网络", lx, 156, 88);
+        aiControls.Add(AddLabel("网络", lx, yOff + 140, 88));
         allowHttpCheck = Program.CreateControl(
-            Handle,
-            "BUTTON",
+            Handle, "BUTTON",
             "允许 HTTP 明文接口（内网服务等，注意会明文传输）",
-            WINDOW_STYLE.WS_CHILD | WINDOW_STYLE.WS_VISIBLE | WINDOW_STYLE.WS_TABSTOP | (WINDOW_STYLE)0x0003u, // BS_AUTOCHECKBOX
-            fx, 154, fw, 24,
-            107);
+            WINDOW_STYLE.WS_CHILD | WINDOW_STYLE.WS_VISIBLE | WINDOW_STYLE.WS_TABSTOP | (WINDOW_STYLE)0x0003u,
+            fx, yOff + 138, fw, 24, 107);
         ApplyFont(allowHttpCheck);
         PInvoke.SendMessage(allowHttpCheck, BmSetCheck, (nuint)(settings.AiAllowHttp ? 1 : 0), 0);
+        aiControls.Add(allowHttpCheck);
 
-        AddLabel("默认整理要求", lx, 190, 92);
-        instructionEdit = AddEdit(fx, 188, fw, settings.AiInstruction, password: false, multiline: true);
-        PInvoke.MoveWindow(instructionEdit, fx, 188, fw, 108, false);
-        AddButton("恢复默认要求", IdResetInstruction, fx, 302, 110, 24);
+        aiControls.Add(AddLabel("默认整理要求", lx, yOff + 174, 92));
+        instructionEdit = AddEdit(fx, yOff + 172, fw, settings.AiInstruction, password: false, multiline: true);
+        PInvoke.MoveWindow(instructionEdit, fx, yOff + 172, fw, 96, false);
+        aiControls.Add(instructionEdit);
+        aiControls.Add(AddButton("恢复默认要求", IdResetInstruction, fx, yOff + 274, 110, 24));
 
         statusLabel = Program.CreateRawWindow(
-            (WINDOW_EX_STYLE)0,
-            "STATIC",
+            (WINDOW_EX_STYLE)0, "STATIC",
             "接口兼容 OpenAI /chat/completions；内网 HTTP 接口请勾选「允许 HTTP 明文接口」。",
             WINDOW_STYLE.WS_CHILD | WINDOW_STYLE.WS_VISIBLE,
-            lx, 340, width - 36, 48,
-            Handle);
+            lx, 366, width - 36, 48, Handle);
         ApplyFont(statusLabel);
+        aiControls.Add(statusLabel);
 
-        testButton = AddButton("测试连接", IdTestConnection, lx, 404, 96, 30);
-        AddButton("取消", IdCancel, width - 196, 404, 84, 30);
-        AddButton("保存", IdSave, width - 102, 404, 84, 30);
+        testButton = AddButton("测试连接", IdTestConnection, lx, 434, 96, 30);
+        aiControls.Add(testButton);
 
+        // Shared Cancel & Save buttons
+        AddButton("取消", IdCancel, width - 196, 434, 84, 30);
+        AddButton("保存", IdSave, width - 102, 434, 84, 30);
+
+        SwitchTab(initialTab);
+        initializing = false;
         PInvoke.ShowWindow(Handle, SHOW_WINDOW_CMD.SW_SHOW);
         PInvoke.SetForegroundWindow(Handle);
-        PInvoke.SetFocus(endpointEdit);
     }
 
-    public static void Open()
+    public static void Open(int initialTab = 1)
     {
         if (Current != null)
         {
+            Current.SwitchTab(initialTab);
             PInvoke.ShowWindow(Current.Handle, SHOW_WINDOW_CMD.SW_SHOW);
             PInvoke.SetForegroundWindow(Current.Handle);
-            PInvoke.SetFocus(Current.endpointEdit);
             return;
         }
-        new AiSettingsWindow();
+        new AiSettingsWindow(initialTab);
     }
 
-    void AddLabel(string text, int x, int y, int w)
+    void SwitchTab(int tab)
+    {
+        activeTab = tab == 0 ? 0 : 1;
+        PInvoke.SetWindowText(tabTransBtn, activeTab == 0 ? "[翻译接口]" : "翻译接口");
+        PInvoke.SetWindowText(tabAiBtn, activeTab == 1 ? "[AI 接口与整理]" : "AI 接口与整理");
+
+        foreach (var h in transControls) PInvoke.ShowWindow(h, activeTab == 0 ? SHOW_WINDOW_CMD.SW_SHOW : SHOW_WINDOW_CMD.SW_HIDE);
+        foreach (var h in aiControls) PInvoke.ShowWindow(h, activeTab == 1 ? SHOW_WINDOW_CMD.SW_SHOW : SHOW_WINDOW_CMD.SW_HIDE);
+
+        if (activeTab == 0) UpdateTranslationProviderUi(resetHint: true);
+        PInvoke.SetFocus(activeTab == 0 ? transUrlEdit : endpointEdit);
+    }
+
+    TranslationProviderKind SelectedTranslationProvider()
+    {
+        int idx = (int)PInvoke.SendMessage(transProviderCombo, CbGetCurSel, 0, 0).Value;
+        return idx >= 0 && idx < TranslationProviderExtensions.All.Length
+            ? TranslationProviderExtensions.All[idx]
+            : TranslationProviderKind.DeepL;
+    }
+
+    void UpdateTranslationProviderUi(bool resetHint)
+    {
+        if (activeTab != 0) return;
+        var kind = SelectedTranslationProvider();
+        bool isOpenAi = kind == TranslationProviderKind.OpenAI;
+        bool isBaiduOrYoudao = kind is TranslationProviderKind.Baidu or TranslationProviderKind.Youdao;
+        bool isAzure = kind == TranslationProviderKind.Azure;
+        bool fullUrlWidth = !isOpenAi;
+
+        PInvoke.ShowWindow(transPresetCombo, isOpenAi ? SHOW_WINDOW_CMD.SW_SHOW : SHOW_WINDOW_CMD.SW_HIDE);
+        int fx = 114;
+        int fw = 580 - fx - 18;
+        int yOff = 54;
+        PInvoke.MoveWindow(transUrlEdit, fx, yOff + 68, fullUrlWidth ? fw : fw - 116, 24, true);
+
+        PInvoke.ShowWindow(transModelCombo, isOpenAi ? SHOW_WINDOW_CMD.SW_SHOW : SHOW_WINDOW_CMD.SW_HIDE);
+        PInvoke.ShowWindow(transFetchButton, isOpenAi ? SHOW_WINDOW_CMD.SW_SHOW : SHOW_WINDOW_CMD.SW_HIDE);
+        PInvoke.ShowWindow(transSecretEdit, isBaiduOrYoudao ? SHOW_WINDOW_CMD.SW_SHOW : SHOW_WINDOW_CMD.SW_HIDE);
+        PInvoke.ShowWindow(transRegionEdit, isAzure ? SHOW_WINDOW_CMD.SW_SHOW : SHOW_WINDOW_CMD.SW_HIDE);
+        PInvoke.ShowWindow(transExtraLabel, (isOpenAi || isBaiduOrYoudao || isAzure) ? SHOW_WINDOW_CMD.SW_SHOW : SHOW_WINDOW_CMD.SW_HIDE);
+
+        switch (kind)
+        {
+            case TranslationProviderKind.OpenAI:
+                PInvoke.SetWindowText(transKeyLabel, "API Key");
+                PInvoke.SetWindowText(transExtraLabel, "模型");
+                break;
+            case TranslationProviderKind.Baidu:
+                PInvoke.SetWindowText(transKeyLabel, "App ID");
+                PInvoke.SetWindowText(transExtraLabel, "密钥");
+                break;
+            case TranslationProviderKind.Youdao:
+                PInvoke.SetWindowText(transKeyLabel, "应用 ID");
+                PInvoke.SetWindowText(transExtraLabel, "应用密钥");
+                break;
+            case TranslationProviderKind.Azure:
+                PInvoke.SetWindowText(transKeyLabel, "API Key");
+                PInvoke.SetWindowText(transExtraLabel, "区域(可选)");
+                break;
+            default:
+                PInvoke.SetWindowText(transKeyLabel, "API Key");
+                break;
+        }
+
+        if (resetHint)
+        {
+            string hint = kind switch
+            {
+                TranslationProviderKind.OpenAI => "填写兼容 OpenAI 的独立翻译接口地址、Key（本机模型可留空）和模型。",
+                TranslationProviderKind.DeepL => "填写 DeepL Auth Key（:fx 结尾自动走免费版，地址留空即可）。",
+                TranslationProviderKind.Azure => "填写 Azure Translator Key，区域可选（如 eastasia），地址留空默认官方端点。",
+                TranslationProviderKind.Google => "填写 Google Cloud Translation v2 API Key，地址留空默认官方端点。",
+                TranslationProviderKind.Baidu => "填写百度翻译开放平台的 App ID 与密钥，地址留空默认官方端点。",
+                TranslationProviderKind.Youdao => "填写有道智云的应用 ID（appKey）与应用密钥，地址留空默认官方端点。",
+                TranslationProviderKind.CustomRest => "填写自建 DeepLX / LibreTranslate 地址（如 http://127.0.0.1:1188/translate），无鉴权 Key 可留空。",
+                _ => "",
+            };
+            ShowTransStatus(hint + "\n配置并启用后优先使用这里；未启用或留空时自动降级使用「AI 接口与整理」。");
+        }
+    }
+
+    TranslationConfig DraftTranslationConfig(TranslationProviderKind? kindOverride = null)
+    {
+        var kind = kindOverride ?? SelectedTranslationProvider();
+        string secret = kind == TranslationProviderKind.Azure
+            ? ReadText(transRegionEdit)
+            : (kind is TranslationProviderKind.Baidu or TranslationProviderKind.Youdao ? ReadText(transSecretEdit) : "");
+        return new TranslationConfig
+        {
+            Provider = kind,
+            BaseUrl = ReadText(transUrlEdit),
+            ApiKey = ReadText(transKeyEdit),
+            SecretOrRegion = secret,
+            Model = ReadText(transModelCombo),
+            AllowHttp = PInvoke.SendMessage(transAllowHttpCheck, BmGetCheck, 0, 0).Value != 0,
+        };
+    }
+
+    void ApplyTranslationDraft(TranslationConfig cfg)
+    {
+        bool prevInit = initializing;
+        initializing = true;
+        try
+        {
+            PInvoke.SetWindowText(transUrlEdit, cfg.BaseUrl);
+            PInvoke.SetWindowText(transKeyEdit, cfg.ApiKey);
+            PInvoke.SetWindowText(transModelCombo, cfg.Model);
+            PInvoke.SetWindowText(transSecretEdit, cfg.Provider is TranslationProviderKind.Baidu or TranslationProviderKind.Youdao ? cfg.SecretOrRegion : "");
+            PInvoke.SetWindowText(transRegionEdit, cfg.Provider == TranslationProviderKind.Azure ? cfg.SecretOrRegion : "");
+            PInvoke.SendMessage(transAllowHttpCheck, BmSetCheck, (nuint)(cfg.AllowHttp ? 1 : 0), 0);
+        }
+        finally
+        {
+            initializing = prevInit;
+        }
+    }
+
+    void ShowTransStatus(string message) => PInvoke.SetWindowText(transStatusLabel, message);
+
+    void FetchTranslationModels()
+    {
+        var cfg = DraftTranslationConfig();
+        if (string.IsNullOrWhiteSpace(cfg.BaseUrl)) { ShowTransStatus("先填接口地址"); return; }
+        taskCts?.Cancel();
+        taskCts = new CancellationTokenSource();
+        var ct = taskCts.Token;
+        PInvoke.EnableWindow(transFetchButton, false);
+        ShowTransStatus("正在获取模型列表…");
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                var models = await AiClient.ListModelsAsync(cfg.ToAiEndpoint(), ct, cfg.AllowHttp);
+                Program.RunOnUi(() =>
+                {
+                    if (Current != this) return;
+                    PInvoke.EnableWindow(transFetchButton, true);
+                    var cur = ReadText(transModelCombo);
+                    PInvoke.SendMessage(transModelCombo, CbResetContent, 0, 0);
+                    foreach (var m in models) AddComboItem(transModelCombo, m);
+                    if (!string.IsNullOrEmpty(cur)) PInvoke.SetWindowText(transModelCombo, cur);
+                    else if (models.Count > 0) PInvoke.SetWindowText(transModelCombo, models[0]);
+                    ShowTransStatus(models.Count == 0
+                        ? "这个服务没有返回模型列表，请手动填写模型名"
+                        : $"找到 {models.Count} 个模型，点模型框右侧箭头选择");
+                });
+            }
+            catch (Exception ex)
+            {
+                Program.RunOnUi(() =>
+                {
+                    if (Current != this) return;
+                    PInvoke.EnableWindow(transFetchButton, true);
+                    ShowTransStatus("获取模型失败：" + ex.Message);
+                });
+            }
+        });
+    }
+
+    void TestTranslationConnection()
+    {
+        var cfg = DraftTranslationConfig();
+        if (!cfg.IsConfigured)
+        {
+            ShowTransStatus("请先填写该翻译服务所需的必填字段");
+            return;
+        }
+        taskCts?.Cancel();
+        taskCts = new CancellationTokenSource();
+        var ct = taskCts.Token;
+        PInvoke.EnableWindow(transTestButton, false);
+        ShowTransStatus($"正在测试「{cfg.Provider.ShortTitle()}」翻译…");
+        var started = DateTime.UtcNow;
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                var target = TranslationLanguage.Resolve("简体中文") ?? TranslationLanguage.SavedTarget;
+                string reply;
+                if (cfg.Provider == TranslationProviderKind.OpenAI)
+                {
+                    reply = await AiClient.CompleteAsync(
+                        cfg.ToAiEndpoint(),
+                        [AiMessage.User(AiMessagePart.FromText("Translate to Simplified Chinese only: Hello, world!"))],
+                        ct, cfg.AllowHttp);
+                }
+                else
+                {
+                    reply = await TranslationClient.TranslateAsync("Hello, world!", null, target, cfg, ct);
+                }
+                var sec = (DateTime.UtcNow - started).TotalSeconds;
+                var preview = reply.Trim();
+                if (preview.Length > 40) preview = preview[..40];
+                Program.RunOnUi(() =>
+                {
+                    if (Current != this) return;
+                    PInvoke.EnableWindow(transTestButton, true);
+                    ShowTransStatus($"测试成功（{sec:0.1} 秒），译文：{preview}");
+                });
+            }
+            catch (Exception ex)
+            {
+                Program.RunOnUi(() =>
+                {
+                    if (Current != this) return;
+                    PInvoke.EnableWindow(transTestButton, true);
+                    ShowTransStatus(ex.Message);
+                });
+            }
+        });
+    }
+
+    void ClearTranslation()
+    {
+        TranslationRouter.ClearDedicated();
+        providerDrafts.Clear();
+        bool prevInit = initializing;
+        initializing = true;
+        try
+        {
+            PInvoke.SendMessage(transEnableCheck, BmSetCheck, 0, 0);
+            PInvoke.SetWindowText(transUrlEdit, "");
+            PInvoke.SetWindowText(transKeyEdit, "");
+            PInvoke.SetWindowText(transSecretEdit, "");
+            PInvoke.SetWindowText(transRegionEdit, "");
+            PInvoke.SetWindowText(transModelCombo, "");
+            PInvoke.SendMessage(transAllowHttpCheck, BmSetCheck, 0, 0);
+        }
+        finally
+        {
+            initializing = prevInit;
+        }
+        TranslationPanelWindow.RefreshModelIfOpen();
+        ShowTransStatus("已清空单独的翻译接口配置，当前将使用「AI 接口与整理」进行翻译。");
+    }
+
+    HWND AddLabel(string text, int x, int y, int w)
     {
         var label = Program.CreateRawWindow(
             (WINDOW_EX_STYLE)0,
@@ -360,6 +712,7 @@ sealed class AiSettingsWindow
             x, y, w, 20,
             Handle);
         ApplyFont(label);
+        return label;
     }
 
     HWND AddEdit(int x, int y, int w, string value, bool password, bool multiline)
@@ -436,13 +789,12 @@ sealed class AiSettingsWindow
         var ct = taskCts.Token;
         PInvoke.EnableWindow(fetchButton, false);
         ShowStatus("正在获取模型列表…");
-        bool oldAllowHttp = Program.Settings.AiAllowHttp;
-        Program.Settings.AiAllowHttp = PInvoke.SendMessage(allowHttpCheck, BmGetCheck, 0, 0).Value != 0;
+        bool allowHttp = PInvoke.SendMessage(allowHttpCheck, BmGetCheck, 0, 0).Value != 0;
         _ = Task.Run(async () =>
         {
             try
             {
-                var models = await AiClient.ListModelsAsync(ep, ct);
+                var models = await AiClient.ListModelsAsync(ep, ct, allowHttp);
                 Program.RunOnUi(() =>
                 {
                     if (Current != this) return;
@@ -466,10 +818,6 @@ sealed class AiSettingsWindow
                     ShowStatus("获取模型失败：" + ex.Message);
                 });
             }
-            finally
-            {
-                Program.Settings.AiAllowHttp = oldAllowHttp;
-            }
         });
     }
 
@@ -486,15 +834,14 @@ sealed class AiSettingsWindow
         var ct = taskCts.Token;
         PInvoke.EnableWindow(testButton, false);
         ShowStatus($"正在连接 {ep.ChatUrl} …");
-        bool oldAllowHttp = Program.Settings.AiAllowHttp;
-        Program.Settings.AiAllowHttp = PInvoke.SendMessage(allowHttpCheck, BmGetCheck, 0, 0).Value != 0;
+        bool allowHttp = PInvoke.SendMessage(allowHttpCheck, BmGetCheck, 0, 0).Value != 0;
         var started = DateTime.UtcNow;
         _ = Task.Run(async () =>
         {
             try
             {
                 var reply = "";
-                await foreach (var delta in AiClient.StreamAsync(ep, [AiMessage.User(AiMessagePart.FromText("请只回复两个字：你好"))], ct))
+                await foreach (var delta in AiClient.StreamAsync(ep, [AiMessage.User(AiMessagePart.FromText("请只回复两个字：你好"))], ct, allowHttp))
                 {
                     reply += delta;
                     if (reply.Length > 60) break;
@@ -518,10 +865,6 @@ sealed class AiSettingsWindow
                     ShowStatus(ex.Message);
                 });
             }
-            finally
-            {
-                Program.Settings.AiAllowHttp = oldAllowHttp;
-            }
         });
     }
 
@@ -535,6 +878,40 @@ sealed class AiSettingsWindow
             case WmCommand:
                 int id = (int)(wParam.Value & 0xFFFF);
                 int code = (int)((wParam.Value >> 16) & 0xFFFF);
+                var ctrl = new HWND((nint)lParam.Value);
+                if (!initializing &&
+                    ((code == 0x0300 && (ctrl == transUrlEdit || ctrl == transKeyEdit || ctrl == transSecretEdit || ctrl == transRegionEdit)) ||
+                     (code == 5 && ctrl == transModelCombo)))
+                {
+                    if (!string.IsNullOrWhiteSpace(ReadText(ctrl)))
+                    {
+                        PInvoke.SendMessage(transEnableCheck, BmSetCheck, 1, 0);
+                    }
+                    return default;
+                }
+                if (id == IdTransProvider && code == 1) // CBN_SELCHANGE
+                {
+                    providerDrafts[activeDraftProvider] = DraftTranslationConfig(activeDraftProvider);
+                    var next = SelectedTranslationProvider();
+                    activeDraftProvider = next;
+                    var nextDraft = providerDrafts.TryGetValue(next, out var saved)
+                        ? saved
+                        : new TranslationConfig { Provider = next };
+                    ApplyTranslationDraft(nextDraft);
+                    UpdateTranslationProviderUi(resetHint: true);
+                    return default;
+                }
+                if (id == IdTransPreset && code == 1)
+                {
+                    int idx = (int)PInvoke.SendMessage(transPresetCombo, CbGetCurSel, 0, 0).Value - 1;
+                    if (idx >= 0 && idx < AiEndpoint.Presets.Length)
+                    {
+                        PInvoke.SetWindowText(transUrlEdit, AiEndpoint.Presets[idx].Url);
+                        PInvoke.SendMessage(transEnableCheck, BmSetCheck, 1, 0);
+                        ShowTransStatus($"已填入「{AiEndpoint.Presets[idx].Name}」地址，再填 Key 和模型名。");
+                    }
+                    return default;
+                }
                 if (id == IdPreset && code == 1) // CBN_SELCHANGE
                 {
                     int idx = (int)PInvoke.SendMessage(presetCombo, CbGetCurSel, 0, 0).Value - 1;
@@ -549,6 +926,21 @@ sealed class AiSettingsWindow
                 {
                     switch (id)
                     {
+                        case IdTabTrans:
+                            SwitchTab(0);
+                            return default;
+                        case IdTabAi:
+                            SwitchTab(1);
+                            return default;
+                        case IdTransFetchModels:
+                            FetchTranslationModels();
+                            return default;
+                        case IdTransTest:
+                            TestTranslationConnection();
+                            return default;
+                        case IdTransClear:
+                            ClearTranslation();
+                            return default;
                         case IdFetchModels:
                             FetchModels();
                             return default;
@@ -559,14 +951,7 @@ sealed class AiSettingsWindow
                             TestConnection();
                             return default;
                         case IdSave:
-                            Program.Settings.AiEndpoint = ReadText(endpointEdit);
-                            Program.Settings.AiKey = ReadText(keyEdit);
-                            Program.Settings.AiModel = ReadText(modelCombo);
-                            Program.Settings.AiSendImages = PInvoke.SendMessage(imageModeCombo, CbGetCurSel, 0, 0).Value == 0;
-                            Program.Settings.AiAllowHttp = PInvoke.SendMessage(allowHttpCheck, BmGetCheck, 0, 0).Value != 0;
-                            var instr = ReadText(instructionEdit);
-                            Program.Settings.AiInstruction = string.IsNullOrWhiteSpace(instr) ? AppSettings.DefaultAiInstruction : instr;
-                            Program.SaveSettings();
+                            if (!SaveAll()) return default;
                             TranslationPanelWindow.RefreshModelIfOpen();
                             PInvoke.DestroyWindow(Handle);
                             return default;
@@ -586,6 +971,37 @@ sealed class AiSettingsWindow
                 return default;
         }
         return PInvoke.DefWindowProc(Handle, msg, wParam, lParam);
+    }
+
+    bool SaveAll()
+    {
+        var tCfg = DraftTranslationConfig();
+        bool tEnabled = PInvoke.SendMessage(transEnableCheck, BmGetCheck, 0, 0).Value != 0;
+        if (tEnabled && !tCfg.IsConfigured)
+        {
+            SwitchTab(0);
+            ShowTransStatus("当前翻译接口必填项尚未填完整；若暂不启用，请取消勾选「启用单独的翻译接口」");
+            return false;
+        }
+
+        Program.Settings.TranslationApiEnabled = tEnabled;
+        Program.Settings.TranslationApiProvider = tCfg.Provider.StorageKey();
+        Program.Settings.TranslationApiEndpoint = tCfg.BaseUrl;
+        Program.Settings.TranslationApiKey = tCfg.ApiKey;
+        Program.Settings.TranslationApiSecret = tCfg.SecretOrRegion;
+        Program.Settings.TranslationApiModel = tCfg.Model;
+        Program.Settings.TranslationApiAllowHttp = tCfg.AllowHttp;
+
+        Program.Settings.AiEndpoint = ReadText(endpointEdit);
+        Program.Settings.AiKey = ReadText(keyEdit);
+        Program.Settings.AiModel = ReadText(modelCombo);
+        Program.Settings.AiSendImages = PInvoke.SendMessage(imageModeCombo, CbGetCurSel, 0, 0).Value == 0;
+        Program.Settings.AiAllowHttp = PInvoke.SendMessage(allowHttpCheck, BmGetCheck, 0, 0).Value != 0;
+        var instr = ReadText(instructionEdit);
+        Program.Settings.AiInstruction = string.IsNullOrWhiteSpace(instr) ? AppSettings.DefaultAiInstruction : instr;
+
+        Program.SaveSettings();
+        return true;
     }
 
     static string ReadText(HWND hwnd)

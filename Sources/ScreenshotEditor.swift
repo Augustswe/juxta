@@ -7,6 +7,12 @@ final class ScreenshotEditor {
     static let shared = ScreenshotEditor()
     private var controllers: [ScreenshotOverlayController] = []
 
+    var hasOpenEditor: Bool { !controllers.isEmpty }
+
+    func focusOpenEditor() {
+        controllers.last?.bringToFront()
+    }
+
     func open(cgImage: CGImage, fullScreen: Bool = false, anchorFrame: NSRect? = nil) {
         for existing in controllers {
             existing.close()
@@ -372,9 +378,9 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
         canvas.wantsLayer = true
         canvas.layer?.borderWidth = 0
         canvas.shadow = nil
-        canvas.allowsWindowDrag = !fullScreen
-        bar.allowsWindowDrag = !fullScreen
-        root.allowsWindowDrag = !fullScreen
+        canvas.allowsWindowDrag = true
+        bar.allowsWindowDrag = true
+        root.allowsWindowDrag = true
         canvas.currentColor = ScreenshotMarkup.staticColor(palette[0])
         canvas.onChange = { [weak self] in
             self?.refreshControls()
@@ -415,6 +421,12 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
         panel.makeFirstResponder(canvas)
         installKeyMonitor()
         refreshControls()
+    }
+
+    func bringToFront() {
+        activateApp()
+        panel.makeKeyAndOrderFront(nil)
+        ocrSidePanel?.panel.orderFrontRegardless()
     }
 
     func close() {
@@ -612,7 +624,7 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
             x: oldPanel.minX + oldCanvas.minX + oldOrigin.x + oldDisplayWidth / 2,
             y: oldPanel.minY + oldCanvas.minY + oldOrigin.y + oldDisplayHeight / 2
         )
-        let visible = (NSScreen.screens.first { $0.frame.intersects(oldPanel) } ?? NSScreen.main)?.visibleFrame ?? oldPanel
+        let visible = (Self.screen(containing: oldPanel) ?? NSScreen.main)?.visibleFrame ?? oldPanel
         let barSize = Self.barSize
         let gap = Self.barGap
         let maxViewportWidth = max(200, visible.width - 80)
@@ -961,7 +973,7 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
     }
 
     private func preferredSidePanelFrame() -> NSRect {
-        let visible = (NSScreen.screens.first { $0.frame.intersects(panel.frame) } ?? NSScreen.main)?.visibleFrame ?? panel.frame
+        let visible = (Self.screen(containing: panel.frame) ?? NSScreen.main)?.visibleFrame ?? panel.frame
         let width = min(380, max(290, (visible.width - 48) * 0.34)).rounded()
         let canvasScreenFrame = NSRect(
             x: panel.frame.minX + canvas.frame.minX,
@@ -1132,7 +1144,7 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
         let oldBarFrame = bar.frame
         let oldImageOrigin = canvas.currentImageOrigin
         let oldScale = canvas.currentScale
-        let visible = (NSScreen.screens.first { $0.frame.intersects(oldPanelFrame) } ?? NSScreen.main)?.visibleFrame ?? oldPanelFrame
+        let visible = (Self.screen(containing: oldPanelFrame) ?? NSScreen.main)?.visibleFrame ?? oldPanelFrame
         let imageWidth = CGFloat(cgImage.width) * oldScale
         let imageHeight = CGFloat(cgImage.height) * oldScale
         let oldImageCenterX = oldPanelFrame.minX + oldCanvasFrame.minX + oldImageOrigin.x + imageWidth / 2
@@ -1186,7 +1198,7 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
     }
 
     private func translateScreenshot() {
-        guard AISettings.isConfigured else {
+        guard TranslationSettings.isAnyTranslationConfigured else {
             showAISettingsAlert()
             return
         }
@@ -1236,6 +1248,10 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
     }
 
     private func startTranslation(lines: [OCRLine]) {
+        guard let backend = TranslationSettings.activeBackend else {
+            showAISettingsAlert()
+            return
+        }
         let blocks = OCRService.textBlocks(from: lines)
         guard !blocks.isEmpty else {
             HUD.shared.show("没有可翻译的文字")
@@ -1248,10 +1264,9 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
         translationRunning = true
         refreshControls()
         HUD.shared.show("正在翻译成\(target.title)…")
-        let endpoint = AISettings.endpoint
         translationTask = Task { @MainActor [weak self] in
             do {
-                let bubbles = try await Self.makeTranslationBubbles(blocks: blocks, target: target, endpoint: endpoint)
+                let bubbles = try await Self.makeTranslationBubbles(blocks: blocks, target: target, backend: backend)
                 guard let self, !Task.isCancelled, generation == self.translationGeneration else { return }
                 self.translationTask = nil
                 self.translationRunning = false
@@ -1270,40 +1285,57 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
         }
     }
 
-    private static func makeTranslationBubbles(blocks: [OCRService.TextBlock], target: TranslationLanguage, endpoint: AIEndpoint) async throws -> [TranslationBubble] {
-        if blocks.count == 1 {
+    private static func makeTranslationBubbles(blocks: [OCRService.TextBlock], target: TranslationLanguage, backend: TranslationBackend) async throws -> [TranslationBubble] {
+        switch backend {
+        case .machine(let config):
+            let translated = try await TranslationClient.translateBatch(
+                texts: blocks.map(\.text),
+                source: nil,
+                target: target,
+                config: config
+            )
+            return zip(blocks, translated).compactMap { block, text in
+                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                return trimmed.isEmpty ? nil : TranslationBubble(box: block.box, text: trimmed)
+            }
+
+        case .openAI(let endpoint, let allowHTTP, _):
+            if blocks.count == 1 {
+                let output = try await AIClient.complete(
+                    endpoint: endpoint,
+                    messages: [
+                        .system("你是翻译助手。请把用户提供的文字翻译成\(target.prompt)，只输出译文，不要解释。"),
+                        .user([.text(blocks[0].text)]),
+                    ],
+                    allowHTTP: allowHTTP
+                )
+                let text = output.trimmingCharacters(in: .whitespacesAndNewlines)
+                return text.isEmpty ? [] : [TranslationBubble(box: blocks[0].box, text: text)]
+            }
+            let input = blocks.enumerated().map { "[\($0.offset + 1)]\n\($0.element.text)" }.joined(separator: "\n\n")
             let output = try await AIClient.complete(
                 endpoint: endpoint,
                 messages: [
-                    .system("你是翻译助手。请把用户提供的文字翻译成\(target.prompt)，只输出译文，不要解释。"),
-                    .user([.text(blocks[0].text)]),
-                ]
+                    .system("你是翻译助手。请把每个编号段落分别翻译成\(target.prompt)，按相同编号输出，格式为：[1]\n译文1\n[2]\n译文2。编号数量与输入一致，只输出编号和译文，不要解释。"),
+                    .user([.text(input)]),
+                ],
+                allowHTTP: allowHTTP
             )
-            let text = output.trimmingCharacters(in: .whitespacesAndNewlines)
-            return text.isEmpty ? [] : [TranslationBubble(box: blocks[0].box, text: text)]
+            let parsed = parseNumberedTranslations(output, count: blocks.count)
+            if parsed.count == blocks.count {
+                return zip(blocks, parsed).map { TranslationBubble(box: $0.0.box, text: $0.1) }
+            }
+            let lines = output
+                .components(separatedBy: .newlines)
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            if lines.count == blocks.count {
+                return zip(blocks, lines).map { TranslationBubble(box: $0.0.box, text: $0.1) }
+            }
+            let union = blocks.dropFirst().reduce(blocks[0].box) { $0.union($1.box) }
+            let whole = output.trimmingCharacters(in: .whitespacesAndNewlines)
+            return whole.isEmpty ? [] : [TranslationBubble(box: union, text: whole)]
         }
-        let input = blocks.enumerated().map { "[\($0.offset + 1)]\n\($0.element.text)" }.joined(separator: "\n\n")
-        let output = try await AIClient.complete(
-            endpoint: endpoint,
-            messages: [
-                .system("你是翻译助手。请把每个编号段落分别翻译成\(target.prompt)，按相同编号输出，格式为：[1]\n译文1\n[2]\n译文2。编号数量与输入一致，只输出编号和译文，不要解释。"),
-                .user([.text(input)]),
-            ]
-        )
-        let parsed = parseNumberedTranslations(output, count: blocks.count)
-        if parsed.count == blocks.count {
-            return zip(blocks, parsed).map { TranslationBubble(box: $0.0.box, text: $0.1) }
-        }
-        let lines = output
-            .components(separatedBy: .newlines)
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-        if lines.count == blocks.count {
-            return zip(blocks, lines).map { TranslationBubble(box: $0.0.box, text: $0.1) }
-        }
-        let union = blocks.dropFirst().reduce(blocks[0].box) { $0.union($1.box) }
-        let whole = output.trimmingCharacters(in: .whitespacesAndNewlines)
-        return whole.isEmpty ? [] : [TranslationBubble(box: union, text: whole)]
     }
 
     private static func parseNumberedTranslations(_ output: String, count: Int) -> [String] {
@@ -1338,12 +1370,12 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
     private func showAISettingsAlert() {
         activateApp()
         let alert = NSAlert()
-        alert.messageText = "翻译需要先配置 AI 接口"
-        alert.informativeText = "翻译使用菜单「AI 整理设置…」里配置的兼容 OpenAI 接口。请先填写接口地址、API Key 和模型，再回来点「翻译」。"
-        alert.addButton(withTitle: "打开 AI 设置…")
+        alert.messageText = "需要先配置翻译或 AI 接口"
+        alert.informativeText = "可以在「翻译接口」单独配置 DeepL / Azure / Google / 百度 / 有道 / DeepLX / 独立模型，也可以在「AI 接口与整理」配置通用大模型（配置任意一个即可使用翻译）。"
+        alert.addButton(withTitle: "前往配置…")
         alert.addButton(withTitle: "取消")
         if alert.runModal() == .alertFirstButtonReturn {
-            NoteCenter.shared.showAISettings()
+            NoteCenter.shared.showAISettings(tab: .translation)
         }
     }
 
@@ -1469,6 +1501,9 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
 private final class OverlayPanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
+        frameRect
+    }
 }
 
 @MainActor

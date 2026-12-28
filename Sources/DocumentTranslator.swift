@@ -36,8 +36,42 @@ enum DocumentTranslator {
         onProgress: @escaping (Int, Int) -> Void,
         onPartial: ((String) -> Void)? = nil
     ) async throws -> String {
+        try await translate(
+            text: text,
+            source: source,
+            target: target,
+            format: format,
+            backend: .openAI(endpoint: endpoint, allowHTTP: AISettings.allowHTTP, isDedicated: false),
+            onProgress: onProgress,
+            onPartial: onPartial
+        )
+    }
+
+    private static func maxCharacters(for backend: TranslationBackend) -> Int {
+        switch backend {
+        case .machine(let config):
+            switch config.provider {
+            case .baidu: return 1800
+            case .youdao: return 3000
+            default: return maxChunkCharacters
+            }
+        case .openAI:
+            return maxChunkCharacters
+        }
+    }
+
+    static func translate(
+        text: String,
+        source: TranslationLanguage?,
+        target: TranslationLanguage,
+        format: TranslationFormat,
+        backend: TranslationBackend,
+        onProgress: @escaping (Int, Int) -> Void,
+        onPartial: ((String) -> Void)? = nil
+    ) async throws -> String {
         guard !text.isEmpty else { return text }
-        let prepared = prepare(text, format: format)
+        let chunkLimit = maxCharacters(for: backend)
+        let prepared = prepare(text, format: format, maxCharacters: chunkLimit)
         let total = prepared.chunks.filter(\.translatable).count
         guard total > 0 else { return text }
 
@@ -54,44 +88,64 @@ enum DocumentTranslator {
             }
             current += 1
             onProgress(current, total)
-            let prompt = makePrompt(
-                source: source,
-                target: target,
-                format: format,
-                chunkIndex: current,
-                chunkCount: total
-            )
-            let messages: [AIMessage] = [
-                .system(prompt),
-                .user([.text(chunk.text)]),
-            ]
             let leading = String(chunk.text.prefix { $0.isWhitespace && $0 != "\n" && $0 != "\r" })
             let trailing = String(chunk.text.reversed().prefix { $0.isWhitespace && $0 != "\n" && $0 != "\r" }.reversed())
-            var streamed = ""
-            var gotChunk = false
-            do {
-                for try await delta in AIClient.stream(endpoint: endpoint, messages: messages) {
-                    try Task.checkCancellation()
-                    streamed += delta
-                    gotChunk = true
-                    if let onPartial {
-                        let partialCore = streamed.trimmingCharacters(in: .newlines)
-                        onPartial(renderPrefix(
-                            prepared: prepared,
-                            translated: translated,
-                            through: index,
-                            currentText: leading + partialCore
-                        ))
+            let core: String
+            switch backend {
+            case .openAI(let endpoint, let allowHTTP, _):
+                let prompt = makePrompt(
+                    source: source,
+                    target: target,
+                    format: format,
+                    chunkIndex: current,
+                    chunkCount: total
+                )
+                let messages: [AIMessage] = [
+                    .system(prompt),
+                    .user([.text(chunk.text)]),
+                ]
+                var streamed = ""
+                var gotChunk = false
+                do {
+                    for try await delta in AIClient.stream(endpoint: endpoint, messages: messages, allowHTTP: allowHTTP) {
+                        try Task.checkCancellation()
+                        streamed += delta
+                        gotChunk = true
+                        if let onPartial {
+                            let partialCore = streamed.trimmingCharacters(in: .newlines)
+                            onPartial(renderPrefix(
+                                prepared: prepared,
+                                translated: translated,
+                                through: index,
+                                currentText: leading + partialCore
+                            ))
+                        }
                     }
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    if gotChunk { throw error }
+                    streamed = try await AIClient.complete(endpoint: endpoint, messages: messages, allowHTTP: allowHTTP)
                 }
-            } catch is CancellationError {
-                throw CancellationError()
-            } catch {
-                if gotChunk { throw error }
-                streamed = try await AIClient.complete(endpoint: endpoint, messages: messages)
+                core = streamed.trimmingCharacters(in: .whitespacesAndNewlines)
+            case .machine(let config):
+                if current > 1, config.provider == .baidu {
+                    try await Task.sleep(nanoseconds: 1_050_000_000)
+                } else if current > 1, config.provider == .youdao {
+                    try await Task.sleep(nanoseconds: 350_000_000)
+                }
+                let inner = chunk.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                let result = try await TranslationClient.translate(
+                    text: inner,
+                    source: source,
+                    target: target,
+                    config: config,
+                    isHTML: format == .html
+                )
+                let trimmed = result.trimmingCharacters(in: .whitespacesAndNewlines)
+                core = format == .markdown ? restoreMarkdownPrefixes(source: inner, translated: trimmed) : trimmed
             }
             try Task.checkCancellation()
-            let core = streamed.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !core.isEmpty else { throw AIError.emptyReply }
             translated[index] = leading + core + trailing
             if let onPartial {
@@ -157,7 +211,7 @@ enum DocumentTranslator {
         return parts.joined(separator: "\n")
     }
 
-    private static func prepare(_ text: String, format: TranslationFormat) -> PreparedDocument {
+    private static func prepare(_ text: String, format: TranslationFormat, maxCharacters: Int) -> PreparedDocument {
         let ns = text as NSString
         let lines = text.components(separatedBy: "\n")
         var lineStarts: [Int] = []
@@ -241,8 +295,8 @@ enum DocumentTranslator {
                 index += 1
                 continue
             }
-            if unit.text.count > maxChunkCharacters {
-                let pieces = splitOversized(unit.text, format: format)
+            if unit.text.count > maxCharacters {
+                let pieces = splitOversized(unit.text, format: format, maxCharacters: maxCharacters)
                 for (pieceIndex, piece) in pieces.enumerated() {
                     let separator = pieceIndex == pieces.count - 1 ? unit.separatorAfter : piece.separator
                     chunks.append(Chunk(text: piece.text, separatorAfter: separator, translatable: true))
@@ -255,7 +309,7 @@ enum DocumentTranslator {
             var next = index + 1
             while next < units.count, !units[next].skip {
                 let candidate = units[next]
-                if combined.count + separatorAfter.count + candidate.text.count > maxChunkCharacters {
+                if combined.count + separatorAfter.count + candidate.text.count > maxCharacters {
                     break
                 }
                 combined += separatorAfter + candidate.text
@@ -271,6 +325,18 @@ enum DocumentTranslator {
     private static func isSkippableBlock(_ text: String, format: TranslationFormat) -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
+        if !trimmed.contains("\n") {
+            let lower = trimmed.lowercased()
+            if (lower.hasPrefix("http://") || lower.hasPrefix("https://")) && !trimmed.contains(" ") {
+                return true
+            }
+            if format == .markdown || format == .auto {
+                let compact = trimmed.replacingOccurrences(of: " ", with: "")
+                if compact.count >= 3 && (compact.allSatisfy { $0 == "-" } || compact.allSatisfy { $0 == "*" } || compact.allSatisfy { $0 == "_" }) {
+                    return true
+                }
+            }
+        }
         if format == .markdown || format == .auto {
             let lines = trimmed.components(separatedBy: "\n")
             if lines.count >= 2,
@@ -294,27 +360,54 @@ enum DocumentTranslator {
         return false
     }
 
-    private static func splitOversized(_ text: String, format: TranslationFormat) -> [Piece] {
+    private static func restoreMarkdownPrefixes(source: String, translated: String) -> String {
+        let srcLines = source.components(separatedBy: "\n")
+        let tgtLines = translated.components(separatedBy: "\n")
+        guard srcLines.count == tgtLines.count else { return translated }
+        let prefixRegex = try? NSRegularExpression(pattern: #"^(\s*(?:#{1,6}|>|[-*+]|\d+\.)\s+)"#)
+        var output: [String] = []
+        for (src, tgt) in zip(srcLines, tgtLines) {
+            guard let regex = prefixRegex else {
+                output.append(tgt)
+                continue
+            }
+            let nsSrc = src as NSString
+            if let match = regex.firstMatch(in: src, range: NSRange(location: 0, length: nsSrc.length)) {
+                let prefix = nsSrc.substring(with: match.range(at: 1))
+                let marker = prefix.trimmingCharacters(in: .whitespaces)
+                var body = tgt.trimmingCharacters(in: .whitespaces)
+                if body.hasPrefix(marker) {
+                    body = String(body.dropFirst(marker.count)).trimmingCharacters(in: .whitespaces)
+                    output.append(prefix + body)
+                    continue
+                }
+            }
+            output.append(tgt)
+        }
+        return output.joined(separator: "\n")
+    }
+
+    private static func splitOversized(_ text: String, format: TranslationFormat, maxCharacters: Int) -> [Piece] {
         if text.contains("\n") {
             let lines = text.components(separatedBy: "\n")
             var pieces: [Piece] = []
             var currentLines: [String] = []
             var currentLength = 0
             for line in lines {
-                if line.count > maxChunkCharacters {
+                if line.count > maxCharacters {
                     if !currentLines.isEmpty {
                         pieces.append(Piece(text: currentLines.joined(separator: "\n"), separator: "\n"))
                         currentLines.removeAll()
                         currentLength = 0
                     }
-                    let split = splitLongLine(line, format: format)
+                    let split = splitLongLine(line, format: format, maxCharacters: maxCharacters)
                     for (lineIndex, part) in split.enumerated() {
                         pieces.append(Piece(text: part, separator: lineIndex == split.count - 1 ? "\n" : ""))
                     }
                     continue
                 }
                 let added = currentLines.isEmpty ? line.count : line.count + 1
-                if currentLength + added > maxChunkCharacters, !currentLines.isEmpty {
+                if currentLength + added > maxCharacters, !currentLines.isEmpty {
                     pieces.append(Piece(text: currentLines.joined(separator: "\n"), separator: "\n"))
                     currentLines = [line]
                     currentLength = line.count
@@ -328,11 +421,11 @@ enum DocumentTranslator {
             }
             return pieces
         }
-        return splitLongLine(text, format: format).map { Piece(text: $0, separator: "") }
+        return splitLongLine(text, format: format, maxCharacters: maxCharacters).map { Piece(text: $0, separator: "") }
     }
 
-    private static func splitLongLine(_ line: String, format: TranslationFormat) -> [String] {
-        guard line.count > maxChunkCharacters else { return [line] }
+    private static func splitLongLine(_ line: String, format: TranslationFormat, maxCharacters: Int) -> [String] {
+        guard line.count > maxCharacters else { return [line] }
         let sentenceBreaks: Set<Character> = [".", "!", "?", "。", "！", "？", ";", "；"]
         var pieces: [String] = []
         var start = line.startIndex
@@ -348,7 +441,7 @@ enum DocumentTranslator {
             } else if format != .html, sentenceBreaks.contains(character) {
                 lastBreak = next
             }
-            if count >= maxChunkCharacters {
+            if count >= maxCharacters {
                 let cut = lastBreak ?? next
                 if cut > start {
                     pieces.append(String(line[start..<cut]))

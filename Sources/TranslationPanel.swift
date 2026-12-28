@@ -983,39 +983,70 @@ final class TranslationPanelController: NSObject, NSWindowDelegate, NSTextViewDe
 
     // MARK: - Model Menu
 
+    func refreshBackendUI() {
+        cachedModels = []
+        modelsLoadedBaseURL = ""
+        refreshModelMenu()
+        prefetchModelsIfNeeded()
+    }
+
     private func refreshModelMenu() {
         guard modelPopup != nil else { return }
-        let currentModel = AISettings.model.trimmingCharacters(in: .whitespacesAndNewlines)
         modelPopup.removeAllItems()
-        var titles: [String] = []
-        if !currentModel.isEmpty {
-            titles.append(currentModel)
-        }
-        for model in cachedModels where !model.isEmpty && !titles.contains(model) {
-            titles.append(model)
-        }
-        if titles.isEmpty {
-            modelPopup.addItem(withTitle: AISettings.isConfigured ? "选择模型" : "配置 AI 模型…")
-        } else {
-            modelPopup.addItems(withTitles: titles)
-            modelPopup.selectItem(withTitle: currentModel)
-        }
-        modelPopup.menu?.addItem(.separator())
-        modelPopup.menu?.addItem(withTitle: "刷新模型列表", action: nil, keyEquivalent: "")
-        modelPopup.menu?.addItem(withTitle: "AI 整理设置…", action: nil, keyEquivalent: "")
-        if !titles.isEmpty {
+        switch TranslationSettings.activeBackend {
+        case .machine(let config):
+            modelPopup.addItem(withTitle: "翻译：\(config.provider.shortTitle)")
+            modelPopup.menu?.addItem(.separator())
+            if AISettings.isConfigured {
+                modelPopup.menu?.addItem(withTitle: "改用 AI 接口翻译", action: nil, keyEquivalent: "")
+            }
+            modelPopup.menu?.addItem(withTitle: "翻译接口设置…", action: nil, keyEquivalent: "")
+            modelPopup.menu?.addItem(withTitle: "AI 接口与整理设置…", action: nil, keyEquivalent: "")
+            modelPopup.selectItem(at: 0)
+
+        case .openAI(let endpoint, _, let isDedicated):
+            let currentModel = endpoint.model.trimmingCharacters(in: .whitespacesAndNewlines)
+            var titles: [String] = []
+            if !currentModel.isEmpty {
+                titles.append(currentModel)
+            }
+            for model in cachedModels where !model.isEmpty && !titles.contains(model) {
+                titles.append(model)
+            }
+            if titles.isEmpty {
+                modelPopup.addItem(withTitle: "选择模型")
+            } else {
+                modelPopup.addItems(withTitles: titles)
+                modelPopup.selectItem(withTitle: currentModel)
+            }
+            modelPopup.menu?.addItem(.separator())
+            modelPopup.menu?.addItem(withTitle: "刷新模型列表", action: nil, keyEquivalent: "")
+            if isDedicated && AISettings.isConfigured {
+                modelPopup.menu?.addItem(withTitle: "改用 AI 接口翻译", action: nil, keyEquivalent: "")
+            }
+            modelPopup.menu?.addItem(withTitle: "翻译接口设置…", action: nil, keyEquivalent: "")
+            modelPopup.menu?.addItem(withTitle: "AI 接口与整理设置…", action: nil, keyEquivalent: "")
+            if !titles.isEmpty {
+                modelPopup.selectItem(at: 0)
+            }
+
+        case nil:
+            modelPopup.addItem(withTitle: "配置翻译/AI 接口…")
+            modelPopup.menu?.addItem(.separator())
+            modelPopup.menu?.addItem(withTitle: "翻译接口设置…", action: nil, keyEquivalent: "")
+            modelPopup.menu?.addItem(withTitle: "AI 接口与整理设置…", action: nil, keyEquivalent: "")
             modelPopup.selectItem(at: 0)
         }
     }
 
     private func prefetchModelsIfNeeded() {
-        let base = AISettings.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard case .openAI(let endpoint, let allowHTTP, _) = TranslationSettings.activeBackend else { return }
+        let base = endpoint.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !base.isEmpty, base != modelsLoadedBaseURL || cachedModels.isEmpty else { return }
-        let endpoint = AISettings.endpoint
         modelFetchTask?.cancel()
         modelFetchTask = Task { @MainActor [weak self] in
             do {
-                let models = try await AIClient.listModels(endpoint: endpoint)
+                let models = try await AIClient.listModels(endpoint: endpoint, allowHTTP: allowHTTP)
                 guard let self, !Task.isCancelled else { return }
                 self.cachedModels = models
                 self.modelsLoadedBaseURL = base
@@ -1028,9 +1059,20 @@ final class TranslationPanelController: NSObject, NSWindowDelegate, NSTextViewDe
 
     @objc private func modelSelectionChanged() {
         guard let title = modelPopup.selectedItem?.title else { return }
-        if title == "AI 整理设置…" || title == "配置 AI 模型…" {
+        if title == "翻译接口设置…" || title == "配置翻译/AI 接口…" {
             refreshModelMenu()
-            NoteCenter.shared.showAISettings()
+            NoteCenter.shared.showAISettings(tab: .translation)
+            return
+        }
+        if title == "AI 接口与整理设置…" {
+            refreshModelMenu()
+            NoteCenter.shared.showAISettings(tab: .ai)
+            return
+        }
+        if title == "改用 AI 接口翻译" {
+            TranslationSettings.enabled = false
+            refreshBackendUI()
+            showStatus("已切换为使用 AI 接口翻译", error: false)
             return
         }
         if title == "刷新模型列表" {
@@ -1040,7 +1082,15 @@ final class TranslationPanelController: NSObject, NSWindowDelegate, NSTextViewDe
             showStatus("正在刷新模型列表…", error: false)
             return
         }
-        AISettings.model = title
+        if title.hasPrefix("翻译：") || title == "选择模型" {
+            refreshModelMenu()
+            return
+        }
+        if case .openAI(_, _, let isDedicated) = TranslationSettings.activeBackend, isDedicated {
+            TranslationSettings.model = title
+        } else {
+            AISettings.model = title
+        }
         refreshModelMenu()
         showStatus("已切换模型：\(title)", error: false)
     }
@@ -1176,7 +1226,7 @@ final class TranslationPanelController: NSObject, NSWindowDelegate, NSTextViewDe
             window?.makeFirstResponder(inputView)
             return
         }
-        guard AISettings.isConfigured else {
+        guard let backend = TranslationSettings.activeBackend else {
             showAISettingsAlert()
             return
         }
@@ -1188,7 +1238,6 @@ final class TranslationPanelController: NSObject, NSWindowDelegate, NSTextViewDe
         lastOutputFormat = resolvedFormat
         lastInputText = text
         lastTranslatedText = ""
-        let endpoint = AISettings.endpoint
 
         if viewMode == .source {
             viewMode = .translation
@@ -1211,7 +1260,7 @@ final class TranslationPanelController: NSObject, NSWindowDelegate, NSTextViewDe
                     source: source,
                     target: target,
                     format: resolvedFormat,
-                    endpoint: endpoint,
+                    backend: backend,
                     onProgress: { [weak self] current, total in
                         guard let self, self.running, generation == self.translationGeneration else { return }
                         let message = total > 1 ? "正在翻译 \(current)/\(total) 段…" : "正在翻译…"
@@ -1590,12 +1639,12 @@ final class TranslationPanelController: NSObject, NSWindowDelegate, NSTextViewDe
 
     private func showAISettingsAlert() {
         let alert = NSAlert()
-        alert.messageText = "翻译需要先配置 AI 接口"
-        alert.informativeText = "翻译面板和截图翻译都使用菜单「AI 整理设置…」里配置的兼容 OpenAI 接口。请先填写接口地址、API Key 和模型，再回来翻译。"
-        alert.addButton(withTitle: "去设置")
+        alert.messageText = "需要先配置翻译或 AI 接口"
+        alert.informativeText = "可以在「翻译接口」单独配置 DeepL / Azure / Google / 百度 / 有道 / DeepLX / 独立模型，也可以在「AI 接口与整理」配置通用大模型（配置任意一个即可使用翻译）。"
+        alert.addButton(withTitle: "前往配置…")
         alert.addButton(withTitle: "取消")
         if alert.runModal() == .alertFirstButtonReturn {
-            NoteCenter.shared.showAISettings()
+            NoteCenter.shared.showAISettings(tab: .translation)
         }
     }
 

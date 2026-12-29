@@ -628,6 +628,26 @@ enum TranslationClient {
         guard let list = obj["translation"] as? [String] else {
             throw TranslationClientError.message("有道翻译返回缺少译文")
         }
+        if let basic = obj["basic"] as? [String: Any] {
+            let usPhonetic = basic["us-phonetic"] as? String
+            let ukPhonetic = basic["uk-phonetic"] as? String
+            let fallbackPhonetic = basic["phonetic"] as? String
+            let usSpeech = basic["us-speech"] as? String
+            let ukSpeech = basic["uk-speech"] as? String
+            let explains = basic["explains"] as? [String] ?? []
+            let queryText = text
+            Task { @MainActor in
+                PhoneticService.cacheYoudaoEntry(
+                    query: queryText,
+                    usPhonetic: usPhonetic,
+                    ukPhonetic: ukPhonetic,
+                    fallbackPhonetic: fallbackPhonetic,
+                    usSpeech: usSpeech,
+                    ukSpeech: ukSpeech,
+                    explains: explains
+                )
+            }
+        }
         return list.joined(separator: "\n")
     }
 

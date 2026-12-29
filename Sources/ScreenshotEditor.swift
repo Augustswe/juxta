@@ -47,10 +47,40 @@ enum ScreenshotMarkup {
         var text: String = ""
         var fontSize: CGFloat = 36
         var filled: Bool = true
+        var maxWidth: CGFloat = 0
     }
 
     static func staticColor(_ color: NSColor) -> NSColor {
         color.usingColorSpace(.sRGB) ?? color
+    }
+
+    static func textLayout(
+        text: String,
+        fontSize: CGFloat,
+        maxWidth: CGFloat = 0,
+        color: NSColor = .black
+    ) -> (storage: NSTextStorage, layoutManager: NSLayoutManager, container: NSTextContainer, size: CGSize) {
+        let font = NSFont.systemFont(ofSize: max(4, fontSize), weight: .semibold)
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: font,
+            .foregroundColor: color,
+        ]
+        let storage = NSTextStorage(string: text, attributes: attrs)
+        let lm = NSLayoutManager()
+        let limit = maxWidth > 0 ? maxWidth : CGFloat.greatestFiniteMagnitude
+        let tc = NSTextContainer(size: NSSize(width: limit, height: CGFloat.greatestFiniteMagnitude))
+        tc.lineFragmentPadding = 0
+        lm.addTextContainer(tc)
+        storage.addLayoutManager(lm)
+        lm.ensureLayout(for: tc)
+        let used = lm.usedRect(for: tc)
+        let minHeight = ceil(lm.defaultLineHeight(for: font))
+        let size = CGSize(width: max(1, ceil(used.width)), height: max(minHeight, ceil(used.height)))
+        return (storage, lm, tc, size)
+    }
+
+    static func textSize(for text: String, fontSize: CGFloat, maxWidth: CGFloat = 0) -> CGSize {
+        textLayout(text: text.isEmpty ? " " : text, fontSize: fontSize, maxWidth: maxWidth).size
     }
 
     static func draw(_ annotation: Annotation, in ctx: CGContext, scale: CGFloat) {
@@ -120,20 +150,20 @@ enum ScreenshotMarkup {
 
         case .text:
             guard !annotation.text.isEmpty else { return }
-            let font = NSFont.systemFont(ofSize: annotation.fontSize * scale, weight: .semibold)
-            let shadow = NSShadow()
-            shadow.shadowColor = NSColor.black.withAlphaComponent(0.55)
-            shadow.shadowBlurRadius = max(1.5, 2.5 * scale)
-            shadow.shadowOffset = NSSize(width: 0, height: -1)
-            let attributes: [NSAttributedString.Key: Any] = [
-                .font: font,
-                .foregroundColor: color,
-                .shadow: shadow,
-            ]
+            let (_, lm, tc, size) = textLayout(
+                text: annotation.text,
+                fontSize: annotation.fontSize * scale,
+                maxWidth: annotation.maxWidth > 0 ? annotation.maxWidth * scale : 0,
+                color: color
+            )
+            ctx.saveGState()
+            ctx.translateBy(x: start.x, y: start.y + size.height)
+            ctx.scaleBy(x: 1, y: -1)
             NSGraphicsContext.saveGraphicsState()
-            NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: false)
-            (annotation.text as NSString).draw(at: start, withAttributes: attributes)
+            NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: true)
+            lm.drawGlyphs(forGlyphRange: lm.glyphRange(for: tc), at: .zero)
             NSGraphicsContext.restoreGraphicsState()
+            ctx.restoreGState()
         }
     }
 
@@ -188,6 +218,7 @@ enum EditorPreferences {
 struct TranslationBubble {
     let box: CGRect
     let text: String
+    let sourceText: String
 }
 
 enum EditorTool: Int, CaseIterable {
@@ -397,6 +428,9 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
         canvas.onCopyTranslation = { [weak self] text in
             self?.copyTranslationText(text)
         }
+        canvas.onBubbleRightClick = { [weak self] event, placement in
+            self?.showBubbleMenu(event: event, text: placement.text, sourceText: placement.sourceText)
+        }
         buildBar()
         bar.needsLayout = true
         bar.layoutSubtreeIfNeeded()
@@ -448,6 +482,7 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
         translationGeneration += 1
         translationTask?.cancel()
         translationTask = nil
+        SpeechService.shared.stop()
         closeOCRSidePanel()
         canvas.cancelText()
         restorePreviousApp()
@@ -690,14 +725,6 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
             return event
         }
         if canvas.isEditingText {
-            if event.keyCode == 53 {
-                canvas.cancelText()
-                return nil
-            }
-            if event.keyCode == 36 || event.keyCode == 76 {
-                canvas.commitText()
-                return nil
-            }
             return event
         }
         if event.keyCode == 53 {
@@ -1048,10 +1075,18 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
 
     private func showTranslationMenu(_ event: NSEvent) {
         let menu = NSMenu()
+        let isAuto = TranslationLanguage.isAutoTarget
         let current = TranslationLanguage.savedTarget
         let header = NSMenuItem(title: "翻译成", action: nil, keyEquivalent: "")
         header.isEnabled = false
         menu.addItem(header)
+
+        let autoItem = NSMenuItem(title: TranslationLanguage.autoTargetTitle, action: #selector(translationTargetChosen(_:)), keyEquivalent: "")
+        autoItem.target = self
+        autoItem.representedObject = TranslationLanguage.autoTargetTitle
+        autoItem.state = isAuto ? .on : .off
+        menu.addItem(autoItem)
+        menu.addItem(.separator())
 
         let common = Self.commonTargetIDs.compactMap { id in
             TranslationLanguage.all.first { $0.id == id }
@@ -1060,7 +1095,7 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
             let item = NSMenuItem(title: language.title, action: #selector(translationTargetChosen(_:)), keyEquivalent: "")
             item.target = self
             item.representedObject = language.title
-            item.state = language.id == current.id ? .on : .off
+            item.state = (!isAuto && language.id == current.id) ? .on : .off
             menu.addItem(item)
         }
 
@@ -1070,7 +1105,7 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
             let item = NSMenuItem(title: language.title, action: #selector(translationTargetChosen(_:)), keyEquivalent: "")
             item.target = self
             item.representedObject = language.title
-            item.state = language.id == current.id ? .on : .off
+            item.state = (!isAuto && language.id == current.id) ? .on : .off
             moreMenu.addItem(item)
         }
         moreItem.submenu = moreMenu
@@ -1089,9 +1124,14 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
     }
 
     @objc private func translationTargetChosen(_ sender: NSMenuItem) {
-        guard let title = sender.representedObject as? String,
-              let language = TranslationLanguage.resolve(title: title) else { return }
-        TranslationLanguage.savedTarget = language
+        guard let title = sender.representedObject as? String else { return }
+        if title == TranslationLanguage.autoTargetTitle {
+            TranslationLanguage.savedTargetTitle = TranslationLanguage.autoTargetTitle
+        } else if let language = TranslationLanguage.resolve(title: title) {
+            TranslationLanguage.savedTarget = language
+        } else {
+            return
+        }
         TranslationPanelController.shared.syncTargetLanguage()
         if translationRunning {
             translationTask?.cancel()
@@ -1132,6 +1172,7 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
     }
 
     private func clearTranslationBubbles() {
+        SpeechService.shared.stop()
         canvas.clearTranslations()
         collapseCanvasForTranslations()
         refreshControls()
@@ -1257,7 +1298,8 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
             HUD.shared.show("没有可翻译的文字")
             return
         }
-        let target = TranslationLanguage.savedTarget
+        let joinedSample = blocks.map(\.text).joined(separator: "\n")
+        let target = TranslationLanguage.effectiveTarget(for: joinedSample)
         translationTask?.cancel()
         translationGeneration += 1
         let generation = translationGeneration
@@ -1296,7 +1338,7 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
             )
             return zip(blocks, translated).compactMap { block, text in
                 let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-                return trimmed.isEmpty ? nil : TranslationBubble(box: block.box, text: trimmed)
+                return trimmed.isEmpty ? nil : TranslationBubble(box: block.box, text: trimmed, sourceText: block.text)
             }
 
         case .openAI(let endpoint, let allowHTTP, _):
@@ -1310,7 +1352,7 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
                     allowHTTP: allowHTTP
                 )
                 let text = output.trimmingCharacters(in: .whitespacesAndNewlines)
-                return text.isEmpty ? [] : [TranslationBubble(box: blocks[0].box, text: text)]
+                return text.isEmpty ? [] : [TranslationBubble(box: blocks[0].box, text: text, sourceText: blocks[0].text)]
             }
             let input = blocks.enumerated().map { "[\($0.offset + 1)]\n\($0.element.text)" }.joined(separator: "\n\n")
             let output = try await AIClient.complete(
@@ -1323,18 +1365,19 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
             )
             let parsed = parseNumberedTranslations(output, count: blocks.count)
             if parsed.count == blocks.count {
-                return zip(blocks, parsed).map { TranslationBubble(box: $0.0.box, text: $0.1) }
+                return zip(blocks, parsed).map { TranslationBubble(box: $0.0.box, text: $0.1, sourceText: $0.0.text) }
             }
             let lines = output
                 .components(separatedBy: .newlines)
                 .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
                 .filter { !$0.isEmpty }
             if lines.count == blocks.count {
-                return zip(blocks, lines).map { TranslationBubble(box: $0.0.box, text: $0.1) }
+                return zip(blocks, lines).map { TranslationBubble(box: $0.0.box, text: $0.1, sourceText: $0.0.text) }
             }
             let union = blocks.dropFirst().reduce(blocks[0].box) { $0.union($1.box) }
             let whole = output.trimmingCharacters(in: .whitespacesAndNewlines)
-            return whole.isEmpty ? [] : [TranslationBubble(box: union, text: whole)]
+            let joinedSource = blocks.map(\.text).joined(separator: "\n")
+            return whole.isEmpty ? [] : [TranslationBubble(box: union, text: whole, sourceText: joinedSource)]
         }
     }
 
@@ -1365,6 +1408,98 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
             pasteboard.setString(html, forType: .html)
         }
         HUD.shared.show("已复制译文")
+    }
+
+    private func showBubbleMenu(event: NSEvent, text: String, sourceText: String) {
+        let menu = NSMenu()
+        let isSpeaking = SpeechService.shared.activeRole == .editorBubble
+        let speakTargetItem = NSMenuItem(
+            title: isSpeaking ? "停止朗读" : "朗读译文",
+            action: #selector(bubbleMenuSpeakTarget(_:)),
+            keyEquivalent: ""
+        )
+        speakTargetItem.target = self
+        speakTargetItem.representedObject = text
+        menu.addItem(speakTargetItem)
+
+        let srcTrimmed = sourceText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !srcTrimmed.isEmpty {
+            let speakSrcItem = NSMenuItem(
+                title: "朗读原文",
+                action: #selector(bubbleMenuSpeakSource(_:)),
+                keyEquivalent: ""
+            )
+            speakSrcItem.target = self
+            speakSrcItem.representedObject = srcTrimmed
+            menu.addItem(speakSrcItem)
+        }
+
+        let phoneticCandidate = PhoneticService.isShortEnglishLookup(srcTrimmed) ? srcTrimmed : text
+        let phoneticLang: TranslationLanguage? = PhoneticService.isShortEnglishLookup(srcTrimmed)
+            ? TranslationLanguage.resolve(title: "en")
+            : TranslationLanguage.effectiveTarget(for: srcTrimmed)
+        let phoneticItem = NSMenuItem(
+            title: "查看音标 / 注音",
+            action: #selector(bubbleMenuShowPhonetic(_:)),
+            keyEquivalent: ""
+        )
+        phoneticItem.target = self
+        phoneticItem.representedObject = (phoneticCandidate, phoneticLang)
+        menu.addItem(phoneticItem)
+
+        let sendPanelItem = NSMenuItem(
+            title: "发送到翻译面板精查…",
+            action: #selector(bubbleMenuOpenInPanel(_:)),
+            keyEquivalent: ""
+        )
+        sendPanelItem.target = self
+        sendPanelItem.representedObject = srcTrimmed.isEmpty ? text : srcTrimmed
+        menu.addItem(sendPanelItem)
+
+        menu.addItem(.separator())
+        let copyItem = NSMenuItem(title: "复制译文", action: #selector(bubbleMenuCopyText(_:)), keyEquivalent: "")
+        copyItem.target = self
+        copyItem.representedObject = text
+        menu.addItem(copyItem)
+
+        NSMenu.popUpContextMenu(menu, with: event, for: canvas)
+    }
+
+    @objc private func bubbleMenuSpeakTarget(_ sender: NSMenuItem) {
+        guard let text = sender.representedObject as? String else { return }
+        SpeechService.shared.toggle(text: text, language: nil, role: .editorBubble)
+    }
+
+    @objc private func bubbleMenuSpeakSource(_ sender: NSMenuItem) {
+        guard let text = sender.representedObject as? String else { return }
+        SpeechService.shared.speak(text: text, language: nil, role: .editorBubble)
+    }
+
+    @objc private func bubbleMenuShowPhonetic(_ sender: NSMenuItem) {
+        guard let pair = sender.representedObject as? (String, TranslationLanguage?) else { return }
+        let (text, lang) = pair
+        HUD.shared.show("正在查询音标…")
+        Task { @MainActor in
+            do {
+                if let info = try await PhoneticService.lookupExplicit(text: text, languageHint: lang) {
+                    HUD.shared.show("\(info.sourceLabel)：\(info.displaySummary)")
+                } else {
+                    HUD.shared.show("暂未查到该内容的音标或注音")
+                }
+            } catch {
+                HUD.shared.show("查询音标失败：\(error.localizedDescription)")
+            }
+        }
+    }
+
+    @objc private func bubbleMenuOpenInPanel(_ sender: NSMenuItem) {
+        guard let text = sender.representedObject as? String else { return }
+        TranslationPanelController.shared.showWithText(text)
+    }
+
+    @objc private func bubbleMenuCopyText(_ sender: NSMenuItem) {
+        guard let text = sender.representedObject as? String else { return }
+        copyTranslationText(text)
     }
 
     private func showAISettingsAlert() {
@@ -1679,8 +1814,48 @@ private struct ResizeHandlePoint {
     let point: CGPoint
 }
 
+private final class EditorTextView: NSTextView {
+    var onCommit: (() -> Void)?
+    var onCancel: (() -> Void)?
+    var onResign: (() -> Void)?
+
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        if string.isEmpty, let font {
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: font,
+                .foregroundColor: (textColor ?? .labelColor).withAlphaComponent(0.45),
+            ]
+            ("输入文字" as NSString).draw(at: .zero, withAttributes: attrs)
+        }
+    }
+
+    override func keyDown(with event: NSEvent) {
+        if (event.keyCode == 36 || event.keyCode == 76), !hasMarkedText() {
+            let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            if !flags.contains(.shift) && !flags.contains(.option) {
+                onCommit?()
+                return
+            }
+        }
+        if event.keyCode == 53, !hasMarkedText() {
+            onCancel?()
+            return
+        }
+        super.keyDown(with: event)
+    }
+
+    override func resignFirstResponder() -> Bool {
+        let ok = super.resignFirstResponder()
+        if ok {
+            onResign?()
+        }
+        return ok
+    }
+}
+
 @MainActor
-final class AnnotationCanvasView: NSView, NSTextFieldDelegate {
+final class AnnotationCanvasView: NSView, NSTextViewDelegate {
     let cgImage: CGImage
     var annotations: [ScreenshotMarkup.Annotation] = [] {
         didSet { onChange?() }
@@ -1706,8 +1881,9 @@ final class AnnotationCanvasView: NSView, NSTextFieldDelegate {
 
     private var undoStack: [[ScreenshotMarkup.Annotation]] = []
     private var draft: ScreenshotMarkup.Annotation?
-    private var activeField: NSTextField?
-    private var textAnchor: CGPoint?
+    private var activeTextView: EditorTextView?
+    private var textTopAnchor: CGPoint?
+    private var textMaxWidthPx: CGFloat = 0
     private var textFontPx: CGFloat = 36
     private var currentTextFontSize: CGFloat = 18
     private var editingTextIndex: Int?
@@ -1735,19 +1911,21 @@ final class AnnotationCanvasView: NSView, NSTextFieldDelegate {
     var onHoverOCRLine: ((UUID?) -> Void)?
     var onFocusOCRLine: ((UUID) -> Void)?
 
-    private struct TranslationPlacement {
+    struct TranslationPlacement {
         let rect: NSRect
         let text: String
+        let sourceText: String
     }
     private var translationBubbles: [TranslationBubble] = []
     private var translationPlacements: [TranslationPlacement] = []
     var hasTranslations: Bool { !translationBubbles.isEmpty }
     var translationData: [TranslationBubble] { translationBubbles }
     var onCopyTranslation: ((String) -> Void)?
+    var onBubbleRightClick: ((NSEvent, TranslationPlacement) -> Void)?
 
-    var isEditingText: Bool { activeField != nil }
+    var isEditingText: Bool { activeTextView != nil }
     var hasEditableText: Bool {
-        if activeField != nil { return true }
+        if activeTextView != nil { return true }
         guard let index = selectedIndex, annotations.indices.contains(index) else { return false }
         return annotations[index].kind == .text
     }
@@ -1793,17 +1971,17 @@ final class AnnotationCanvasView: NSView, NSTextFieldDelegate {
     func adjustTextSize(by factor: CGFloat) -> CGFloat? {
         guard factor.isFinite, factor > 0 else { return nil }
         let scale = max(0.0001, displayScale)
-        if let field = activeField {
-            let currentView = field.font?.pointSize ?? currentTextFontSize
+        if let tv = activeTextView {
+            let currentView = tv.font?.pointSize ?? currentTextFontSize
             let nextView = min(max(currentView * factor, 10), 240)
             textFontPx = nextView / scale
             let font = NSFont.systemFont(ofSize: nextView, weight: .semibold)
-            field.font = font
-            let lineHeight = ceil(("Ag" as NSString).size(withAttributes: [.font: font]).height)
-            var frame = field.frame
-            frame.size.height = lineHeight
-            frame.size.width = max(frame.width, min(max(90, bounds.width - frame.minX - 4), 320))
-            field.frame = frame
+            tv.font = font
+            tv.typingAttributes[.font] = font
+            if let storage = tv.textStorage, storage.length > 0 {
+                storage.addAttribute(.font, value: font, range: NSRange(location: 0, length: storage.length))
+            }
+            relayoutActiveTextView()
             if editingTextIndex == nil {
                 currentTextFontSize = nextView
             }
@@ -2075,7 +2253,7 @@ final class AnnotationCanvasView: NSView, NSTextFieldDelegate {
                 chosen = best
             }
             guard let rect = chosen else { continue }
-            placements.append(TranslationPlacement(rect: rect, text: bubble.text))
+            placements.append(TranslationPlacement(rect: rect, text: bubble.text, sourceText: bubble.sourceText))
             occupied.append(rect)
         }
         return placements
@@ -2135,9 +2313,24 @@ final class AnnotationCanvasView: NSView, NSTextFieldDelegate {
     }
 
     private func translationBubble(at point: NSPoint) -> String? {
+        translationPlacement(at: point)?.text
+    }
+
+    private func translationPlacement(at point: NSPoint) -> TranslationPlacement? {
         let placements = layoutTranslationPlacements()
         translationPlacements = placements
-        return placements.last { $0.rect.contains(point) }?.text
+        return placements.last { $0.rect.contains(point) }
+    }
+
+    override func rightMouseDown(with event: NSEvent) {
+        if tool == nil, !translationBubbles.isEmpty {
+            let point = convert(event.locationInWindow, from: nil)
+            if let placement = translationPlacement(at: point) {
+                onBubbleRightClick?(event, placement)
+                return
+            }
+        }
+        super.rightMouseDown(with: event)
     }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -2246,7 +2439,7 @@ final class AnnotationCanvasView: NSView, NSTextFieldDelegate {
             }
             return
         }
-        if activeField != nil {
+        if activeTextView != nil {
             window?.makeFirstResponder(self)
             commitText()
             return
@@ -2572,6 +2765,9 @@ final class AnnotationCanvasView: NSView, NSTextFieldDelegate {
                 break
             }
             copy.fontSize = newFont
+            if copy.maxWidth > 0 {
+                copy.maxWidth *= actual
+            }
             copy.start = CGPoint(x: newLeft, y: newBottom)
             return copy
         }
@@ -2649,7 +2845,7 @@ final class AnnotationCanvasView: NSView, NSTextFieldDelegate {
             let pad = annotation.lineWidth / 2
             return CGRect(x: minX - pad, y: minY - pad, width: maxX - minX + pad * 2, height: maxY - minY + pad * 2)
         case .text:
-            let size = (annotation.text as NSString).size(withAttributes: textAttributes(fontSize: annotation.fontSize))
+            let size = ScreenshotMarkup.textSize(for: annotation.text, fontSize: annotation.fontSize, maxWidth: annotation.maxWidth)
             return CGRect(origin: annotation.start, size: size)
         }
     }
@@ -2777,10 +2973,13 @@ final class AnnotationCanvasView: NSView, NSTextFieldDelegate {
 
     private func beginText(at imagePoint: CGPoint) {
         commitText()
+        let scale = max(0.0001, displayScale)
+        let fontPx = currentTextFontSize / scale
+        let lineH = ScreenshotMarkup.textSize(for: " ", fontSize: fontPx, maxWidth: 0).height
         presentTextEditor(
-            anchor: imagePoint,
+            topAnchor: CGPoint(x: imagePoint.x, y: imagePoint.y + lineH),
             initial: "",
-            fontPx: currentTextFontSize / max(0.0001, displayScale),
+            fontPx: fontPx,
             fieldFontSize: currentTextFontSize,
             color: ScreenshotMarkup.staticColor(currentColor),
             editingIndex: nil
@@ -2791,9 +2990,10 @@ final class AnnotationCanvasView: NSView, NSTextFieldDelegate {
         commitText()
         guard annotations.indices.contains(index), annotations[index].kind == .text else { return }
         let annotation = annotations[index]
+        let box = boundingBox(of: annotation)
         let fieldFontSize = max(10, annotation.fontSize * displayScale)
         presentTextEditor(
-            anchor: annotation.start,
+            topAnchor: CGPoint(x: annotation.start.x, y: annotation.start.y + box.height),
             initial: annotation.text,
             fontPx: annotation.fontSize,
             fieldFontSize: fieldFontSize,
@@ -2803,85 +3003,154 @@ final class AnnotationCanvasView: NSView, NSTextFieldDelegate {
     }
 
     private func presentTextEditor(
-        anchor: CGPoint,
+        topAnchor: CGPoint,
         initial: String,
         fontPx: CGFloat,
         fieldFontSize: CGFloat,
         color: NSColor,
         editingIndex: Int?
     ) {
-        textAnchor = anchor
+        let scale = max(0.0001, displayScale)
+        let viewX = min(max(4, imageOrigin.x + topAnchor.x * scale), max(4, bounds.width - 70))
+        let adjustedAnchorX = (viewX - imageOrigin.x) / scale
+        textTopAnchor = CGPoint(x: adjustedAnchorX, y: topAnchor.y)
         textFontPx = fontPx
         editingTextIndex = editingIndex
-        let originX = imageOrigin.x + anchor.x * displayScale
-        let originY = imageOrigin.y + anchor.y * displayScale
+        textMaxWidthPx = 0
+
         let font = NSFont.systemFont(ofSize: fieldFontSize, weight: .semibold)
-        let measured = (initial as NSString).size(withAttributes: [.font: font]).width
-        let available = max(90, bounds.width - max(0, originX) - 4)
-        let width = max(90, min(available, max(120, min(320, measured + 24))))
-        // 输入框的单元格会按行高居中文字，并与注释的 draw(at:) 有约 2pt 左边距差；按同样行高和偏移摆放，编辑与提交后的文字位置保持一致。
-        let lineHeight = ceil(("Ag" as NSString).size(withAttributes: [.font: font]).height)
-        let field = NSTextField(frame: NSRect(x: max(0, originX - 2), y: max(0, originY), width: width, height: lineHeight))
-        field.isBordered = false
-        field.drawsBackground = false
-        field.isEditable = true
-        field.isSelectable = true
-        field.focusRingType = .none
-        field.font = font
-        field.textColor = color
-        field.placeholderString = "输入文字"
-        field.usesSingleLineMode = true
-        field.cell?.wraps = false
-        field.cell?.isScrollable = true
-        field.stringValue = initial
-        field.delegate = self
-        addSubview(field)
-        activeField = field
+        let tv = EditorTextView(frame: NSRect(x: viewX, y: 0, width: 80, height: 24))
+        tv.isRichText = false
+        tv.importsGraphics = false
+        tv.drawsBackground = false
+        tv.backgroundColor = .clear
+        tv.isEditable = true
+        tv.isSelectable = true
+        tv.allowsUndo = true
+        tv.usesFontPanel = false
+        tv.isAutomaticQuoteSubstitutionEnabled = false
+        tv.isAutomaticDashSubstitutionEnabled = false
+        tv.isAutomaticTextReplacementEnabled = false
+        tv.isAutomaticSpellingCorrectionEnabled = false
+        tv.textContainerInset = .zero
+        tv.textContainer?.lineFragmentPadding = 0
+        tv.textContainer?.widthTracksTextView = false
+        tv.isHorizontallyResizable = false
+        tv.isVerticallyResizable = false
+        tv.font = font
+        tv.textColor = color
+        tv.insertionPointColor = color
+        tv.typingAttributes = [
+            .font: font,
+            .foregroundColor: color,
+        ]
+        tv.string = initial
+        tv.delegate = self
+        tv.onCommit = { [weak self] in self?.commitText() }
+        tv.onCancel = { [weak self] in self?.cancelText() }
+        tv.onResign = { [weak self] in self?.commitText() }
+
+        addSubview(tv)
+        activeTextView = tv
+        relayoutActiveTextView()
         needsDisplay = true
         displayIfNeeded()
-        window?.makeFirstResponder(field)
-        if let editor = field.currentEditor() {
-            let length = (initial as NSString).length
-            editor.selectedRange = NSRange(location: length, length: 0)
+        window?.makeFirstResponder(tv)
+        let length = (initial as NSString).length
+        tv.setSelectedRange(NSRange(location: length, length: 0))
+    }
+
+    private func relayoutActiveTextView() {
+        guard let tv = activeTextView, let topAnchor = textTopAnchor else { return }
+        let scale = max(0.0001, displayScale)
+        let fieldFontSize = max(10, textFontPx * scale)
+        let viewX = imageOrigin.x + topAnchor.x * scale
+        let viewTopY = imageOrigin.y + topAnchor.y * scale
+        let availableWidth = max(60, bounds.width - viewX - 6)
+        let placeholderMin = ScreenshotMarkup.textSize(for: "输入文字", fontSize: fieldFontSize, maxWidth: 0).width + 8
+        let text = tv.string
+        let unwrapped = ScreenshotMarkup.textSize(for: text.isEmpty ? " " : text, fontSize: fieldFontSize, maxWidth: 0)
+
+        let boxWidth: CGFloat
+        let boxHeight: CGFloat
+        if unwrapped.width + 6 <= availableWidth {
+            textMaxWidthPx = 0
+            tv.textContainer?.containerSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+            boxWidth = ceil(max(placeholderMin, unwrapped.width + 6))
+            boxHeight = unwrapped.height
+        } else {
+            textMaxWidthPx = availableWidth / scale
+            tv.textContainer?.containerSize = NSSize(width: availableWidth, height: CGFloat.greatestFiniteMagnitude)
+            let wrapped = ScreenshotMarkup.textSize(for: text, fontSize: fieldFontSize, maxWidth: availableWidth)
+            boxWidth = ceil(availableWidth)
+            boxHeight = wrapped.height
         }
+        let frameY = max(2, viewTopY - boxHeight)
+        tv.frame = NSRect(x: viewX, y: frameY, width: boxWidth, height: boxHeight)
+        tv.needsDisplay = true
+    }
+
+    func textDidChange(_ notification: Notification) {
+        guard let tv = notification.object as? NSTextView, tv === activeTextView else { return }
+        relayoutActiveTextView()
     }
 
     func commitText() {
-        guard let field = activeField else { return }
-        let text = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        let anchor = textAnchor
+        guard let tv = activeTextView else { return }
+        let rawText = tv.string
+        let isEmpty = rawText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let scale = max(0.0001, displayScale)
+        let start = CGPoint(
+            x: (tv.frame.minX - imageOrigin.x) / scale,
+            y: (tv.frame.minY - imageOrigin.y) / scale
+        )
         let fontPx = textFontPx
-        let color = ScreenshotMarkup.staticColor(field.textColor ?? currentColor)
+        let maxW = textMaxWidthPx
+        let color = ScreenshotMarkup.staticColor(tv.textColor ?? currentColor)
         let editingIndex = editingTextIndex
-        activeField = nil
-        textAnchor = nil
+        activeTextView = nil
+        textTopAnchor = nil
+        textMaxWidthPx = 0
         editingTextIndex = nil
-        field.delegate = nil
-        field.removeFromSuperview()
+        tv.onCommit = nil
+        tv.onCancel = nil
+        tv.onResign = nil
+        tv.delegate = nil
+        tv.removeFromSuperview()
+
         if let index = editingIndex, annotations.indices.contains(index) {
             let original = annotations[index]
-            if text.isEmpty {
+            if isEmpty {
                 undoStack.append(annotations)
                 annotations.remove(at: index)
                 selectedIndex = nil
-            } else if text != original.text || color != original.color || abs(fontPx - original.fontSize) > 0.001 {
+            } else if rawText != original.text
+                || color != original.color
+                || abs(fontPx - original.fontSize) > 0.001
+                || abs(maxW - original.maxWidth) > 0.5
+                || abs(start.x - original.start.x) > 0.1
+                || abs(start.y - original.start.y) > 0.1 {
                 undoStack.append(annotations)
-                annotations[index].text = text
+                annotations[index].text = rawText
                 annotations[index].color = color
                 annotations[index].fontSize = fontPx
+                annotations[index].maxWidth = maxW
+                annotations[index].start = start
+                annotations[index].end = start
             } else {
                 onChange?()
             }
-        } else if !text.isEmpty, let anchor {
+        } else if !isEmpty {
             undoStack.append(annotations)
             let annotation = ScreenshotMarkup.Annotation(
                 kind: .text,
                 color: color,
                 lineWidth: max(1, fontPx * 0.12),
-                start: anchor,
-                end: anchor,
-                text: text,
-                fontSize: fontPx
+                start: start,
+                end: start,
+                text: rawText,
+                fontSize: fontPx,
+                maxWidth: maxW
             )
             annotations.append(annotation)
         } else {
@@ -2894,30 +3163,18 @@ final class AnnotationCanvasView: NSView, NSTextFieldDelegate {
     }
 
     func cancelText() {
-        guard let field = activeField else { return }
-        activeField = nil
-        textAnchor = nil
+        guard let tv = activeTextView else { return }
+        activeTextView = nil
+        textTopAnchor = nil
+        textMaxWidthPx = 0
         editingTextIndex = nil
-        field.delegate = nil
-        field.removeFromSuperview()
+        tv.onCommit = nil
+        tv.onCancel = nil
+        tv.onResign = nil
+        tv.delegate = nil
+        tv.removeFromSuperview()
         window?.makeFirstResponder(self)
         needsDisplay = true
-    }
-
-    func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
-        if commandSelector == #selector(NSResponder.insertNewline(_:)) {
-            commitText()
-            return true
-        }
-        if commandSelector == #selector(NSResponder.cancelOperation(_:)) {
-            cancelText()
-            return true
-        }
-        return false
-    }
-
-    func controlTextDidEndEditing(_ obj: Notification) {
-        commitText()
     }
 
     func undo() {
@@ -2954,11 +3211,18 @@ final class AnnotationCanvasView: NSView, NSTextFieldDelegate {
     }
 
     func updateActiveTextColor(_ color: NSColor) {
-        activeField?.textColor = ScreenshotMarkup.staticColor(color)
+        guard let tv = activeTextView else { return }
+        let resolved = ScreenshotMarkup.staticColor(color)
+        tv.textColor = resolved
+        tv.insertionPointColor = resolved
+        tv.typingAttributes[.foregroundColor] = resolved
+        if let storage = tv.textStorage, storage.length > 0 {
+            storage.addAttribute(.foregroundColor, value: resolved, range: NSRange(location: 0, length: storage.length))
+        }
     }
 
     override func cancelOperation(_ sender: Any?) {
-        if activeField != nil {
+        if activeTextView != nil {
             cancelText()
         } else {
             onClose?()

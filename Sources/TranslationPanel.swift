@@ -157,78 +157,8 @@ private final class PillSelectorButton: NSButton {
     }
 }
 
-private final class AccentActionButton: NSButton {
-    private var hovered = false
-    private var tracking: NSTrackingArea?
-
-    var isCancelling = false {
-        didSet { needsDisplay = true }
-    }
-
-    override init(frame frameRect: NSRect) {
-        super.init(frame: frameRect)
-        isBordered = false
-        setButtonType(.momentaryChange)
-        font = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
-        wantsLayer = true
-        translatesAutoresizingMaskIntoConstraints = false
-        NSLayoutConstraint.activate([
-            heightAnchor.constraint(equalToConstant: 22),
-        ])
-    }
-
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
-    }
-
-    override var intrinsicContentSize: NSSize {
-        let base = super.intrinsicContentSize
-        return NSSize(width: base.width + 16, height: 22)
-    }
-
-    override var wantsUpdateLayer: Bool { true }
-
-    override func updateLayer() {
-        effectiveAppearance.performAsCurrentDrawingAppearance {
-            let tint: NSColor = isCancelling ? .systemRed : .controlAccentColor
-            let alpha: CGFloat = hovered ? 0.20 : 0.12
-            layer?.backgroundColor = tint.withAlphaComponent(alpha).cgColor
-            layer?.cornerRadius = 6
-            layer?.cornerCurve = .continuous
-            contentTintColor = tint
-        }
-    }
-
-    override func updateTrackingAreas() {
-        super.updateTrackingAreas()
-        if let tracking { removeTrackingArea(tracking) }
-        let area = NSTrackingArea(
-            rect: bounds,
-            options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
-            owner: self,
-            userInfo: nil
-        )
-        addTrackingArea(area)
-        tracking = area
-    }
-
-    override func mouseEntered(with event: NSEvent) {
-        hovered = true
-        needsDisplay = true
-    }
-
-    override func mouseExited(with event: NSEvent) {
-        hovered = false
-        needsDisplay = true
-    }
-
-    override func viewDidChangeEffectiveAppearance() {
-        super.viewDidChangeEffectiveAppearance()
-        needsDisplay = true
-    }
-}
-
 private final class SubtleIconButton: NSButton {
+    var onRightClick: ((NSEvent) -> Void)?
     private var hovered = false
     private var tracking: NSTrackingArea?
 
@@ -296,6 +226,14 @@ private final class SubtleIconButton: NSButton {
         needsDisplay = true
     }
 
+    override func rightMouseDown(with event: NSEvent) {
+        if let onRightClick {
+            onRightClick(event)
+        } else {
+            super.rightMouseDown(with: event)
+        }
+    }
+
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
         needsDisplay = true
@@ -305,6 +243,27 @@ private final class SubtleIconButton: NSButton {
 private final class TranslationInputTextView: NSTextView {
     var onPasteAction: (() -> Void)?
     var onPasteImage: ((CGImage) -> Void)?
+    var onSubmitShortcut: (() -> Void)?
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        if flags == .command && (event.keyCode == 36 || event.keyCode == 76) {
+            onSubmitShortcut?()
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
+    }
+
+    override func keyDown(with event: NSEvent) {
+        if (event.keyCode == 36 || event.keyCode == 76), !hasMarkedText() {
+            let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            if flags.isEmpty || flags == .command {
+                onSubmitShortcut?()
+                return
+            }
+        }
+        super.keyDown(with: event)
+    }
 
     override func paste(_ sender: Any?) {
         let pasteboard = NSPasteboard.general
@@ -317,6 +276,161 @@ private final class TranslationInputTextView: NSTextView {
         }
         super.paste(sender)
         onPasteAction?()
+    }
+}
+
+private final class TranslationOutputTextView: NSTextView {
+    var onSpeakSelection: ((String) -> Void)?
+    var onPhoneticSelection: ((String) -> Void)?
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        let menu = super.menu(for: event) ?? NSMenu()
+        let range = selectedRange()
+        if range.length > 0 && range.length <= 80 {
+            let selected = (string as NSString)
+                .substring(with: range)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !selected.isEmpty && !selected.contains("\n") {
+                let clipped = selected.count > 16 ? "\(selected.prefix(14))…" : selected
+                let speakItem = NSMenuItem(
+                    title: "朗读「\(clipped)」",
+                    action: #selector(contextSpeakSelection(_:)),
+                    keyEquivalent: ""
+                )
+                speakItem.target = self
+                speakItem.representedObject = selected
+
+                let phoneticItem = NSMenuItem(
+                    title: "查看「\(clipped)」音标",
+                    action: #selector(contextPhoneticSelection(_:)),
+                    keyEquivalent: ""
+                )
+                phoneticItem.target = self
+                phoneticItem.representedObject = selected
+
+                menu.insertItem(NSMenuItem.separator(), at: 0)
+                menu.insertItem(phoneticItem, at: 0)
+                menu.insertItem(speakItem, at: 0)
+            }
+        }
+        return menu
+    }
+
+    @objc private func contextSpeakSelection(_ sender: NSMenuItem) {
+        guard let text = sender.representedObject as? String else { return }
+        onSpeakSelection?(text)
+    }
+
+    @objc private func contextPhoneticSelection(_ sender: NSMenuItem) {
+        guard let text = sender.representedObject as? String else { return }
+        onPhoneticSelection?(text)
+    }
+}
+
+private final class FloatingSelectionPillButton: NSButton {
+    var onPress: (() -> Void)?
+    private var hovered = false
+    private var tracking: NSTrackingArea?
+
+    override var acceptsFirstResponder: Bool { false }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        isBordered = false
+        setButtonType(.momentaryChange)
+        font = NSFont.systemFont(ofSize: 11, weight: .semibold)
+        imagePosition = .imageLeading
+        wantsLayer = true
+        let config = NSImage.SymbolConfiguration(pointSize: 10.5, weight: .semibold)
+        image = NSImage(systemSymbolName: "speaker.wave.2.fill", accessibilityDescription: nil)?.withSymbolConfiguration(config)
+        target = self
+        action = #selector(pressed)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    @objc private func pressed() {
+        onPress?()
+    }
+
+    func updateIcon(speaking: Bool) {
+        let name = speaking ? "stop.circle.fill" : "speaker.wave.2.fill"
+        let config = NSImage.SymbolConfiguration(pointSize: 10.5, weight: .semibold)
+        image = NSImage(systemSymbolName: name, accessibilityDescription: nil)?.withSymbolConfiguration(config)
+    }
+
+    override var intrinsicContentSize: NSSize {
+        let base = super.intrinsicContentSize
+        return NSSize(width: min(max(base.width + 16, 66), 210), height: 22)
+    }
+
+    override var wantsUpdateLayer: Bool { true }
+
+    override func updateLayer() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let bg = NSColor.controlAccentColor.withAlphaComponent(hovered ? 0.98 : 0.90)
+            layer?.backgroundColor = bg.cgColor
+            layer?.cornerRadius = 11
+            layer?.cornerCurve = .continuous
+            layer?.shadowColor = NSColor.black.cgColor
+            layer?.shadowOpacity = 0.22
+            layer?.shadowRadius = 4
+            layer?.shadowOffset = NSSize(width: 0, height: -1)
+            contentTintColor = .white
+            let style = NSMutableParagraphStyle()
+            style.alignment = .center
+            attributedTitle = NSAttributedString(
+                string: title,
+                attributes: [
+                    .font: NSFont.systemFont(ofSize: 11, weight: .semibold),
+                    .foregroundColor: NSColor.white,
+                    .paragraphStyle: style,
+                ]
+            )
+        }
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let tracking { removeTrackingArea(tracking) }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        tracking = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        hovered = true
+        needsDisplay = true
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        hovered = false
+        needsDisplay = true
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        needsDisplay = true
+    }
+}
+
+private final class TranslationPanelHostWindow: NSWindow {
+    var onSubmitShortcut: (() -> Void)?
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        if flags == .command && (event.keyCode == 36 || event.keyCode == 76) {
+            onSubmitShortcut?()
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
     }
 }
 
@@ -354,28 +468,56 @@ final class TranslationPanelController: NSObject, NSWindowDelegate, NSTextViewDe
     private var inputCard: GlassCardView!
     private var outputCard: GlassCardView!
     private var inputView: TranslationInputTextView!
-    private var outputView: NSTextView!
+    private var outputView: TranslationOutputTextView!
+    private var outputStackView: NSStackView!
+    private var outputScrollView: NSScrollView!
     private var inputPlaceholder: NSTextField!
     private var outputPlaceholder: NSTextField!
 
     private var formatPopup: NSPopUpButton!
-    private var translateButton: AccentActionButton!
+    private var readInputButton: SubtleIconButton!
+    private var submitHintLabel: NSTextField!
     private var progressIndicator: NSProgressIndicator!
 
+    private var inputPhoneticBar: NSView!
+    private var inputPhoneticDivider: NSView!
+    private var inputPhoneticLabel: NSTextField!
+    private var inputPhoneticUSButton: NSButton!
+    private var inputPhoneticUKButton: NSButton!
+
+    private var phoneticBar: NSView!
+    private var phoneticDivider: NSView!
+    private var phoneticLabel: NSTextField!
+    private var phoneticUSButton: NSButton!
+    private var phoneticUKButton: NSButton!
+    private var selectionSpeakButton: FloatingSelectionPillButton!
+    private var currentSourcePhonetic: PhoneticInfo?
+    private var currentTargetPhonetic: PhoneticInfo?
+    private var autoShowPhonetics = true
+    private var phoneticLoading = false
+    private var selectedOutputSnippet = ""
+    private var selectedOutputRange = NSRange(location: 0, length: 0)
+    private var selectionLookupTask: Task<Void, Never>?
+    private var selectionLookupGen = 0
+    private var outputScrollObserver: NSObjectProtocol?
+
     private var statusLabel: NSTextField!
+    private var speakOutputButton: SubtleIconButton!
+    private var phoneticButton: SubtleIconButton!
     private var openButton: SubtleIconButton!
     private var clearButton: SubtleIconButton!
-    private var saveButton: SubtleIconButton!
     private var copyButton: SubtleIconButton!
 
     private var languagePopover: NSPopover?
-    private var sourceCombo: NSComboBox?
-    private var targetCombo: NSComboBox?
+    private var sourcePopup: NSPopUpButton?
+    private var targetPopup: NSPopUpButton?
     private var terminateObserver: NSObjectProtocol?
 
     private var translationTask: Task<Void, Never>?
     private var modelFetchTask: Task<Void, Never>?
     private var ocrTask: Task<Void, Never>?
+    private var phoneticTask: Task<Void, Never>?
+    private var phoneticGeneration = 0
     private var translationGeneration = 0
     private var running = false
     private var inputCollapsed = false
@@ -383,6 +525,7 @@ final class TranslationPanelController: NSObject, NSWindowDelegate, NSTextViewDe
     private var lastOutputFormat: TranslationFormat = .plain
     private var lastInputText = ""
     private var lastTranslatedText = ""
+    private var lastResolvedTarget: TranslationLanguage = TranslationLanguage.savedTarget
     private var cachedModels: [String] = []
     private var modelsLoadedBaseURL = ""
     private var restoringFrame = false
@@ -409,7 +552,7 @@ final class TranslationPanelController: NSObject, NSWindowDelegate, NSTextViewDe
     /// 截图工具栏右键菜单切换目标语言后，翻译面板里的目标语言同步更新。
     func syncTargetLanguage() {
         guard langButton != nil else { return }
-        targetCombo?.stringValue = TranslationLanguage.savedTarget.title
+        targetPopup?.selectItem(withTitle: TranslationLanguage.savedTargetTitle)
         refreshLanguageUI()
     }
 
@@ -429,8 +572,25 @@ final class TranslationPanelController: NSObject, NSWindowDelegate, NSTextViewDe
         updateActionStates()
     }
 
+    func showWithText(_ text: String) {
+        show()
+        if inputCollapsed {
+            inputCollapsed = false
+            applyViewModeLayout()
+        }
+        inputView.string = text
+        lastInputText = text
+        lastTranslatedText = ""
+        outputView.string = ""
+        clearPhonetic()
+        updatePlaceholders()
+        updateActionStates()
+        startTranslation()
+    }
+
     func windowDidResize(_ notification: Notification) {
         saveWindowFrame()
+        repositionSelectionSpeakButton()
     }
 
     func windowDidMove(_ notification: Notification) {
@@ -444,6 +604,9 @@ final class TranslationPanelController: NSObject, NSWindowDelegate, NSTextViewDe
         translationTask = nil
         ocrTask?.cancel()
         ocrTask = nil
+        phoneticTask?.cancel()
+        phoneticTask = nil
+        SpeechService.shared.stop()
         translationGeneration += 1
         running = false
         updateRunningUI()
@@ -479,12 +642,15 @@ final class TranslationPanelController: NSObject, NSWindowDelegate, NSTextViewDe
         let initialWidth = min(Self.compactSize.width, max(Self.minimumSize.width, visible.width - 80))
         let initialHeight = min(Self.compactSize.height, max(Self.minimumSize.height, visible.height - 80))
 
-        let window = NSWindow(
+        let window = TranslationPanelHostWindow(
             contentRect: NSRect(x: 0, y: 0, width: initialWidth, height: initialHeight),
             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
             backing: .buffered,
             defer: false
         )
+        window.onSubmitShortcut = { [weak self] in
+            self?.toggleTranslationShortcut()
+        }
         window.title = "翻译"
         window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
@@ -616,13 +782,34 @@ final class TranslationPanelController: NSObject, NSWindowDelegate, NSTextViewDe
         inputView.onPasteImage = { [weak self] cgImage in
             self?.recognizePastedImage(cgImage)
         }
+        inputView.onSubmitShortcut = { [weak self] in
+            self?.toggleTranslationShortcut()
+        }
         inputScroll.translatesAutoresizingMaskIntoConstraints = false
 
         let outputScroll = makeOutputTextView()
-        outputView = outputScroll.documentView as? NSTextView
+        outputScrollView = outputScroll
+        outputView = outputScroll.documentView as? TranslationOutputTextView
+        outputView.delegate = self
+        outputView.onSpeakSelection = { [weak self] selected in
+            self?.speakSelectionText(selected)
+        }
+        outputView.onPhoneticSelection = { [weak self] selected in
+            self?.lookupSelectionPhoneticExplicit(selected)
+        }
         outputScroll.translatesAutoresizingMaskIntoConstraints = false
+        outputScroll.contentView.postsBoundsChangedNotifications = true
+        if outputScrollObserver == nil {
+            outputScrollObserver = NotificationCenter.default.addObserver(
+                forName: NSView.boundsDidChangeNotification,
+                object: outputScroll.contentView,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated { self?.repositionSelectionSpeakButton() }
+            }
+        }
 
-        inputPlaceholder = PassthroughLabel(labelWithString: "粘贴或输入要翻译的文本，也可以粘贴截图")
+        inputPlaceholder = PassthroughLabel(labelWithString: "粘贴或输入要翻译的文本/截图，按 ↩ 或 ⌘↩ 翻译")
         stylePlaceholder(inputPlaceholder)
         outputPlaceholder = PassthroughLabel(labelWithString: "")
         stylePlaceholder(outputPlaceholder)
@@ -649,27 +836,134 @@ final class TranslationPanelController: NSObject, NSWindowDelegate, NSTextViewDe
         progressIndicator.widthAnchor.constraint(equalToConstant: 12).isActive = true
         progressIndicator.heightAnchor.constraint(equalToConstant: 12).isActive = true
 
-        translateButton = AccentActionButton(frame: .zero)
-        translateButton.title = "翻译 ⌘↩"
-        translateButton.target = self
-        translateButton.action = #selector(translateClicked)
-        translateButton.keyEquivalent = "\r"
-        translateButton.keyEquivalentModifierMask = [.command]
-        translateButton.toolTip = "翻译（⌘↩）"
-        translateButton.setContentHuggingPriority(.required, for: .horizontal)
+        submitHintLabel = PassthroughLabel(labelWithString: "↩ 翻译 · ⇧↩ 换行")
+        submitHintLabel.font = NSFont.systemFont(ofSize: 11, weight: .regular)
+        submitHintLabel.textColor = .tertiaryLabelColor
+        submitHintLabel.translatesAutoresizingMaskIntoConstraints = false
+        submitHintLabel.setContentHuggingPriority(.required, for: .horizontal)
 
-        let inputInlineActions = NSStackView(views: [formatPopup, progressIndicator, translateButton])
+        let inputInlineActions = NSStackView(views: [formatPopup, submitHintLabel, progressIndicator])
         inputInlineActions.orientation = .horizontal
         inputInlineActions.alignment = .centerY
         inputInlineActions.spacing = 8
         inputInlineActions.translatesAutoresizingMaskIntoConstraints = false
 
-        inputCard.addSubview(inputScroll)
+        readInputButton = SubtleIconButton(
+            symbol: "speaker.wave.2",
+            pointSize: 12,
+            toolTip: "朗读原文（右键可调语速与英美音）",
+            target: self,
+            action: #selector(speakInputClicked)
+        )
+        readInputButton.onRightClick = { [weak self] event in
+            self?.showSpeechOptionsMenu(event, anchor: self?.readInputButton)
+        }
+
+        inputPhoneticBar = NSView()
+        inputPhoneticBar.translatesAutoresizingMaskIntoConstraints = false
+        inputPhoneticBar.isHidden = true
+
+        inputPhoneticDivider = NSView()
+        inputPhoneticDivider.wantsLayer = true
+        inputPhoneticDivider.layer?.backgroundColor = NSColor.separatorColor.withAlphaComponent(0.32).cgColor
+        inputPhoneticDivider.translatesAutoresizingMaskIntoConstraints = false
+
+        inputPhoneticLabel = NSTextField(labelWithString: "")
+        inputPhoneticLabel.font = NSFont.systemFont(ofSize: 11.5)
+        inputPhoneticLabel.textColor = .secondaryLabelColor
+        inputPhoneticLabel.lineBreakMode = .byTruncatingTail
+        inputPhoneticLabel.translatesAutoresizingMaskIntoConstraints = false
+        inputPhoneticLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        let srcPhoneticClick = NSClickGestureRecognizer(target: self, action: #selector(copySourcePhoneticClicked))
+        inputPhoneticLabel.addGestureRecognizer(srcPhoneticClick)
+        inputPhoneticLabel.toolTip = "点击复制原文音标/注音"
+
+        inputPhoneticUSButton = NSButton(title: "美", target: self, action: #selector(speakSourcePhoneticUSClicked))
+        inputPhoneticUSButton.bezelStyle = .inline
+        inputPhoneticUSButton.controlSize = .small
+        inputPhoneticUSButton.font = NSFont.systemFont(ofSize: 10.5, weight: .medium)
+        inputPhoneticUSButton.toolTip = "播放原文美音"
+        inputPhoneticUSButton.translatesAutoresizingMaskIntoConstraints = false
+
+        inputPhoneticUKButton = NSButton(title: "英", target: self, action: #selector(speakSourcePhoneticUKClicked))
+        inputPhoneticUKButton.bezelStyle = .inline
+        inputPhoneticUKButton.controlSize = .small
+        inputPhoneticUKButton.font = NSFont.systemFont(ofSize: 10.5, weight: .medium)
+        inputPhoneticUKButton.toolTip = "播放原文英音"
+        inputPhoneticUKButton.translatesAutoresizingMaskIntoConstraints = false
+
+        inputPhoneticBar.addSubview(inputPhoneticDivider)
+        inputPhoneticBar.addSubview(inputPhoneticLabel)
+        inputPhoneticBar.addSubview(inputPhoneticUSButton)
+        inputPhoneticBar.addSubview(inputPhoneticUKButton)
+
+        let inputStack = NSStackView(views: [inputScroll, inputPhoneticBar])
+        inputStack.orientation = .vertical
+        inputStack.alignment = .leading
+        inputStack.spacing = 0
+        inputStack.translatesAutoresizingMaskIntoConstraints = false
+
+        inputCard.addSubview(inputStack)
         inputCard.addSubview(inputPlaceholder)
+        inputCard.addSubview(readInputButton)
         inputCard.addSubview(inputInlineActions)
 
-        outputCard.addSubview(outputScroll)
+        phoneticBar = NSView()
+        phoneticBar.translatesAutoresizingMaskIntoConstraints = false
+        phoneticBar.isHidden = true
+
+        phoneticDivider = NSView()
+        phoneticDivider.wantsLayer = true
+        phoneticDivider.layer?.backgroundColor = NSColor.separatorColor.withAlphaComponent(0.35).cgColor
+        phoneticDivider.translatesAutoresizingMaskIntoConstraints = false
+
+        phoneticLabel = NSTextField(labelWithString: "")
+        phoneticLabel.font = NSFont.systemFont(ofSize: 11.5)
+        phoneticLabel.textColor = .secondaryLabelColor
+        phoneticLabel.lineBreakMode = .byTruncatingTail
+        phoneticLabel.translatesAutoresizingMaskIntoConstraints = false
+        phoneticLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        let phoneticClick = NSClickGestureRecognizer(target: self, action: #selector(copyPhoneticClicked))
+        phoneticLabel.addGestureRecognizer(phoneticClick)
+        phoneticLabel.toolTip = "点击复制译文音标/注音"
+
+        phoneticUSButton = NSButton(title: "美", target: self, action: #selector(speakPhoneticUSClicked))
+        phoneticUSButton.bezelStyle = .inline
+        phoneticUSButton.controlSize = .small
+        phoneticUSButton.font = NSFont.systemFont(ofSize: 10.5, weight: .medium)
+        phoneticUSButton.toolTip = "播放译文美音"
+        phoneticUSButton.translatesAutoresizingMaskIntoConstraints = false
+
+        phoneticUKButton = NSButton(title: "英", target: self, action: #selector(speakPhoneticUKClicked))
+        phoneticUKButton.bezelStyle = .inline
+        phoneticUKButton.controlSize = .small
+        phoneticUKButton.font = NSFont.systemFont(ofSize: 10.5, weight: .medium)
+        phoneticUKButton.toolTip = "播放译文英音"
+        phoneticUKButton.translatesAutoresizingMaskIntoConstraints = false
+
+        phoneticBar.addSubview(phoneticDivider)
+        phoneticBar.addSubview(phoneticLabel)
+        phoneticBar.addSubview(phoneticUSButton)
+        phoneticBar.addSubview(phoneticUKButton)
+
+        let outputStack = NSStackView(views: [outputScroll, phoneticBar])
+        outputStack.orientation = .vertical
+        outputStack.alignment = .leading
+        outputStack.spacing = 0
+        outputStack.translatesAutoresizingMaskIntoConstraints = false
+        outputStackView = outputStack
+
+        selectionSpeakButton = FloatingSelectionPillButton(frame: .zero)
+        selectionSpeakButton.isHidden = true
+        selectionSpeakButton.toolTip = "点击朗读选中的单词或短语"
+        selectionSpeakButton.onPress = { [weak self] in
+            guard let self, !self.selectedOutputSnippet.isEmpty else { return }
+            self.speakSelectionText(self.selectedOutputSnippet)
+        }
+
+        outputCard.addSubview(outputStack)
         outputCard.addSubview(outputPlaceholder)
+        outputCard.addSubview(selectionSpeakButton)
 
         cardsStack = NSStackView(views: [inputCard, outputCard])
         cardsStack.orientation = .vertical
@@ -686,12 +980,16 @@ final class TranslationPanelController: NSObject, NSWindowDelegate, NSTextViewDe
         statusLabel.translatesAutoresizingMaskIntoConstraints = false
         statusLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
+        phoneticButton = SubtleIconButton(symbol: "textformat.abc", pointSize: 12, toolTip: "查看/生成音标或注音", target: self, action: #selector(lookupPhoneticClicked))
+        speakOutputButton = SubtleIconButton(symbol: "speaker.wave.2", pointSize: 12, toolTip: "朗读译文（右键可调语速与英美音）", target: self, action: #selector(speakOutputClicked))
+        speakOutputButton.onRightClick = { [weak self] event in
+            self?.showSpeechOptionsMenu(event, anchor: self?.speakOutputButton)
+        }
         openButton = SubtleIconButton(symbol: "folder", pointSize: 12.5, toolTip: "打开 .txt / .md / .html 文件", target: self, action: #selector(openDocument))
         clearButton = SubtleIconButton(symbol: "trash", pointSize: 12, toolTip: "清空内容", target: self, action: #selector(clearAll))
-        saveButton = SubtleIconButton(symbol: "square.and.arrow.down", pointSize: 12.5, toolTip: "保存译文…", target: self, action: #selector(saveOutput))
         copyButton = SubtleIconButton(symbol: "doc.on.doc", pointSize: 12.5, toolTip: "复制译文", target: self, action: #selector(copyOutput))
 
-        let bottomIcons = NSStackView(views: [openButton, clearButton, saveButton, copyButton])
+        let bottomIcons = NSStackView(views: [phoneticButton, speakOutputButton, openButton, clearButton, copyButton])
         bottomIcons.orientation = .horizontal
         bottomIcons.alignment = .centerY
         bottomIcons.spacing = 4
@@ -740,22 +1038,61 @@ final class TranslationPanelController: NSObject, NSWindowDelegate, NSTextViewDe
             inputCard.widthAnchor.constraint(equalTo: cardsStack.widthAnchor),
             outputCard.widthAnchor.constraint(equalTo: cardsStack.widthAnchor),
 
-            inputScroll.topAnchor.constraint(equalTo: inputCard.topAnchor, constant: 2),
-            inputScroll.leadingAnchor.constraint(equalTo: inputCard.leadingAnchor),
-            inputScroll.trailingAnchor.constraint(equalTo: inputCard.trailingAnchor),
-            inputScroll.bottomAnchor.constraint(equalTo: inputInlineActions.topAnchor, constant: -2),
+            inputStack.topAnchor.constraint(equalTo: inputCard.topAnchor, constant: 2),
+            inputStack.leadingAnchor.constraint(equalTo: inputCard.leadingAnchor),
+            inputStack.trailingAnchor.constraint(equalTo: inputCard.trailingAnchor),
+            inputStack.bottomAnchor.constraint(equalTo: inputInlineActions.topAnchor, constant: -2),
+
+            inputScroll.widthAnchor.constraint(equalTo: inputStack.widthAnchor),
+            inputPhoneticBar.widthAnchor.constraint(equalTo: inputStack.widthAnchor),
+            inputPhoneticBar.heightAnchor.constraint(equalToConstant: 23),
+
+            inputPhoneticDivider.topAnchor.constraint(equalTo: inputPhoneticBar.topAnchor),
+            inputPhoneticDivider.leadingAnchor.constraint(equalTo: inputPhoneticBar.leadingAnchor, constant: 10),
+            inputPhoneticDivider.trailingAnchor.constraint(equalTo: inputPhoneticBar.trailingAnchor, constant: -10),
+            inputPhoneticDivider.heightAnchor.constraint(equalToConstant: 0.5),
+
+            inputPhoneticLabel.leadingAnchor.constraint(equalTo: inputPhoneticBar.leadingAnchor, constant: 10),
+            inputPhoneticLabel.centerYAnchor.constraint(equalTo: inputPhoneticBar.centerYAnchor, constant: 1),
+            inputPhoneticLabel.trailingAnchor.constraint(lessThanOrEqualTo: inputPhoneticUSButton.leadingAnchor, constant: -6),
+
+            inputPhoneticUSButton.trailingAnchor.constraint(equalTo: inputPhoneticUKButton.leadingAnchor, constant: -4),
+            inputPhoneticUSButton.centerYAnchor.constraint(equalTo: inputPhoneticBar.centerYAnchor, constant: 1),
+            inputPhoneticUKButton.trailingAnchor.constraint(equalTo: inputPhoneticBar.trailingAnchor, constant: -10),
+            inputPhoneticUKButton.centerYAnchor.constraint(equalTo: inputPhoneticBar.centerYAnchor, constant: 1),
 
             inputPlaceholder.topAnchor.constraint(equalTo: inputScroll.topAnchor, constant: 10),
             inputPlaceholder.leadingAnchor.constraint(equalTo: inputScroll.leadingAnchor, constant: 12),
             inputPlaceholder.trailingAnchor.constraint(lessThanOrEqualTo: inputScroll.trailingAnchor, constant: -12),
 
+            readInputButton.leadingAnchor.constraint(equalTo: inputCard.leadingAnchor, constant: 8),
+            readInputButton.centerYAnchor.constraint(equalTo: inputInlineActions.centerYAnchor),
+
             inputInlineActions.trailingAnchor.constraint(equalTo: inputCard.trailingAnchor, constant: -10),
             inputInlineActions.bottomAnchor.constraint(equalTo: inputCard.bottomAnchor, constant: -7),
 
-            outputScroll.topAnchor.constraint(equalTo: outputCard.topAnchor, constant: 2),
-            outputScroll.leadingAnchor.constraint(equalTo: outputCard.leadingAnchor),
-            outputScroll.trailingAnchor.constraint(equalTo: outputCard.trailingAnchor),
-            outputScroll.bottomAnchor.constraint(equalTo: outputCard.bottomAnchor, constant: -2),
+            outputStack.topAnchor.constraint(equalTo: outputCard.topAnchor, constant: 2),
+            outputStack.leadingAnchor.constraint(equalTo: outputCard.leadingAnchor),
+            outputStack.trailingAnchor.constraint(equalTo: outputCard.trailingAnchor),
+            outputStack.bottomAnchor.constraint(equalTo: outputCard.bottomAnchor, constant: -2),
+
+            outputScroll.widthAnchor.constraint(equalTo: outputStack.widthAnchor),
+            phoneticBar.widthAnchor.constraint(equalTo: outputStack.widthAnchor),
+            phoneticBar.heightAnchor.constraint(equalToConstant: 26),
+
+            phoneticDivider.topAnchor.constraint(equalTo: phoneticBar.topAnchor),
+            phoneticDivider.leadingAnchor.constraint(equalTo: phoneticBar.leadingAnchor, constant: 10),
+            phoneticDivider.trailingAnchor.constraint(equalTo: phoneticBar.trailingAnchor, constant: -10),
+            phoneticDivider.heightAnchor.constraint(equalToConstant: 0.5),
+
+            phoneticLabel.leadingAnchor.constraint(equalTo: phoneticBar.leadingAnchor, constant: 10),
+            phoneticLabel.centerYAnchor.constraint(equalTo: phoneticBar.centerYAnchor, constant: 1),
+            phoneticLabel.trailingAnchor.constraint(lessThanOrEqualTo: phoneticUSButton.leadingAnchor, constant: -6),
+
+            phoneticUSButton.trailingAnchor.constraint(equalTo: phoneticUKButton.leadingAnchor, constant: -4),
+            phoneticUSButton.centerYAnchor.constraint(equalTo: phoneticBar.centerYAnchor, constant: 1),
+            phoneticUKButton.trailingAnchor.constraint(equalTo: phoneticBar.trailingAnchor, constant: -10),
+            phoneticUKButton.centerYAnchor.constraint(equalTo: phoneticBar.centerYAnchor, constant: 1),
 
             outputPlaceholder.topAnchor.constraint(equalTo: outputScroll.topAnchor, constant: 10),
             outputPlaceholder.leadingAnchor.constraint(equalTo: outputScroll.leadingAnchor, constant: 12),
@@ -768,6 +1105,10 @@ final class TranslationPanelController: NSObject, NSWindowDelegate, NSTextViewDe
             bottomIcons.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -14),
             bottomIcons.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -7),
         ])
+
+        SpeechService.shared.onStateChange = { [weak self] in
+            self?.updateSpeechUI()
+        }
 
         self.window = window
 
@@ -809,18 +1150,19 @@ final class TranslationPanelController: NSObject, NSWindowDelegate, NSTextViewDe
         let controller = NSViewController()
         let view = NSView()
 
-        let srcCombo = makeCombo(items: TranslationLanguage.sourceTitles, value: TranslationLanguage.savedSourceTitle)
-        srcCombo.placeholderString = "源语言"
-        srcCombo.target = self
-        srcCombo.action = #selector(sourceComboChanged(_:))
+        let srcPopup = makeLanguagePopup(
+            items: TranslationLanguage.sourceTitles,
+            selected: TranslationLanguage.savedSourceTitle,
+            action: #selector(sourcePopupChanged(_:))
+        )
+        let tgtPopup = makeLanguagePopup(
+            items: TranslationLanguage.targetTitles,
+            selected: TranslationLanguage.savedTargetTitle,
+            action: #selector(targetPopupChanged(_:))
+        )
 
-        let tgtCombo = makeCombo(items: TranslationLanguage.targetTitles, value: TranslationLanguage.savedTarget.title)
-        tgtCombo.placeholderString = "目标语言"
-        tgtCombo.target = self
-        tgtCombo.action = #selector(targetComboChanged(_:))
-
-        self.sourceCombo = srcCombo
-        self.targetCombo = tgtCombo
+        self.sourcePopup = srcPopup
+        self.targetPopup = tgtPopup
 
         let swap = NSButton()
         swap.isBordered = false
@@ -834,13 +1176,14 @@ final class TranslationPanelController: NSObject, NSWindowDelegate, NSTextViewDe
         swap.widthAnchor.constraint(equalToConstant: 26).isActive = true
         swap.heightAnchor.constraint(equalToConstant: 24).isActive = true
 
-        let row = NSStackView(views: [srcCombo, swap, tgtCombo])
+        let row = NSStackView(views: [srcPopup, swap, tgtPopup])
         row.orientation = .horizontal
         row.alignment = .centerY
         row.spacing = 6
         row.translatesAutoresizingMaskIntoConstraints = false
 
         let presets: [(String, String, String)] = [
+            ("自动 ⇄ 自动", TranslationLanguage.autoTitle, TranslationLanguage.autoTargetTitle),
             ("自动 → 中", TranslationLanguage.autoTitle, "简体中文"),
             ("EN → 中", "英语（English）", "简体中文"),
             ("中 → EN", "简体中文", "英语（English）"),
@@ -863,8 +1206,8 @@ final class TranslationPanelController: NSObject, NSWindowDelegate, NSTextViewDe
         view.addSubview(row)
         view.addSubview(presetRow)
         NSLayoutConstraint.activate([
-            srcCombo.widthAnchor.constraint(equalToConstant: 148),
-            tgtCombo.widthAnchor.constraint(equalToConstant: 148),
+            srcPopup.widthAnchor.constraint(equalToConstant: 150),
+            tgtPopup.widthAnchor.constraint(equalToConstant: 158),
             row.topAnchor.constraint(equalTo: view.topAnchor, constant: 12),
             row.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 12),
             row.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -12),
@@ -881,18 +1224,18 @@ final class TranslationPanelController: NSObject, NSWindowDelegate, NSTextViewDe
     }
 
     func popoverDidClose(_ notification: Notification) {
-        if let src = sourceCombo?.stringValue.trimmingCharacters(in: .whitespacesAndNewlines) {
-            TranslationLanguage.savedSourceTitle = src.isEmpty ? TranslationLanguage.autoTitle : src
+        if let src = sourcePopup?.selectedItem?.title {
+            TranslationLanguage.savedSourceTitle = src
         }
-        if let tgt = targetCombo?.stringValue.trimmingCharacters(in: .whitespacesAndNewlines),
-           let resolved = TranslationLanguage.resolve(title: tgt) {
-            TranslationLanguage.savedTarget = resolved
+        if let tgt = targetPopup?.selectedItem?.title {
+            TranslationLanguage.savedTargetTitle = tgt
         }
         refreshLanguageUI()
     }
 
     @objc private func presetPairClicked(_ sender: NSButton) {
         let presets: [(String, String)] = [
+            (TranslationLanguage.autoTitle, TranslationLanguage.autoTargetTitle),
             (TranslationLanguage.autoTitle, "简体中文"),
             ("英语（English）", "简体中文"),
             ("简体中文", "英语（English）"),
@@ -901,60 +1244,68 @@ final class TranslationPanelController: NSObject, NSWindowDelegate, NSTextViewDe
         guard presets.indices.contains(sender.tag) else { return }
         let pair = presets[sender.tag]
         TranslationLanguage.savedSourceTitle = pair.0
-        if let target = TranslationLanguage.resolve(title: pair.1) {
-            TranslationLanguage.savedTarget = target
-        }
-        sourceCombo?.stringValue = pair.0
-        targetCombo?.stringValue = TranslationLanguage.savedTarget.title
+        TranslationLanguage.savedTargetTitle = pair.1
+        sourcePopup?.selectItem(withTitle: pair.0)
+        targetPopup?.selectItem(withTitle: pair.1)
         refreshLanguageUI()
         languagePopover?.close()
     }
 
-    @objc private func sourceComboChanged(_ sender: NSComboBox) {
-        let title = sender.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        TranslationLanguage.savedSourceTitle = title.isEmpty ? TranslationLanguage.autoTitle : title
+    @objc private func sourcePopupChanged(_ sender: NSPopUpButton) {
+        let title = sender.selectedItem?.title ?? TranslationLanguage.autoTitle
+        TranslationLanguage.savedSourceTitle = title
         refreshLanguageUI()
     }
 
-    @objc private func targetComboChanged(_ sender: NSComboBox) {
-        if let target = TranslationLanguage.resolve(title: sender.stringValue) {
-            TranslationLanguage.savedTarget = target
-        }
+    @objc private func targetPopupChanged(_ sender: NSPopUpButton) {
+        let title = sender.selectedItem?.title ?? TranslationLanguage.autoTargetTitle
+        TranslationLanguage.savedTargetTitle = title
         refreshLanguageUI()
     }
 
     @objc private func swapLanguages() {
-        let source = (sourceCombo?.stringValue ?? TranslationLanguage.savedSourceTitle).trimmingCharacters(in: .whitespacesAndNewlines)
-        let target = TranslationLanguage.resolve(title: targetCombo?.stringValue ?? TranslationLanguage.savedTarget.title) ?? TranslationLanguage.savedTarget
+        let source = sourcePopup?.selectedItem?.title ?? TranslationLanguage.savedSourceTitle
+        let targetTitle = targetPopup?.selectedItem?.title ?? TranslationLanguage.savedTargetTitle
         let nextSource: String
         let nextTargetTitle: String
-        if source.isEmpty || source == TranslationLanguage.autoTitle {
-            nextSource = target.title
-            let fallbackID = target.id == TranslationLanguage.defaultTargetID ? "en" : TranslationLanguage.defaultTargetID
-            nextTargetTitle = TranslationLanguage.all.first { $0.id == fallbackID }?.title ?? target.title
+        if targetTitle == TranslationLanguage.autoTargetTitle {
+            if source == TranslationLanguage.autoTitle {
+                nextSource = "简体中文"
+                nextTargetTitle = "英语（English）"
+            } else {
+                nextSource = TranslationLanguage.autoTitle
+                nextTargetTitle = source
+            }
+        } else if source.isEmpty || source == TranslationLanguage.autoTitle {
+            nextSource = targetTitle
+            let fallbackID = (TranslationLanguage.resolve(title: targetTitle)?.id == TranslationLanguage.defaultTargetID) ? "en" : TranslationLanguage.defaultTargetID
+            nextTargetTitle = TranslationLanguage.all.first { $0.id == fallbackID }?.title ?? targetTitle
         } else {
-            nextSource = target.title
+            nextSource = targetTitle
             nextTargetTitle = source
         }
         TranslationLanguage.savedSourceTitle = nextSource
-        if let resolved = TranslationLanguage.resolve(title: nextTargetTitle) {
-            TranslationLanguage.savedTarget = resolved
-        }
-        sourceCombo?.stringValue = nextSource
-        targetCombo?.stringValue = TranslationLanguage.savedTarget.title
+        TranslationLanguage.savedTargetTitle = nextTargetTitle
+        sourcePopup?.selectItem(withTitle: nextSource)
+        targetPopup?.selectItem(withTitle: nextTargetTitle)
         refreshLanguageUI()
     }
 
     private func refreshLanguageUI() {
         let sourceTitle = TranslationLanguage.savedSourceTitle
-        let targetTitle = TranslationLanguage.savedTarget.title
-        langButton?.displayTitle = "\(Self.shortLanguageCode(sourceTitle)) → \(Self.shortLanguageCode(targetTitle))"
+        let targetTitle = TranslationLanguage.savedTargetTitle
+        if sourceTitle == TranslationLanguage.autoTitle && targetTitle == TranslationLanguage.autoTargetTitle {
+            langButton?.displayTitle = "自动 ⇄ 自动"
+        } else {
+            langButton?.displayTitle = "\(Self.shortLanguageCode(sourceTitle)) → \(Self.shortLanguageCode(targetTitle))"
+        }
         updatePlaceholders()
     }
 
     private static func shortLanguageCode(_ title: String) -> String {
         switch title {
         case TranslationLanguage.autoTitle: return "自动"
+        case TranslationLanguage.autoTargetTitle: return "自动"
         case "简体中文": return "中"
         case "繁體中文": return "繁"
         case "英语（English）": return "EN"
@@ -975,6 +1326,7 @@ final class TranslationPanelController: NSObject, NSWindowDelegate, NSTextViewDe
 
     private static func displayLanguageName(_ title: String) -> String {
         if title == TranslationLanguage.autoTitle { return "自动检测" }
+        if title == TranslationLanguage.autoTargetTitle { return "自动（中英互译）" }
         if let paren = title.firstIndex(of: "（") {
             return String(title[..<paren])
         }
@@ -1179,11 +1531,12 @@ final class TranslationPanelController: NSObject, NSWindowDelegate, NSTextViewDe
     private func handleAfterPaste() {
         updatePlaceholders()
         updateActionStates()
-        if autoTranslateOnPaste, !running {
-            let trimmed = inputView.string.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty {
-                startTranslation()
-            }
+        let trimmed = inputView.string.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if autoTranslateOnPaste {
+            startTranslation()
+        } else {
+            showStatus("已粘贴 · 按 ↩ 或 ⌘↩ 翻译", error: false)
         }
     }
 
@@ -1205,13 +1558,15 @@ final class TranslationPanelController: NSObject, NSWindowDelegate, NSTextViewDe
             self.updatePlaceholders()
             self.updateActionStates()
             self.showStatus("已识别截图文字 · \(trimmed.count) 字", error: false)
-            if self.autoTranslateOnPaste, !self.running {
+            if self.autoTranslateOnPaste {
                 self.startTranslation()
+            } else {
+                self.showStatus("已识别截图文字 · \(trimmed.count) 字 · 按 ↩ 翻译", error: false)
             }
         }
     }
 
-    @objc private func translateClicked() {
+    @objc private func toggleTranslationShortcut() {
         if running {
             cancelTranslation()
         } else {
@@ -1231,8 +1586,9 @@ final class TranslationPanelController: NSObject, NSWindowDelegate, NSTextViewDe
             return
         }
 
-        let target = TranslationLanguage.savedTarget
+        let target = TranslationLanguage.effectiveTarget(for: text)
         let source = TranslationLanguage.savedSource
+        lastResolvedTarget = target
         let option = currentFormatOption()
         let resolvedFormat: TranslationFormat = option == .auto ? TranslationFormat.detect(text) : option
         lastOutputFormat = resolvedFormat
@@ -1250,8 +1606,9 @@ final class TranslationPanelController: NSObject, NSWindowDelegate, NSTextViewDe
         let generation = translationGeneration
         running = true
         outputView.string = ""
+        clearPhonetic()
         updateRunningUI()
-        showStatus("正在翻译…", error: false)
+        showStatus("正在翻译…（按 ⌘↩ 取消）", error: false)
 
         translationTask = Task { @MainActor [weak self] in
             do {
@@ -1282,6 +1639,7 @@ final class TranslationPanelController: NSObject, NSWindowDelegate, NSTextViewDe
                 self.updateRunningUI()
                 self.showStatus("翻译完成 · \(Self.formatTitle(resolvedFormat)) · \(result.count) 字", error: false)
                 HUD.shared.show("翻译完成")
+                self.refreshAutomaticPhonetic(sourceText: text, translatedText: result, sourceLang: source, targetLang: target)
             } catch {
                 guard let self, generation == self.translationGeneration, !Task.isCancelled else { return }
                 self.translationTask = nil
@@ -1307,12 +1665,20 @@ final class TranslationPanelController: NSObject, NSWindowDelegate, NSTextViewDe
         guard outputView != nil else { return }
         if lastTranslatedText.isEmpty {
             outputView.string = ""
+            hideSelectionSpeakButton()
             updatePlaceholders()
             updateActionStates()
             return
         }
         if viewMode == .bilingual, !lastInputText.isEmpty {
-            outputView.textStorage?.setAttributedString(makeBilingualAttributedString(source: lastInputText, translated: lastTranslatedText))
+            outputView.textStorage?.setAttributedString(
+                makeBilingualAttributedString(
+                    source: lastInputText,
+                    translated: lastTranslatedText,
+                    sourcePhonetic: autoShowPhonetics ? currentSourcePhonetic : nil,
+                    targetPhonetic: autoShowPhonetics ? currentTargetPhonetic : nil
+                )
+            )
         } else {
             let paragraph = NSMutableParagraphStyle()
             paragraph.lineSpacing = 3.5
@@ -1324,11 +1690,17 @@ final class TranslationPanelController: NSObject, NSWindowDelegate, NSTextViewDe
             ]
             outputView.textStorage?.setAttributedString(NSAttributedString(string: lastTranslatedText, attributes: attrs))
         }
+        hideSelectionSpeakButton()
         updatePlaceholders()
         updateActionStates()
     }
 
-    private func makeBilingualAttributedString(source: String, translated: String) -> NSAttributedString {
+    private func makeBilingualAttributedString(
+        source: String,
+        translated: String,
+        sourcePhonetic: PhoneticInfo?,
+        targetPhonetic: PhoneticInfo?
+    ) -> NSAttributedString {
         let splitParagraphs: (String) -> [String] = { text in
             let blocks = text
                 .replacingOccurrences(of: "\r\n", with: "\n")
@@ -1350,31 +1722,68 @@ final class TranslationPanelController: NSObject, NSWindowDelegate, NSTextViewDe
 
         let srcPara = NSMutableParagraphStyle()
         srcPara.lineSpacing = 3
-        srcPara.paragraphSpacing = 3
+        srcPara.paragraphSpacing = 2
+        let phoneticPara = NSMutableParagraphStyle()
+        phoneticPara.lineSpacing = 2.5
+        phoneticPara.paragraphSpacing = 6
         let tgtPara = NSMutableParagraphStyle()
         tgtPara.lineSpacing = 3.5
-        tgtPara.paragraphSpacing = 10
+        tgtPara.paragraphSpacing = 2
 
         let srcAttrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: 12),
+            .font: NSFont.systemFont(ofSize: 12.5, weight: .medium),
             .foregroundColor: NSColor.secondaryLabelColor,
             .paragraphStyle: srcPara,
         ]
+        let phoneticAttrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 11.5),
+            .foregroundColor: NSColor.tertiaryLabelColor,
+            .paragraphStyle: phoneticPara,
+        ]
         let tgtAttrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: 13),
+            .font: NSFont.systemFont(ofSize: 13.5),
             .foregroundColor: NSColor.labelColor,
             .paragraphStyle: tgtPara,
         ]
 
-        if srcParts.count == tgtParts.count {
+        let srcPh = sourcePhonetic?.displaySummary.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let tgtPh = targetPhonetic?.displaySummary.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+
+        if srcParts.count == 1 && tgtParts.count == 1 {
+            result.append(NSAttributedString(string: srcParts[0] + "\n", attributes: srcAttrs))
+            if !srcPh.isEmpty {
+                result.append(NSAttributedString(string: "\(srcPh)\n", attributes: phoneticAttrs))
+            } else {
+                result.append(NSAttributedString(string: "\n", attributes: phoneticAttrs))
+            }
+            result.append(NSAttributedString(string: tgtParts[0], attributes: tgtAttrs))
+            if !tgtPh.isEmpty {
+                result.append(NSAttributedString(string: "\n\(tgtPh)", attributes: phoneticAttrs))
+            }
+        } else if srcParts.count == tgtParts.count {
             for index in srcParts.indices {
                 result.append(NSAttributedString(string: srcParts[index] + "\n", attributes: srcAttrs))
-                let suffix = index == srcParts.count - 1 ? "" : "\n"
+                let suffix = index == srcParts.count - 1 ? "" : "\n\n"
                 result.append(NSAttributedString(string: tgtParts[index] + suffix, attributes: tgtAttrs))
             }
+            if !srcPh.isEmpty || !tgtPh.isEmpty {
+                result.append(NSAttributedString(string: "\n", attributes: phoneticAttrs))
+                if !srcPh.isEmpty {
+                    result.append(NSAttributedString(string: "\n原文注音：\(srcPh)", attributes: phoneticAttrs))
+                }
+                if !tgtPh.isEmpty {
+                    result.append(NSAttributedString(string: "\n译文注音：\(tgtPh)", attributes: phoneticAttrs))
+                }
+            }
         } else {
-            result.append(NSAttributedString(string: source.trimmingCharacters(in: .whitespacesAndNewlines) + "\n\n", attributes: srcAttrs))
-            result.append(NSAttributedString(string: translated.trimmingCharacters(in: .whitespacesAndNewlines), attributes: tgtAttrs))
+            result.append(NSAttributedString(string: source.trimmingCharacters(in: .whitespacesAndNewlines) + "\n", attributes: srcAttrs))
+            if !srcPh.isEmpty {
+                result.append(NSAttributedString(string: "\(srcPh)\n", attributes: phoneticAttrs))
+            }
+            result.append(NSAttributedString(string: "\n" + translated.trimmingCharacters(in: .whitespacesAndNewlines), attributes: tgtAttrs))
+            if !tgtPh.isEmpty {
+                result.append(NSAttributedString(string: "\n\(tgtPh)", attributes: phoneticAttrs))
+            }
         }
         return result
     }
@@ -1384,14 +1793,307 @@ final class TranslationPanelController: NSObject, NSWindowDelegate, NSTextViewDe
     @objc private func clearAll() {
         if running { cancelTranslation() }
         ocrTask?.cancel()
+        phoneticTask?.cancel()
+        SpeechService.shared.stop()
         inputView.string = ""
         outputView.string = ""
         lastInputText = ""
         lastTranslatedText = ""
+        clearPhonetic()
         showStatus("", error: false)
         updatePlaceholders()
         updateActionStates()
         window?.makeFirstResponder(inputView)
+    }
+
+    // MARK: - Speech & Phonetics
+
+    private func refreshAutomaticPhonetic(sourceText: String, translatedText: String, sourceLang: TranslationLanguage?, targetLang: TranslationLanguage) {
+        phoneticTask?.cancel()
+        phoneticGeneration += 1
+        let gen = phoneticGeneration
+        phoneticTask = Task { @MainActor [weak self] in
+            let pair = await PhoneticService.lookupPair(
+                sourceText: sourceText,
+                translatedText: translatedText,
+                sourceHint: sourceLang,
+                targetHint: targetLang
+            )
+            guard let self, !Task.isCancelled, gen == self.phoneticGeneration else { return }
+            self.applyPhoneticPair(pair)
+        }
+    }
+
+    @objc private func lookupPhoneticClicked() {
+        if currentSourcePhonetic != nil || currentTargetPhonetic != nil {
+            autoShowPhonetics.toggle()
+            applyPhoneticVisibility()
+            if viewMode == .bilingual {
+                renderOutputForCurrentMode()
+            }
+            return
+        }
+        let src = inputView.string.trimmingCharacters(in: .whitespacesAndNewlines)
+        let tgt = (lastTranslatedText.isEmpty ? outputView.string : lastTranslatedText).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !src.isEmpty || !tgt.isEmpty else {
+            showStatus("先输入或翻译内容后再查看音标", error: true)
+            return
+        }
+        guard !phoneticLoading else { return }
+        phoneticLoading = true
+        autoShowPhonetics = true
+        phoneticTask?.cancel()
+        phoneticGeneration += 1
+        let gen = phoneticGeneration
+        showStatus("正在生成双边音标与注音…", error: false)
+        phoneticTask = Task { @MainActor [weak self] in
+            defer { self?.phoneticLoading = false }
+            let pair = await PhoneticService.lookupPair(
+                sourceText: src,
+                translatedText: tgt,
+                sourceHint: TranslationLanguage.savedSource,
+                targetHint: self?.lastResolvedTarget ?? TranslationLanguage.effectiveTarget(for: src)
+            )
+            var resolvedSrc = pair.source
+            var resolvedTgt = pair.target
+            if resolvedSrc == nil && !src.isEmpty {
+                resolvedSrc = try? await PhoneticService.lookupExplicit(text: src, languageHint: TranslationLanguage.savedSource)
+            }
+            if resolvedTgt == nil && !tgt.isEmpty {
+                resolvedTgt = try? await PhoneticService.lookupExplicit(text: tgt, languageHint: self?.lastResolvedTarget ?? TranslationLanguage.savedTarget)
+            }
+            guard let self, !Task.isCancelled, gen == self.phoneticGeneration else { return }
+            if resolvedSrc != nil || resolvedTgt != nil {
+                self.applyPhoneticPair(BilingualPhonetics(source: resolvedSrc, target: resolvedTgt))
+                self.showStatus("已生成音标与注音", error: false)
+            } else {
+                self.showStatus("暂未查到该内容的音标或注音", error: false)
+            }
+        }
+    }
+
+    private func applyPhoneticPair(_ pair: BilingualPhonetics) {
+        currentSourcePhonetic = pair.source
+        currentTargetPhonetic = pair.target
+        applyPhoneticVisibility()
+        if viewMode == .bilingual && !lastTranslatedText.isEmpty {
+            renderOutputForCurrentMode()
+        }
+    }
+
+    private func applyPhoneticVisibility() {
+        if autoShowPhonetics, let src = currentSourcePhonetic, !src.displaySummary.isEmpty {
+            inputPhoneticLabel.stringValue = "\(src.sourceLabel)：\(src.displaySummary)"
+            let isEn = PhoneticService.detectKind(text: src.text, hint: TranslationLanguage.savedSource) == "en" || src.usPhonetic != nil || src.ukPhonetic != nil
+            inputPhoneticUSButton.isHidden = !isEn
+            inputPhoneticUKButton.isHidden = !isEn
+            inputPhoneticBar.isHidden = false
+        } else {
+            inputPhoneticBar.isHidden = true
+            inputPhoneticLabel.stringValue = ""
+            inputPhoneticUSButton.isHidden = true
+            inputPhoneticUKButton.isHidden = true
+        }
+
+        if autoShowPhonetics, let tgt = currentTargetPhonetic, !tgt.displaySummary.isEmpty {
+            phoneticLabel.stringValue = "\(tgt.sourceLabel)：\(tgt.displaySummary)"
+            let isEn = PhoneticService.detectKind(text: tgt.text, hint: lastResolvedTarget) == "en" || tgt.usPhonetic != nil || tgt.ukPhonetic != nil
+            phoneticUSButton.isHidden = !isEn
+            phoneticUKButton.isHidden = !isEn
+            phoneticBar.isHidden = false
+        } else {
+            phoneticBar.isHidden = true
+            phoneticLabel.stringValue = ""
+            phoneticUSButton.isHidden = true
+            phoneticUKButton.isHidden = true
+        }
+        updateSpeechUI()
+    }
+
+    private func clearPhonetic() {
+        phoneticTask?.cancel()
+        phoneticGeneration += 1
+        selectionLookupTask?.cancel()
+        selectionLookupGen += 1
+        currentSourcePhonetic = nil
+        currentTargetPhonetic = nil
+        selectedOutputSnippet = ""
+        hideSelectionSpeakButton()
+        applyPhoneticVisibility()
+    }
+
+    @objc private func copySourcePhoneticClicked() {
+        guard let text = currentSourcePhonetic?.displaySummary, !text.isEmpty else { return }
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(text, forType: .string)
+        showStatus("已复制原文音标", error: false)
+        HUD.shared.show("已复制原文音标")
+    }
+
+    @objc private func copyPhoneticClicked() {
+        guard let text = currentTargetPhonetic?.displaySummary, !text.isEmpty else { return }
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(text, forType: .string)
+        showStatus("已复制译文音标", error: false)
+        HUD.shared.show("已复制译文音标")
+    }
+
+    @objc private func speakInputClicked() {
+        let selRange = inputView.selectedRange()
+        let fullText = inputView.string.trimmingCharacters(in: .whitespacesAndNewlines)
+        let selectedText: String? = {
+            guard selRange.length > 0 else { return nil }
+            let s = (inputView.string as NSString).substring(with: selRange).trimmingCharacters(in: .whitespacesAndNewlines)
+            return s.isEmpty ? nil : s
+        }()
+        let text = selectedText ?? fullText
+        guard !text.isEmpty else {
+            showStatus("先输入或粘贴要朗读的内容", error: true)
+            return
+        }
+        let info = (currentSourcePhonetic?.text.caseInsensitiveCompare(text) == .orderedSame) ? currentSourcePhonetic : nil
+        let audio = SpeechService.englishAccent == .uk ? info?.ukAudioURL : info?.usAudioURL
+        let lang = selectedText == nil ? TranslationLanguage.savedSource : nil
+        SpeechService.shared.toggle(text: text, language: lang, role: .panelSource, preferredAudioURL: audio)
+    }
+
+    @objc private func speakOutputClicked() {
+        if !selectedOutputSnippet.isEmpty {
+            speakSelectionText(selectedOutputSnippet)
+            return
+        }
+        let text = (lastTranslatedText.isEmpty ? outputView.string : lastTranslatedText).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else {
+            showStatus("还没有可朗读的译文", error: true)
+            return
+        }
+        let info = (currentTargetPhonetic?.text.caseInsensitiveCompare(text) == .orderedSame) ? currentTargetPhonetic : nil
+        let audio = SpeechService.englishAccent == .uk ? info?.ukAudioURL : info?.usAudioURL
+        SpeechService.shared.toggle(text: text, language: lastResolvedTarget, role: .panelTarget, preferredAudioURL: audio)
+    }
+
+    private func speakSelectionText(_ word: String) {
+        let trimmed = word.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let cached = PhoneticService.cachedYoudao(for: trimmed)
+        let audio = SpeechService.englishAccent == .uk ? cached?.ukAudioURL : cached?.usAudioURL
+        SpeechService.shared.toggle(text: trimmed, language: nil, role: .panelSelection, preferredAudioURL: audio)
+    }
+
+    private func lookupSelectionPhoneticExplicit(_ word: String) {
+        let trimmed = word.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        showStatus("正在查询「\(trimmed)」音标…", error: false)
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            if let info = try? await PhoneticService.lookupExplicit(text: trimmed, languageHint: nil) {
+                self.showStatus("「\(trimmed)」\(info.sourceLabel)：\(info.displaySummary)", error: false)
+            } else {
+                self.showStatus("暂未查到「\(trimmed)」的音标", error: false)
+            }
+        }
+    }
+
+    @objc private func speakSourcePhoneticUSClicked() {
+        guard let info = currentSourcePhonetic else { return }
+        SpeechService.shared.toggle(
+            text: info.text,
+            language: TranslationLanguage.resolve(title: "en"),
+            role: .panelSourcePhoneticUS,
+            preferredAudioURL: info.usAudioURL,
+            accentOverride: .us
+        )
+    }
+
+    @objc private func speakSourcePhoneticUKClicked() {
+        guard let info = currentSourcePhonetic else { return }
+        SpeechService.shared.toggle(
+            text: info.text,
+            language: TranslationLanguage.resolve(title: "en"),
+            role: .panelSourcePhoneticUK,
+            preferredAudioURL: info.ukAudioURL,
+            accentOverride: .uk
+        )
+    }
+
+    @objc private func speakPhoneticUSClicked() {
+        guard let info = currentTargetPhonetic else { return }
+        SpeechService.shared.toggle(
+            text: info.text,
+            language: TranslationLanguage.resolve(title: "en"),
+            role: .panelPhoneticUS,
+            preferredAudioURL: info.usAudioURL,
+            accentOverride: .us
+        )
+    }
+
+    @objc private func speakPhoneticUKClicked() {
+        guard let info = currentTargetPhonetic else { return }
+        SpeechService.shared.toggle(
+            text: info.text,
+            language: TranslationLanguage.resolve(title: "en"),
+            role: .panelPhoneticUK,
+            preferredAudioURL: info.ukAudioURL,
+            accentOverride: .uk
+        )
+    }
+
+    private func showSpeechOptionsMenu(_ event: NSEvent, anchor: NSView?) {
+        let menu = NSMenu()
+        let accentHeader = NSMenuItem(title: "英文发音偏好", action: nil, keyEquivalent: "")
+        accentHeader.isEnabled = false
+        menu.addItem(accentHeader)
+        for accent in EnglishAccent.allCases {
+            let item = NSMenuItem(title: accent.title, action: #selector(speechAccentChosen(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = accent.rawValue
+            item.state = SpeechService.englishAccent == accent ? .on : .off
+            menu.addItem(item)
+        }
+        menu.addItem(.separator())
+        let rateHeader = NSMenuItem(title: "朗读语速", action: nil, keyEquivalent: "")
+        rateHeader.isEnabled = false
+        menu.addItem(rateHeader)
+        let rates: [(String, Float)] = [("0.8× 慢速", 0.8), ("1.0× 正常", 1.0), ("1.2× 较快", 1.2)]
+        for (title, val) in rates {
+            let item = NSMenuItem(title: title, action: #selector(speechRateChosen(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = val
+            item.state = abs(SpeechService.savedRate - val) < 0.05 ? .on : .off
+            menu.addItem(item)
+        }
+        NSMenu.popUpContextMenu(menu, with: event, for: anchor ?? window!.contentView!)
+    }
+
+    @objc private func speechAccentChosen(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String, let accent = EnglishAccent(rawValue: raw) else { return }
+        SpeechService.englishAccent = accent
+        showStatus("英文发音已设为：\(accent.title)", error: false)
+    }
+
+    @objc private func speechRateChosen(_ sender: NSMenuItem) {
+        guard let rate = sender.representedObject as? Float else { return }
+        SpeechService.savedRate = rate
+        showStatus("朗读语速已设为 \(String(format: "%.1f×", rate))", error: false)
+    }
+
+    private func updateSpeechUI() {
+        let role = SpeechService.shared.activeRole
+        let speakingInput = role == .panelSource
+        let speakingOutput = role == .panelTarget
+        let speakingSelection = role == .panelSelection
+        readInputButton?.setSymbol(speakingInput ? "stop.circle.fill" : "speaker.wave.2", pointSize: 12.5)
+        readInputButton?.contentTintColor = speakingInput ? .controlAccentColor : .secondaryLabelColor
+        readInputButton?.toolTip = speakingInput ? "停止朗读" : "朗读原文（右键可调语速与英美音）"
+        speakOutputButton?.setSymbol(speakingOutput ? "stop.circle.fill" : "speaker.wave.2", pointSize: 12.5)
+        speakOutputButton?.contentTintColor = speakingOutput ? .controlAccentColor : .secondaryLabelColor
+        speakOutputButton?.toolTip = speakingOutput ? "停止朗读" : "朗读译文（右键可调语速与英美音）"
+        selectionSpeakButton?.updateIcon(speaking: speakingSelection)
+        let hasAnyPhonetic = (currentSourcePhonetic != nil || currentTargetPhonetic != nil) && autoShowPhonetics
+        phoneticButton?.contentTintColor = hasAnyPhonetic ? .controlAccentColor : .secondaryLabelColor
+        phoneticButton?.toolTip = hasAnyPhonetic ? "显示/隐藏自动音标与注音" : "生成双边音标与注音"
     }
 
     @objc private func copyOutput() {
@@ -1429,6 +2131,11 @@ final class TranslationPanelController: NSObject, NSWindowDelegate, NSTextViewDe
             outputView.string = ""
             lastInputText = text
             lastTranslatedText = ""
+            clearPhonetic()
+            if inputCollapsed {
+                inputCollapsed = false
+                applyViewModeLayout()
+            }
             let ext = url.pathExtension.lowercased()
             let selected: TranslationFormat
             if ext == "md" || ext == "markdown" {
@@ -1449,29 +2156,6 @@ final class TranslationPanelController: NSObject, NSWindowDelegate, NSTextViewDe
         }
     }
 
-    @objc private func saveOutput() {
-        let text = lastTranslatedText.isEmpty ? outputView.string : lastTranslatedText
-        guard !text.isEmpty else { return }
-        let panel = NSSavePanel()
-        let ext = lastOutputFormat.fileExtension
-        if lastOutputFormat == .html {
-            panel.allowedContentTypes = [.html]
-        } else if lastOutputFormat == .markdown, let type = UTType(filenameExtension: "md") {
-            panel.allowedContentTypes = [type]
-        } else {
-            panel.allowedContentTypes = [.plainText]
-        }
-        panel.nameFieldStringValue = "译文.\(ext)"
-        panel.title = "保存译文"
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-        do {
-            try text.write(to: url, atomically: true, encoding: .utf8)
-            showStatus("已保存到 \(url.lastPathComponent)", error: false)
-        } catch {
-            showStatus("保存失败：\(error.localizedDescription)", error: true)
-        }
-    }
-
     // MARK: - Helpers
 
     private func activeScreenVisibleFrame() -> NSRect {
@@ -1488,18 +2172,20 @@ final class TranslationPanelController: NSObject, NSWindowDelegate, NSTextViewDe
         window.setFrameOrigin(NSPoint(x: x.rounded(), y: y.rounded()))
     }
 
-    private func makeCombo(items: [String], value: String) -> NSComboBox {
-        let combo = NSComboBox(frame: .zero)
-        combo.isEditable = true
-        combo.completes = true
-        combo.numberOfVisibleItems = 14
-        combo.addItems(withObjectValues: items)
-        combo.stringValue = value
-        combo.font = NSFont.systemFont(ofSize: 12.5)
-        combo.controlSize = .regular
-        combo.bezelStyle = .roundedBezel
-        combo.translatesAutoresizingMaskIntoConstraints = false
-        return combo
+    private func makeLanguagePopup(items: [String], selected: String, action: Selector) -> NSPopUpButton {
+        let popup = NSPopUpButton(frame: .zero, pullsDown: false)
+        popup.addItems(withTitles: items)
+        if items.contains(selected) {
+            popup.selectItem(withTitle: selected)
+        } else {
+            popup.selectItem(at: 0)
+        }
+        popup.font = NSFont.systemFont(ofSize: 12.5)
+        popup.controlSize = .regular
+        popup.target = self
+        popup.action = action
+        popup.translatesAutoresizingMaskIntoConstraints = false
+        return popup
     }
 
     private func stylePlaceholder(_ label: NSTextField) {
@@ -1521,7 +2207,7 @@ final class TranslationPanelController: NSObject, NSWindowDelegate, NSTextViewDe
     }
 
     private func makeOutputTextView() -> NSScrollView {
-        let textView = NSTextView(frame: NSRect(x: 0, y: 0, width: 420, height: 110))
+        let textView = TranslationOutputTextView(frame: NSRect(x: 0, y: 0, width: 420, height: 110))
         configureTextView(textView, editable: false)
         return wrapInScroll(textView)
     }
@@ -1600,7 +2286,7 @@ final class TranslationPanelController: NSObject, NSWindowDelegate, NSTextViewDe
     private func updatePlaceholders() {
         inputPlaceholder?.isHidden = !inputView.string.isEmpty
         let src = Self.displayLanguageName(TranslationLanguage.savedSourceTitle)
-        let tgt = Self.displayLanguageName(TranslationLanguage.savedTarget.title)
+        let tgt = Self.displayLanguageName(TranslationLanguage.savedTargetTitle)
         outputPlaceholder?.stringValue = running
             ? "正在翻译，请稍候…"
             : "译文将逐块流式显示 · \(src) → \(tgt)"
@@ -1610,9 +2296,12 @@ final class TranslationPanelController: NSObject, NSWindowDelegate, NSTextViewDe
     private func updateActionStates() {
         let hasInput = !inputView.string.isEmpty
         let hasOutput = !outputView.string.isEmpty || !lastTranslatedText.isEmpty
+        readInputButton?.isEnabled = hasInput
+        speakOutputButton?.isEnabled = !running && hasOutput
+        phoneticButton?.isEnabled = !running && (hasInput || hasOutput)
         copyButton?.isEnabled = !running && hasOutput
-        saveButton?.isEnabled = !running && hasOutput
         clearButton?.isEnabled = !running && (hasInput || hasOutput)
+        updateSpeechUI()
     }
 
     private func updateRunningUI() {
@@ -1620,13 +2309,12 @@ final class TranslationPanelController: NSObject, NSWindowDelegate, NSTextViewDe
         formatPopup?.isEnabled = !running
         openButton?.isEnabled = !running
         modelPopup?.isEnabled = !running
-        translateButton?.title = running ? "取消 ⌘↩" : "翻译 ⌘↩"
-        translateButton?.isCancelling = running
-        translateButton?.toolTip = running ? "取消翻译（⌘↩）" : "翻译（⌘↩）"
         if running {
             progressIndicator?.startAnimation(nil)
+            submitHintLabel?.stringValue = "⌘↩ 取消"
         } else {
             progressIndicator?.stopAnimation(nil)
+            submitHintLabel?.stringValue = "↩ 翻译 · ⇧↩ 换行"
         }
         updatePlaceholders()
         updateActionStates()
@@ -1652,5 +2340,88 @@ final class TranslationPanelController: NSObject, NSWindowDelegate, NSTextViewDe
         guard let textView = notification.object as? NSTextView, textView === inputView else { return }
         updatePlaceholders()
         updateActionStates()
+    }
+
+    func textViewDidChangeSelection(_ notification: Notification) {
+        guard let textView = notification.object as? NSTextView, textView === outputView else { return }
+        let range = outputView.selectedRange()
+        guard range.length > 0 && range.length <= 80 else {
+            selectedOutputSnippet = ""
+            selectedOutputRange = NSRange(location: 0, length: 0)
+            selectionLookupTask?.cancel()
+            hideSelectionSpeakButton()
+            return
+        }
+        let selected = (outputView.string as NSString)
+            .substring(with: range)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !selected.isEmpty && !selected.contains("\n") else {
+            selectedOutputSnippet = ""
+            selectedOutputRange = NSRange(location: 0, length: 0)
+            hideSelectionSpeakButton()
+            return
+        }
+        selectedOutputSnippet = selected
+        selectedOutputRange = range
+        let clipped = selected.count > 14 ? "\(selected.prefix(12))…" : selected
+        selectionSpeakButton.title = "读「\(clipped)」"
+        selectionSpeakButton.updateIcon(speaking: SpeechService.shared.activeRole == .panelSelection)
+        repositionSelectionSpeakButton()
+
+        if selected.count <= 36 {
+            selectionLookupTask?.cancel()
+            selectionLookupGen += 1
+            let gen = selectionLookupGen
+            selectionLookupTask = Task { @MainActor [weak self] in
+                if let info = await PhoneticService.lookupAutomatic(text: selected, languageHint: nil) {
+                    guard let self, !Task.isCancelled, gen == self.selectionLookupGen, self.selectedOutputSnippet == selected else { return }
+                    self.showStatus("「\(selected)」\(info.sourceLabel)：\(info.displaySummary)", error: false)
+                }
+            }
+        }
+    }
+
+    private func hideSelectionSpeakButton() {
+        selectionSpeakButton?.isHidden = true
+    }
+
+    private func repositionSelectionSpeakButton() {
+        guard let selectionSpeakButton,
+              let outputCard,
+              let outputView,
+              let window,
+              !selectedOutputSnippet.isEmpty,
+              selectedOutputRange.length > 0,
+              selectedOutputRange.location + selectedOutputRange.length <= (outputView.string as NSString).length,
+              !outputCard.isHidden else {
+            selectionSpeakButton?.isHidden = true
+            return
+        }
+        let screenRect = outputView.firstRect(forCharacterRange: selectedOutputRange, actualRange: nil)
+        guard screenRect != .zero else {
+            selectionSpeakButton.isHidden = true
+            return
+        }
+        let winRect = window.convertFromScreen(screenRect)
+        let cardRect = outputCard.convert(winRect, from: nil)
+        let scrollRect = outputCard.convert(outputScrollView.frame, from: outputStackView)
+        guard cardRect.maxY >= scrollRect.minY - 6 && cardRect.minY <= scrollRect.maxY + 6 else {
+            selectionSpeakButton.isHidden = true
+            return
+        }
+        let pillSize = selectionSpeakButton.intrinsicContentSize
+        let margin: CGFloat = 8
+        let x = min(max(margin, cardRect.midX - pillSize.width / 2), max(margin, outputCard.bounds.width - pillSize.width - margin))
+        let phoneticTopInCard = phoneticBar.isHidden ? 6 : outputCard.convert(phoneticBar.frame, from: outputStackView).maxY + 4
+        let minY = phoneticTopInCard
+        let maxY = outputCard.bounds.height - pillSize.height - 6
+        // 优先放在选中文字正上方（macOS 坐标 y 向上增大），空间不够则放到正下方
+        var y = cardRect.maxY + 4
+        if y > maxY {
+            y = cardRect.minY - pillSize.height - 4
+        }
+        y = min(max(minY, y), max(minY, maxY))
+        selectionSpeakButton.frame = NSRect(origin: NSPoint(x: x.rounded(), y: y.rounded()), size: pillSize)
+        selectionSpeakButton.isHidden = false
     }
 }

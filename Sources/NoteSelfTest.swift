@@ -111,6 +111,49 @@ enum NoteSelfTest {
 
         failures += editingChecks()
         failures += historyOrderChecks()
+        failures += visualRegionChecks()
+        return failures
+    }
+
+    private static func visualRegionChecks() -> [String] {
+        var failures: [String] = []
+        let size = NSSize(width: 900, height: 600)
+        let img = NSImage(size: size, flipped: true) { rect in
+            NSColor(white: 0.97, alpha: 1).setFill()
+            rect.fill()
+            // 顶部栏分隔线
+            NSColor(white: 0.80, alpha: 1).setFill()
+            NSRect(x: 0, y: 48, width: 900, height: 2).fill()
+            // 三栏竖向分隔线
+            NSRect(x: 260, y: 50, width: 2, height: 550).fill()
+            NSRect(x: 560, y: 50, width: 2, height: 550).fill()
+            // 左栏底部的圆角卡片框
+            NSColor.white.setFill()
+            let card1 = NSBezierPath(roundedRect: NSRect(x: 20, y: 460, width: 220, height: 100), xRadius: 10, yRadius: 10)
+            card1.fill()
+            NSColor(white: 0.72, alpha: 1).setStroke()
+            card1.lineWidth = 2
+            card1.stroke()
+            // 中栏卡片框
+            let card2 = NSBezierPath(roundedRect: NSRect(x: 280, y: 90, width: 260, height: 120), xRadius: 10, yRadius: 10)
+            card2.fill()
+            card2.stroke()
+            return true
+        }
+        guard let cg = ImageDecoding.cgImage(from: img) else {
+            return ["visual region cgimage failed"]
+        }
+        let imgScale = max(1, CGFloat(cg.width) / size.width)
+        guard let buf = ScreenVisualBuffer.make(from: cg, frame: CGRect(origin: .zero, size: size), scale: imgScale) else {
+            return ["visual region buffer init failed"]
+        }
+        let regions = VisualRegionDetector.regions(in: buf, regionRect: CGRect(origin: .zero, size: size))
+        let hasTop = regions.contains { $0.title == "顶部栏" && $0.frame.height <= 70 }
+        let panes = regions.filter { $0.title == "页面分栏" }
+        let cards = regions.filter { $0.title == "页面卡片" }
+        if !hasTop || panes.count < 2 || cards.count < 2 {
+            failures.append("visual region detection: top=\(hasTop) panes=\(panes.count) cards=\(cards.count)")
+        }
         return failures
     }
 

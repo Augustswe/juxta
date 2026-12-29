@@ -578,6 +578,24 @@ static class TranslationClient
                 throw new InvalidOperationException($"有道翻译出错（错误码 {codeStr}）");
             }
         }
+        if (root.TryGetProperty("basic", out var basic) && basic.ValueKind == JsonValueKind.Object)
+        {
+            string? usPh = basic.TryGetProperty("us-phonetic", out var up) ? up.GetString() : null;
+            string? ukPh = basic.TryGetProperty("uk-phonetic", out var kp) ? kp.GetString() : null;
+            string? fbPh = basic.TryGetProperty("phonetic", out var fp) ? fp.GetString() : null;
+            string? usSp = basic.TryGetProperty("us-speech", out var us) ? us.GetString() : null;
+            string? ukSp = basic.TryGetProperty("uk-speech", out var ks) ? ks.GetString() : null;
+            var explains = new List<string>();
+            if (basic.TryGetProperty("explains", out var ex) && ex.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var item in ex.EnumerateArray())
+                {
+                    var s = item.GetString();
+                    if (!string.IsNullOrWhiteSpace(s)) explains.Add(s);
+                }
+            }
+            PhoneticService.CacheYoudaoEntry(text, usPh, ukPh, fbPh, usSp, ukSp, explains);
+        }
         if (root.TryGetProperty("translation", out var arr) && arr.ValueKind == JsonValueKind.Array)
         {
             return string.Join("\n", arr.EnumerateArray().Select(x => x.GetString() ?? ""));

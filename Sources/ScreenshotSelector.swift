@@ -92,7 +92,8 @@ final class ScreenshotSelector: NSObject {
             guard let self else { return }
             let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
             guard ScreenshotSelector.active === self, self.completion != nil, !self.pickerViews.isEmpty else { return }
-            let candidates = content.map { ScreenRecorder.windowCandidates(in: $0) } ?? []
+            let excluded = Set(self.panels.compactMap { $0.windowNumber > 0 ? CGWindowID($0.windowNumber) : nil })
+            let candidates = content.map { ScreenRecorder.windowCandidates(in: $0, excludingWindowIDs: excluded) } ?? []
             let baseTargets = candidates.map { candidate in
                 ScreenshotTarget(
                     window: candidate.window,
@@ -118,10 +119,15 @@ final class ScreenshotSelector: NSObject {
                     title: candidate.window.title ?? ""
                 ))
             }
-            guard !browserQueries.isEmpty else { return }
 
-            let regionMap: [Int: [BrowserRegion]] = await Task.detached(priority: .userInitiated) {
-                var result: [Int: [BrowserRegion]] = [:]
+            let ownPID = ProcessInfo.processInfo.processIdentifier
+            let windowMeta: [(index: Int, frame: CGRect, pid: pid_t, window: SCWindow, title: String)] = candidates.enumerated().map {
+                ($0.offset, $0.element.frame, $0.element.window.owningApplication?.processID ?? 0, $0.element.window, $0.element.title)
+            }
+            let screenSnapshots = shots.map { (frame: $0.frame, scale: $0.scale, image: $0.image) }
+
+            let enriched: [ScreenshotTarget] = await Task.detached(priority: .userInitiated) {
+                var browserMap: [Int: [BrowserRegion]] = [:]
                 for q in browserQueries {
                     if let regions = BrowserRegionDetector.regions(
                         pid: q.pid,
@@ -129,34 +135,94 @@ final class ScreenshotSelector: NSObject {
                         frame: q.frame,
                         title: q.title
                     ), !regions.isEmpty {
-                        result[q.index] = regions
+                        browserMap[q.index] = regions
                     }
+                }
+
+                let buffers = screenSnapshots.compactMap { snap -> ScreenVisualBuffer? in
+                    ScreenVisualBuffer.make(from: snap.image, frame: snap.frame, scale: snap.scale)
+                }
+
+                var result: [ScreenshotTarget] = []
+                var frontFrames: [CGRect] = []
+                var analyzedVisual = 0
+
+                for item in windowMeta {
+                    let winFrame = item.frame
+                    var browserRegions = browserMap[item.index] ?? []
+                    let webAreaIndex = browserRegions.firstIndex { $0.title == "网页内容" }
+                    let webAreaFrame = webAreaIndex.map { browserRegions[$0].frame }
+                    if let webAreaIndex {
+                        browserRegions.remove(at: webAreaIndex)
+                    }
+
+                    // 浏览器工具栏（标签栏、地址栏、书签栏）保持在最优先
+                    for region in browserRegions {
+                        result.append(ScreenshotTarget(
+                            window: item.window,
+                            windowFrame: winFrame,
+                            hitFrame: region.frame,
+                            windowTitle: item.title,
+                            regionTitle: region.title
+                        ))
+                    }
+
+                    // 纯视觉分栏与卡片轮廓检测（零权限对浏览器及各类桌面应用均生效）
+                    let eligibleForVisual = item.pid != ownPID
+                        && winFrame.width >= 260
+                        && winFrame.height >= 180
+                        && analyzedVisual < 8
+                    if eligibleForVisual {
+                        let searchRect = (webAreaFrame ?? winFrame).intersection(winFrame)
+                        let occludedMostly = frontFrames.contains { front in
+                            let inter = front.intersection(searchRect)
+                            return !inter.isNull && inter.width * inter.height >= searchRect.width * searchRect.height * 0.90
+                        }
+                        if !occludedMostly,
+                           let bestBuffer = buffers.max(by: { a, b in
+                               a.frame.intersection(searchRect).size.areaValue < b.frame.intersection(searchRect).size.areaValue
+                           }) {
+                            analyzedVisual += 1
+                            let visualRegions = VisualRegionDetector.regions(in: bestBuffer, regionRect: searchRect)
+                            for vr in visualRegions {
+                                let center = CGPoint(x: vr.frame.midX, y: vr.frame.midY)
+                                if frontFrames.contains(where: { $0.contains(center) }) {
+                                    continue
+                                }
+                                result.append(ScreenshotTarget(
+                                    window: item.window,
+                                    windowFrame: winFrame,
+                                    hitFrame: vr.frame,
+                                    windowTitle: item.title,
+                                    regionTitle: vr.title
+                                ))
+                            }
+                        }
+                    }
+
+                    if let webAreaFrame {
+                        result.append(ScreenshotTarget(
+                            window: item.window,
+                            windowFrame: winFrame,
+                            hitFrame: webAreaFrame,
+                            windowTitle: item.title,
+                            regionTitle: "网页内容"
+                        ))
+                    }
+
+                    result.append(ScreenshotTarget(
+                        window: item.window,
+                        windowFrame: winFrame,
+                        hitFrame: winFrame,
+                        windowTitle: item.title,
+                        regionTitle: nil
+                    ))
+                    frontFrames.append(winFrame)
                 }
                 return result
             }.value
 
-            guard ScreenshotSelector.active === self, self.completion != nil, !regionMap.isEmpty else { return }
-            var enriched: [ScreenshotTarget] = []
-            for (index, candidate) in candidates.enumerated() {
-                if let regions = regionMap[index] {
-                    for region in regions {
-                        enriched.append(ScreenshotTarget(
-                            window: candidate.window,
-                            windowFrame: candidate.frame,
-                            hitFrame: region.frame,
-                            windowTitle: candidate.title,
-                            regionTitle: region.title
-                        ))
-                    }
-                }
-                enriched.append(ScreenshotTarget(
-                    window: candidate.window,
-                    windowFrame: candidate.frame,
-                    hitFrame: candidate.frame,
-                    windowTitle: candidate.title,
-                    regionTitle: nil
-                ))
-            }
+            guard ScreenshotSelector.active === self, self.completion != nil, !enriched.isEmpty else { return }
             for view in self.pickerViews {
                 view.updateTargets(enriched)
             }

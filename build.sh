@@ -12,7 +12,7 @@ ARCH="$(uname -m)"
 swiftc -swift-version 5 -O -parse-as-library -target "${ARCH}-apple-macosx13.0" \
   -o "$BIN" \
   "$ROOT/Sources/"*.swift \
-  -framework AppKit -framework ApplicationServices -framework Vision -framework Carbon -framework QuartzCore -framework CryptoKit -framework ScreenCaptureKit -framework AVFoundation -framework CoreMedia -framework CoreVideo -framework Security
+  -framework AppKit -framework ApplicationServices -framework Vision -framework Carbon -framework QuartzCore -framework CryptoKit -framework ScreenCaptureKit -framework AVFoundation -framework CoreMedia -framework CoreVideo -framework Security -framework NaturalLanguage
 
 cp "$ROOT/Info.plist" "$STAGE/Contents/Info.plist"
 cp "$ROOT/Resources/AppIcon.icns" "$STAGE/Contents/Resources/AppIcon.icns"

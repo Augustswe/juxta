@@ -22,10 +22,16 @@ sealed class TranslationPanelWindow
     const uint WmGetMinMaxInfo = 0x0024;
     const uint WmSetFont = 0x0030;
     const uint WmKeyDown = 0x0100;
+    const uint WmKeyUp = 0x0101;
+    const uint WmChar = 0x0102;
     const uint WmCommand = 0x0111;
     const uint WmCtlColorEdit = 0x0133;
     const uint WmCtlColorStatic = 0x0138;
+    const uint WmContextMenu = 0x007B;
+    const uint WmLButtonUp = 0x0202;
     const uint WmPaste = 0x0302;
+
+    const uint EmGetSel = 0x00B0;
 
     const uint CbAddString = 0x0143;
     const uint CbResetContent = 0x014B;
@@ -35,6 +41,7 @@ sealed class TranslationPanelWindow
     const uint BmSetCheck = 0x00F1;
 
     const int VkReturn = 0x0D;
+    const int VkShift = 0x10;
     const int VkControl = 0x11;
     const int VkV = 0x56;
     const int CfUnicodeText = 13;
@@ -56,17 +63,26 @@ sealed class TranslationPanelWindow
     const int IdAutoPaste = 17;
     const int IdModelCombo = 18;
     const int IdFormat = 19;
-    const int IdTranslate = 20;
     const int IdOpen = 21;
     const int IdClear = 22;
-    const int IdSave = 23;
     const int IdCopy = 24;
+    const int IdSpeakInput = 25;
+    const int IdSpeakOutput = 26;
+    const int IdPhonetic = 27;
+    const int IdPhoneticLabel = 28;
+    const int IdPhoneticUs = 29;
+    const int IdPhoneticUk = 30;
+    const int IdSrcPhoneticLabel = 31;
+    const int IdSrcPhoneticUs = 32;
+    const int IdSrcPhoneticUk = 33;
+    const int IdSelectionSpeak = 34;
 
     enum ViewMode { Translation, Bilingual, Source }
 
     static readonly Dictionary<HWND, TranslationPanelWindow> EditOwners = [];
     static readonly Dictionary<HWND, WNDPROC> EditOriginals = [];
     static readonly WNDPROC InputEditProcDelegate = InputEditWndProc;
+    static readonly WNDPROC OutputEditProcDelegate = OutputEditWndProc;
 
     public HWND Handle { get; }
     public static TranslationPanelWindow? Current;
@@ -75,8 +91,10 @@ sealed class TranslationPanelWindow
     readonly HWND collapseBtn, pinBtn, expandBtn;
     readonly HWND langBtn, autoPasteCheck, modelCombo;
     readonly HWND inputEdit, outputEdit;
-    readonly HWND formatBtn, translateBtn;
-    readonly HWND statusLabel, openBtn, clearBtn, saveBtn, copyBtn;
+    readonly HWND formatBtn, readInputBtn, submitHintLabel;
+    readonly HWND srcPhoneticLabel, srcPhoneticUsBtn, srcPhoneticUkBtn;
+    readonly HWND phoneticLabel, phoneticUsBtn, phoneticUkBtn, selectionSpeakBtn;
+    readonly HWND statusLabel, phoneticBtn, speakOutputBtn, openBtn, clearBtn, copyBtn;
 
     IDisposable? fontUi, fontText;
     nint fontUiHandle, fontTextHandle;
@@ -100,11 +118,21 @@ sealed class TranslationPanelWindow
     TranslationFormat lastOutputFormat = TranslationFormat.Plain;
     string lastInputText = "";
     string lastTranslatedText = "";
+    TranslationLanguage lastResolvedTarget = TranslationLanguage.SavedTarget;
     List<string> cachedModels = [];
     string modelsLoadedBase = "";
     CancellationTokenSource? translateCts;
     CancellationTokenSource? ocrCts;
     CancellationTokenSource? modelCts;
+    CancellationTokenSource? phoneticCts;
+    CancellationTokenSource? selLookupCts;
+    PhoneticInfo? currentSourcePhonetic;
+    PhoneticInfo? currentTargetPhonetic;
+    bool autoShowPhonetics = true;
+    bool phoneticLoading;
+    string selectedOutputSnippet = "";
+    int phoneticGen;
+    int selLookupGen;
     int generation;
 
     Rectangle inputCardRect, outputCardRect;
@@ -176,21 +204,51 @@ sealed class TranslationPanelWindow
                 | (WINDOW_STYLE)(0x0004u | 0x0040u | 0x0800u), // ES_READONLY
             0, 0, 100, 100, Handle);
         ApplyTextFont(outputEdit);
+        SubclassOutputEdit(outputEdit);
+
+        srcPhoneticLabel = Program.CreateControl(
+            Handle, "STATIC", "",
+            WINDOW_STYLE.WS_CHILD | (WINDOW_STYLE)0x0100u,
+            0, 0, 100, 18, IdSrcPhoneticLabel);
+        ApplyUiFont(srcPhoneticLabel);
+        srcPhoneticUsBtn = MakeBtn("美", IdSrcPhoneticUs);
+        srcPhoneticUkBtn = MakeBtn("英", IdSrcPhoneticUk);
+        PInvoke.ShowWindow(srcPhoneticUsBtn, SHOW_WINDOW_CMD.SW_HIDE);
+        PInvoke.ShowWindow(srcPhoneticUkBtn, SHOW_WINDOW_CMD.SW_HIDE);
 
         formatBtn = MakeBtn(currentFormat.InlineTitle(), IdFormat);
-        translateBtn = MakeBtn("翻译 Ctrl+↩", IdTranslate);
+        readInputBtn = MakeBtn("朗读", IdSpeakInput);
+        submitHintLabel = Program.CreateRawWindow(
+            (WINDOW_EX_STYLE)0, "STATIC", "Enter 翻译 · Shift+Enter 换行",
+            WINDOW_STYLE.WS_CHILD | WINDOW_STYLE.WS_VISIBLE,
+            0, 0, 175, 18, Handle);
+        ApplyUiFont(submitHintLabel);
+
+        phoneticLabel = Program.CreateControl(
+            Handle, "STATIC", "",
+            WINDOW_STYLE.WS_CHILD | (WINDOW_STYLE)0x0100u, // SS_NOTIFY
+            0, 0, 100, 20, IdPhoneticLabel);
+        ApplyUiFont(phoneticLabel);
+        phoneticUsBtn = MakeBtn("美", IdPhoneticUs);
+        phoneticUkBtn = MakeBtn("英", IdPhoneticUk);
+        selectionSpeakBtn = MakeBtn("读选中", IdSelectionSpeak);
+        PInvoke.ShowWindow(phoneticUsBtn, SHOW_WINDOW_CMD.SW_HIDE);
+        PInvoke.ShowWindow(phoneticUkBtn, SHOW_WINDOW_CMD.SW_HIDE);
+        PInvoke.ShowWindow(selectionSpeakBtn, SHOW_WINDOW_CMD.SW_HIDE);
 
         statusLabel = Program.CreateRawWindow(
-            (WINDOW_EX_STYLE)0, "STATIC", "粘贴或输入文本/截图，按 Ctrl+Enter 翻译",
+            (WINDOW_EX_STYLE)0, "STATIC", "粘贴或输入文本/截图，按 Enter 翻译",
             WINDOW_STYLE.WS_CHILD | WINDOW_STYLE.WS_VISIBLE,
             0, 0, 100, 20, Handle);
         ApplyUiFont(statusLabel);
 
+        phoneticBtn = MakeBtn("音标", IdPhonetic);
+        speakOutputBtn = MakeBtn("朗读", IdSpeakOutput);
         openBtn = MakeBtn("打开", IdOpen);
         clearBtn = MakeBtn("清空", IdClear);
-        saveBtn = MakeBtn("保存", IdSave);
         copyBtn = MakeBtn("复制", IdCopy);
 
+        SpeechService.StateChanged += OnSpeechStateChanged;
         RefreshLanguageUi();
         RefreshModelMenu();
         PrefetchModelsIfNeeded();
@@ -236,9 +294,29 @@ sealed class TranslationPanelWindow
         Current.RefreshLanguageUi();
         Current.RefreshModelMenu();
         Current.PrefetchModelsIfNeeded();
+        Current.UpdateSpeechUi();
         PInvoke.ShowWindow(Current.Handle, SHOW_WINDOW_CMD.SW_SHOW);
         PInvoke.SetForegroundWindow(Current.Handle);
         PInvoke.SetFocus(Current.inputEdit);
+    }
+
+    public static void ShowWithText(string text)
+    {
+        Show();
+        if (Current == null) return;
+        if (Current.inputCollapsed)
+        {
+            Current.inputCollapsed = false;
+            Current.LayoutControls();
+            Current.UpdateModeButtons();
+        }
+        PInvoke.SetWindowText(Current.inputEdit, text.Replace("\r\n", "\n").Replace("\n", "\r\n"));
+        Current.lastInputText = text;
+        Current.lastTranslatedText = "";
+        PInvoke.SetWindowText(Current.outputEdit, "");
+        Current.ClearPhonetic();
+        Current.UpdateActionStates();
+        Current.StartTranslation();
     }
 
     public static void SyncTargetLanguage() => Current?.RefreshLanguageUi();
@@ -339,9 +417,26 @@ sealed class TranslationPanelWindow
         bool showOutput = viewMode != ViewMode.Source;
 
         PInvoke.ShowWindow(inputEdit, showInput ? SHOW_WINDOW_CMD.SW_SHOW : SHOW_WINDOW_CMD.SW_HIDE);
+        PInvoke.ShowWindow(readInputBtn, showInput ? SHOW_WINDOW_CMD.SW_SHOW : SHOW_WINDOW_CMD.SW_HIDE);
         PInvoke.ShowWindow(formatBtn, showInput ? SHOW_WINDOW_CMD.SW_SHOW : SHOW_WINDOW_CMD.SW_HIDE);
-        PInvoke.ShowWindow(translateBtn, showInput ? SHOW_WINDOW_CMD.SW_SHOW : SHOW_WINDOW_CMD.SW_HIDE);
+        PInvoke.ShowWindow(submitHintLabel, showInput ? SHOW_WINDOW_CMD.SW_SHOW : SHOW_WINDOW_CMD.SW_HIDE);
+
+        bool showSrcPhonetic = showInput && autoShowPhonetics && currentSourcePhonetic != null && !string.IsNullOrWhiteSpace(currentSourcePhonetic.DisplaySummary);
+        bool showSrcEnAudio = showSrcPhonetic && currentSourcePhonetic != null &&
+            (PhoneticService.DetectKind(currentSourcePhonetic.Text, TranslationLanguage.SavedSource) == "en" || currentSourcePhonetic.UsPhonetic != null || currentSourcePhonetic.UkPhonetic != null);
+        PInvoke.ShowWindow(srcPhoneticLabel, showSrcPhonetic ? SHOW_WINDOW_CMD.SW_SHOW : SHOW_WINDOW_CMD.SW_HIDE);
+        PInvoke.ShowWindow(srcPhoneticUsBtn, showSrcEnAudio ? SHOW_WINDOW_CMD.SW_SHOW : SHOW_WINDOW_CMD.SW_HIDE);
+        PInvoke.ShowWindow(srcPhoneticUkBtn, showSrcEnAudio ? SHOW_WINDOW_CMD.SW_SHOW : SHOW_WINDOW_CMD.SW_HIDE);
+
         PInvoke.ShowWindow(outputEdit, showOutput ? SHOW_WINDOW_CMD.SW_SHOW : SHOW_WINDOW_CMD.SW_HIDE);
+        bool showPhonetic = showOutput && autoShowPhonetics && currentTargetPhonetic != null && !string.IsNullOrWhiteSpace(currentTargetPhonetic.DisplaySummary);
+        bool showEnAudio = showPhonetic && currentTargetPhonetic != null &&
+            (PhoneticService.DetectKind(currentTargetPhonetic.Text, lastResolvedTarget) == "en" || currentTargetPhonetic.UsPhonetic != null || currentTargetPhonetic.UkPhonetic != null);
+        bool showSelSpeak = showOutput && !string.IsNullOrEmpty(selectedOutputSnippet);
+        PInvoke.ShowWindow(phoneticLabel, showPhonetic ? SHOW_WINDOW_CMD.SW_SHOW : SHOW_WINDOW_CMD.SW_HIDE);
+        PInvoke.ShowWindow(phoneticUsBtn, showEnAudio ? SHOW_WINDOW_CMD.SW_SHOW : SHOW_WINDOW_CMD.SW_HIDE);
+        PInvoke.ShowWindow(phoneticUkBtn, showEnAudio ? SHOW_WINDOW_CMD.SW_SHOW : SHOW_WINDOW_CMD.SW_HIDE);
+        PInvoke.ShowWindow(selectionSpeakBtn, showSelSpeak ? SHOW_WINDOW_CMD.SW_SHOW : SHOW_WINDOW_CMD.SW_HIDE);
 
         if (showInput && showOutput)
         {
@@ -363,22 +458,56 @@ sealed class TranslationPanelWindow
 
         if (showInput)
         {
-            Move(inputEdit, inputCardRect.X + 8, inputCardRect.Y + 6, Math.Max(40, inputCardRect.Width - 16), Math.Max(30, inputCardRect.Height - 36));
-            Move(translateBtn, inputCardRect.Right - 96, inputCardRect.Bottom - 28, 88, 22);
-            Move(formatBtn, inputCardRect.Right - 184, inputCardRect.Bottom - 28, 82, 22);
+            int srcPhReserve = showSrcPhonetic ? 22 : 0;
+            Move(inputEdit, inputCardRect.X + 8, inputCardRect.Y + 6, Math.Max(40, inputCardRect.Width - 16), Math.Max(30, inputCardRect.Height - 36 - srcPhReserve));
+            if (showSrcPhonetic)
+            {
+                int srcAudioW = showSrcEnAudio ? 60 : 0;
+                Move(srcPhoneticLabel, inputCardRect.X + 10, inputCardRect.Bottom - 50, Math.Max(40, inputCardRect.Width - 20 - srcAudioW), 18);
+                if (showSrcEnAudio)
+                {
+                    Move(srcPhoneticUsBtn, inputCardRect.Right - 64, inputCardRect.Bottom - 51, 26, 20);
+                    Move(srcPhoneticUkBtn, inputCardRect.Right - 34, inputCardRect.Bottom - 51, 26, 20);
+                }
+            }
+            Move(readInputBtn, inputCardRect.X + 8, inputCardRect.Bottom - 28, 46, 22);
+            Move(submitHintLabel, inputCardRect.Right - 252, inputCardRect.Bottom - 25, 160, 18);
+            Move(formatBtn, inputCardRect.Right - 86, inputCardRect.Bottom - 28, 78, 22);
         }
         if (showOutput)
         {
-            Move(outputEdit, outputCardRect.X + 8, outputCardRect.Y + 6, Math.Max(40, outputCardRect.Width - 16), Math.Max(30, outputCardRect.Height - 12));
+            int phReserve = (showPhonetic || showSelSpeak) ? 26 : 0;
+            Move(outputEdit, outputCardRect.X + 8, outputCardRect.Y + 6, Math.Max(40, outputCardRect.Width - 16), Math.Max(30, outputCardRect.Height - 12 - phReserve));
+            if (showPhonetic || showSelSpeak)
+            {
+                int rightUsed = 8;
+                if (showEnAudio)
+                {
+                    Move(phoneticUkBtn, outputCardRect.Right - rightUsed - 26, outputCardRect.Bottom - 25, 26, 20);
+                    Move(phoneticUsBtn, outputCardRect.Right - rightUsed - 56, outputCardRect.Bottom - 25, 26, 20);
+                    rightUsed += 62;
+                }
+                if (showSelSpeak)
+                {
+                    int selBtnW = Math.Clamp(selectedOutputSnippet.Length * 9 + 46, 76, 150);
+                    Move(selectionSpeakBtn, outputCardRect.Right - rightUsed - selBtnW, outputCardRect.Bottom - 25, selBtnW, 20);
+                    rightUsed += selBtnW + 6;
+                }
+                if (showPhonetic)
+                {
+                    Move(phoneticLabel, outputCardRect.X + 10, outputCardRect.Bottom - 24, Math.Max(40, outputCardRect.Width - 18 - rightUsed), 18);
+                }
+            }
         }
 
         // Bottom row
         int by = h - 30;
-        Move(copyBtn, w - pad - 44, by, 44, 24);
-        Move(saveBtn, w - pad - 92, by, 44, 24);
-        Move(clearBtn, w - pad - 140, by, 44, 24);
-        Move(openBtn, w - pad - 188, by, 44, 24);
-        Move(statusLabel, pad, by + 3, Math.Max(60, w - pad * 2 - 196), 20);
+        Move(copyBtn, w - pad - 36, by, 36, 24);
+        Move(clearBtn, w - pad - 75, by, 36, 24);
+        Move(openBtn, w - pad - 114, by, 36, 24);
+        Move(speakOutputBtn, w - pad - 157, by, 40, 24);
+        Move(phoneticBtn, w - pad - 200, by, 40, 24);
+        Move(statusLabel, pad, by + 3, Math.Max(60, w - pad * 2 - 207), 20);
 
         PInvoke.InvalidateRect(Handle, (RECT?)null, true);
     }
@@ -430,9 +559,18 @@ sealed class TranslationPanelWindow
 
     void RefreshLanguageUi()
     {
-        var src = TranslationLanguage.ShortCode(TranslationLanguage.SavedSourceTitle);
-        var tgt = TranslationLanguage.ShortCode(TranslationLanguage.SavedTarget.Title);
-        PInvoke.SetWindowText(langBtn, $"{src} → {tgt} ▾");
+        var srcTitle = TranslationLanguage.SavedSourceTitle;
+        var tgtTitle = TranslationLanguage.SavedTargetTitle;
+        if (srcTitle == TranslationLanguage.AutoTitle && tgtTitle == TranslationLanguage.AutoTargetTitle)
+        {
+            PInvoke.SetWindowText(langBtn, "自动 ⇄ 自动 ▾");
+        }
+        else
+        {
+            var src = TranslationLanguage.ShortCode(srcTitle);
+            var tgt = TranslationLanguage.ShortCode(tgtTitle);
+            PInvoke.SetWindowText(langBtn, $"{src} → {tgt} ▾");
+        }
     }
 
     void UpdateModeButtons()
@@ -448,24 +586,48 @@ sealed class TranslationPanelWindow
     {
         bool hasInput = !string.IsNullOrEmpty(ReadText(inputEdit));
         bool hasOutput = !string.IsNullOrEmpty(lastTranslatedText) || !string.IsNullOrEmpty(ReadText(outputEdit));
+        PInvoke.EnableWindow(readInputBtn, hasInput);
+        PInvoke.EnableWindow(speakOutputBtn, !running && hasOutput);
+        PInvoke.EnableWindow(phoneticBtn, !running && (hasInput || hasOutput));
         PInvoke.EnableWindow(copyBtn, !running && hasOutput);
-        PInvoke.EnableWindow(saveBtn, !running && hasOutput);
         PInvoke.EnableWindow(clearBtn, !running && (hasInput || hasOutput));
         PInvoke.EnableWindow(openBtn, !running);
         PInvoke.EnableWindow(langBtn, !running);
         PInvoke.EnableWindow(formatBtn, !running);
         PInvoke.EnableWindow(modelCombo, !running);
-        PInvoke.SetWindowText(translateBtn, running ? "取消 Ctrl+↩" : "翻译 Ctrl+↩");
+        PInvoke.SetWindowText(submitHintLabel, running ? "Ctrl+Enter 取消" : "Enter 翻译 · Shift+Enter 换行");
+        UpdateSpeechUi();
+    }
+
+    void UpdateSpeechUi()
+    {
+        if (Handle.IsNull || !PInvoke.IsWindow(Handle)) return;
+        var role = SpeechService.ActiveRole;
+        PInvoke.SetWindowText(readInputBtn, role == SpeechRole.PanelSource ? "停止" : "朗读");
+        PInvoke.SetWindowText(speakOutputBtn, role == SpeechRole.PanelTarget ? "停止" : "朗读");
+        if (!string.IsNullOrEmpty(selectedOutputSnippet))
+        {
+            var clipped = selectedOutputSnippet.Length > 10 ? selectedOutputSnippet[..9] + "…" : selectedOutputSnippet;
+            PInvoke.SetWindowText(selectionSpeakBtn, role == SpeechRole.PanelSelection ? "停止朗读" : $"读「{clipped}」");
+        }
+        bool hasAnyPhonetic = (currentSourcePhonetic != null || currentTargetPhonetic != null) && autoShowPhonetics;
+        PInvoke.SetWindowText(phoneticBtn, hasAnyPhonetic ? "隐音标" : "音标");
+    }
+
+    void OnSpeechStateChanged()
+    {
+        if (Current == this) UpdateSpeechUi();
     }
 
     unsafe void ShowLanguageMenu()
     {
         var menu = PInvoke.CreatePopupMenu();
-        AddMenuItem(menu, 1, "自动 → 中");
-        AddMenuItem(menu, 2, "EN → 中");
-        AddMenuItem(menu, 3, "中 → EN");
-        AddMenuItem(menu, 4, "日 → 中");
-        AddMenuItem(menu, 5, "⇄ 交换源语言和目标语言");
+        AddMenuItem(menu, 1, "自动 ⇄ 自动（中英互译）");
+        AddMenuItem(menu, 2, "自动 → 中");
+        AddMenuItem(menu, 3, "EN → 中");
+        AddMenuItem(menu, 4, "中 → EN");
+        AddMenuItem(menu, 5, "日 → 中");
+        AddMenuItem(menu, 6, "⇄ 交换源语言和目标语言");
         AddMenuItem(menu, 0, null);
 
         var srcMenu = PInvoke.CreatePopupMenu();
@@ -479,7 +641,7 @@ sealed class TranslationPanelWindow
         AppendSubmenu(menu, srcMenu, $"源语言（{TranslationLanguage.DisplayName(curSrc)}）");
 
         var tgtMenu = PInvoke.CreatePopupMenu();
-        var curTgt = TranslationLanguage.SavedTarget.Title;
+        var curTgt = TranslationLanguage.SavedTargetTitle;
         for (int i = 0; i < TranslationLanguage.TargetTitles.Length; i++)
         {
             var t = TranslationLanguage.TargetTitles[i];
@@ -497,28 +659,32 @@ sealed class TranslationPanelWindow
         {
             case 1:
                 TranslationLanguage.SavedSourceTitle = TranslationLanguage.AutoTitle;
-                TranslationLanguage.SavedTarget = TranslationLanguage.Resolve("简体中文")!;
+                TranslationLanguage.SavedTargetTitle = TranslationLanguage.AutoTargetTitle;
                 break;
             case 2:
-                TranslationLanguage.SavedSourceTitle = "英语（English）";
-                TranslationLanguage.SavedTarget = TranslationLanguage.Resolve("简体中文")!;
+                TranslationLanguage.SavedSourceTitle = TranslationLanguage.AutoTitle;
+                TranslationLanguage.SavedTargetTitle = "简体中文";
                 break;
             case 3:
-                TranslationLanguage.SavedSourceTitle = "简体中文";
-                TranslationLanguage.SavedTarget = TranslationLanguage.Resolve("英语（English）")!;
+                TranslationLanguage.SavedSourceTitle = "英语（English）";
+                TranslationLanguage.SavedTargetTitle = "简体中文";
                 break;
             case 4:
-                TranslationLanguage.SavedSourceTitle = "日语（日本語）";
-                TranslationLanguage.SavedTarget = TranslationLanguage.Resolve("简体中文")!;
+                TranslationLanguage.SavedSourceTitle = "简体中文";
+                TranslationLanguage.SavedTargetTitle = "英语（English）";
                 break;
             case 5:
+                TranslationLanguage.SavedSourceTitle = "日语（日本語）";
+                TranslationLanguage.SavedTargetTitle = "简体中文";
+                break;
+            case 6:
                 SwapLanguages();
                 return;
             default:
                 if (cmd >= 1000 && cmd < 1000 + TranslationLanguage.SourceTitles.Length)
                     TranslationLanguage.SavedSourceTitle = TranslationLanguage.SourceTitles[cmd - 1000];
                 else if (cmd >= 2000 && cmd < 2000 + TranslationLanguage.TargetTitles.Length)
-                    TranslationLanguage.SavedTarget = TranslationLanguage.Resolve(TranslationLanguage.TargetTitles[cmd - 2000])!;
+                    TranslationLanguage.SavedTargetTitle = TranslationLanguage.TargetTitles[cmd - 2000];
                 break;
         }
         RefreshLanguageUi();
@@ -527,17 +693,31 @@ sealed class TranslationPanelWindow
     void SwapLanguages()
     {
         var src = TranslationLanguage.SavedSourceTitle;
-        var tgt = TranslationLanguage.SavedTarget;
-        if (src == TranslationLanguage.AutoTitle)
+        var tgtTitle = TranslationLanguage.SavedTargetTitle;
+        if (tgtTitle == TranslationLanguage.AutoTargetTitle)
         {
+            if (src == TranslationLanguage.AutoTitle)
+            {
+                TranslationLanguage.SavedSourceTitle = "简体中文";
+                TranslationLanguage.SavedTargetTitle = "英语（English）";
+            }
+            else
+            {
+                TranslationLanguage.SavedSourceTitle = TranslationLanguage.AutoTitle;
+                TranslationLanguage.SavedTargetTitle = src;
+            }
+        }
+        else if (src == TranslationLanguage.AutoTitle)
+        {
+            var tgt = TranslationLanguage.SavedTarget;
             TranslationLanguage.SavedSourceTitle = tgt.Title;
             var fallback = tgt.Id == TranslationLanguage.DefaultTargetId ? "en" : TranslationLanguage.DefaultTargetId;
             TranslationLanguage.SavedTarget = TranslationLanguage.All.First(l => l.Id == fallback);
         }
         else
         {
-            TranslationLanguage.SavedSourceTitle = tgt.Title;
-            if (TranslationLanguage.Resolve(src) is { } r) TranslationLanguage.SavedTarget = r;
+            TranslationLanguage.SavedSourceTitle = tgtTitle;
+            TranslationLanguage.SavedTargetTitle = src;
         }
         RefreshLanguageUi();
     }
@@ -701,10 +881,9 @@ sealed class TranslationPanelWindow
     void HandleAfterPaste()
     {
         UpdateActionStates();
-        if (Program.Settings.TranslationAutoTranslateOnPaste && !running)
-        {
-            if (!string.IsNullOrWhiteSpace(ReadText(inputEdit))) StartTranslation();
-        }
+        if (string.IsNullOrWhiteSpace(ReadText(inputEdit))) return;
+        if (Program.Settings.TranslationAutoTranslateOnPaste) StartTranslation();
+        else SetStatus("已粘贴 · 按 Enter 或 Ctrl+Enter 翻译");
     }
 
     void RecognizePastedBitmap(Bitmap bmp)
@@ -730,7 +909,8 @@ sealed class TranslationPanelWindow
                     PInvoke.SetWindowText(inputEdit, formatted);
                     UpdateActionStates();
                     SetStatus($"已识别截图文字 · {formatted.Length} 字");
-                    if (Program.Settings.TranslationAutoTranslateOnPaste && !running) StartTranslation();
+                    if (Program.Settings.TranslationAutoTranslateOnPaste) StartTranslation();
+                    else SetStatus($"已识别截图文字 · {formatted.Length} 字 · 按 Enter 翻译");
                 });
             }
             catch (Exception ex)
@@ -774,8 +954,9 @@ sealed class TranslationPanelWindow
             return;
         }
 
-        var target = TranslationLanguage.SavedTarget;
+        var target = TranslationLanguage.EffectiveTarget(text);
         var source = TranslationLanguage.SavedSource;
+        lastResolvedTarget = target;
         var resolvedFormat = currentFormat == TranslationFormat.Auto ? TranslationFormatHelper.Detect(text) : currentFormat;
         lastOutputFormat = resolvedFormat;
         lastInputText = text;
@@ -794,8 +975,9 @@ sealed class TranslationPanelWindow
         int gen = ++generation;
         running = true;
         PInvoke.SetWindowText(outputEdit, "");
+        ClearPhonetic();
         UpdateActionStates();
-        SetStatus("正在翻译…");
+        SetStatus("正在翻译…（按 Ctrl+Enter 取消）");
 
         _ = Task.Run(async () =>
         {
@@ -825,6 +1007,7 @@ sealed class TranslationPanelWindow
                     RenderOutputForCurrentMode();
                     UpdateActionStates();
                     SetStatus($"翻译完成 · {resolvedFormat.Title()} · {result.Length} 字");
+                    RefreshAutomaticPhonetic(text, result, source, target);
                 });
             }
             catch (OperationCanceledException)
@@ -858,23 +1041,31 @@ sealed class TranslationPanelWindow
         if (string.IsNullOrEmpty(lastTranslatedText))
         {
             PInvoke.SetWindowText(outputEdit, "");
+            selectedOutputSnippet = "";
+            LayoutControls();
             UpdateActionStates();
             return;
         }
         string display;
         if (viewMode == ViewMode.Bilingual && !string.IsNullOrEmpty(lastInputText))
         {
-            display = BuildBilingualText(lastInputText, lastTranslatedText);
+            display = BuildBilingualText(
+                lastInputText,
+                lastTranslatedText,
+                autoShowPhonetics ? currentSourcePhonetic : null,
+                autoShowPhonetics ? currentTargetPhonetic : null);
         }
         else
         {
             display = lastTranslatedText.Replace("\r\n", "\n").Replace("\n", "\r\n");
         }
         PInvoke.SetWindowText(outputEdit, display);
+        selectedOutputSnippet = "";
+        LayoutControls();
         UpdateActionStates();
     }
 
-    static string BuildBilingualText(string source, string translated)
+    static string BuildBilingualText(string source, string translated, PhoneticInfo? sourcePhonetic, PhoneticInfo? targetPhonetic)
     {
         static string[] SplitParas(string s)
         {
@@ -887,6 +1078,19 @@ sealed class TranslationPanelWindow
         }
         var src = SplitParas(source);
         var tgt = SplitParas(translated);
+        var srcPh = (sourcePhonetic?.DisplaySummary ?? "").Trim();
+        var tgtPh = (targetPhonetic?.DisplaySummary ?? "").Trim();
+
+        if (src.Length == 1 && tgt.Length == 1)
+        {
+            var sb = new StringBuilder();
+            sb.AppendLine(src[0].Replace("\n", "\r\n"));
+            if (!string.IsNullOrEmpty(srcPh)) sb.AppendLine(srcPh);
+            sb.AppendLine();
+            sb.Append(tgt[0].Replace("\n", "\r\n"));
+            if (!string.IsNullOrEmpty(tgtPh)) sb.Append("\r\n" + tgtPh);
+            return sb.ToString();
+        }
         if (src.Length == tgt.Length)
         {
             var sb = new StringBuilder();
@@ -896,11 +1100,17 @@ sealed class TranslationPanelWindow
                 sb.Append(tgt[i].Replace("\n", "\r\n"));
                 if (i < src.Length - 1) sb.Append("\r\n\r\n");
             }
+            if (!string.IsNullOrEmpty(srcPh)) sb.Append("\r\n\r\n原文注音：" + srcPh);
+            if (!string.IsNullOrEmpty(tgtPh)) sb.Append("\r\n译文注音：" + tgtPh);
             return sb.ToString();
         }
-        return source.Trim().Replace("\r\n", "\n").Replace("\n", "\r\n")
-            + "\r\n\r\n"
-            + translated.Trim().Replace("\r\n", "\n").Replace("\n", "\r\n");
+        var fallback = new StringBuilder();
+        fallback.AppendLine(source.Trim().Replace("\r\n", "\n").Replace("\n", "\r\n"));
+        if (!string.IsNullOrEmpty(srcPh)) fallback.AppendLine(srcPh);
+        fallback.AppendLine();
+        fallback.Append(translated.Trim().Replace("\r\n", "\n").Replace("\n", "\r\n"));
+        if (!string.IsNullOrEmpty(tgtPh)) fallback.Append("\r\n" + tgtPh);
+        return fallback.ToString();
     }
 
     void OpenDocument()
@@ -914,6 +1124,13 @@ sealed class TranslationPanelWindow
             PInvoke.SetWindowText(outputEdit, "");
             lastInputText = text;
             lastTranslatedText = "";
+            ClearPhonetic();
+            if (inputCollapsed)
+            {
+                inputCollapsed = false;
+                LayoutControls();
+                UpdateModeButtons();
+            }
             var ext = Path.GetExtension(path).ToLowerInvariant();
             currentFormat = ext is ".md" or ".markdown" ? TranslationFormat.Markdown
                 : ext is ".html" or ".htm" ? TranslationFormat.Html
@@ -931,30 +1148,6 @@ sealed class TranslationPanelWindow
         }
     }
 
-    void SaveOutput()
-    {
-        var text = string.IsNullOrEmpty(lastTranslatedText) ? ReadText(outputEdit) : lastTranslatedText;
-        if (string.IsNullOrWhiteSpace(text)) return;
-        var ext = lastOutputFormat.FileExtension();
-        var filter = lastOutputFormat switch
-        {
-            TranslationFormat.Html => "HTML 文件\0*.html\0全部文件\0*.*\0\0",
-            TranslationFormat.Markdown => "Markdown 文件\0*.md\0全部文件\0*.*\0\0",
-            _ => "文本文件\0*.txt\0全部文件\0*.*\0\0",
-        };
-        var path = ShowSaveDialog($"译文.{ext}", ext, filter);
-        if (string.IsNullOrEmpty(path)) return;
-        try
-        {
-            File.WriteAllText(path, text, Encoding.UTF8);
-            SetStatus($"已保存到 {Path.GetFileName(path)}");
-        }
-        catch (Exception ex)
-        {
-            SetStatus("保存失败：" + ex.Message);
-        }
-    }
-
     void CopyOutput()
     {
         var text = viewMode == ViewMode.Bilingual ? ReadText(outputEdit) : (string.IsNullOrEmpty(lastTranslatedText) ? ReadText(outputEdit) : lastTranslatedText);
@@ -967,13 +1160,327 @@ sealed class TranslationPanelWindow
     {
         if (running) CancelTranslation();
         ocrCts?.Cancel();
+        phoneticCts?.Cancel();
+        SpeechService.Stop();
         PInvoke.SetWindowText(inputEdit, "");
         PInvoke.SetWindowText(outputEdit, "");
         lastInputText = "";
         lastTranslatedText = "";
+        ClearPhonetic();
         SetStatus("");
         UpdateActionStates();
         PInvoke.SetFocus(inputEdit);
+    }
+
+    void RefreshAutomaticPhonetic(string sourceText, string translatedText, TranslationLanguage? sourceLang, TranslationLanguage targetLang)
+    {
+        phoneticCts?.Cancel();
+        phoneticCts = new CancellationTokenSource();
+        var ct = phoneticCts.Token;
+        int gen = ++phoneticGen;
+        _ = Task.Run(async () =>
+        {
+            var pair = await PhoneticService.LookupPairAsync(sourceText, translatedText, sourceLang, targetLang, ct);
+            Program.RunOnUi(() =>
+            {
+                if (Current != this || ct.IsCancellationRequested || gen != phoneticGen) return;
+                ApplyPhoneticPair(pair);
+            });
+        });
+    }
+
+    void ToggleOrLookupPhonetic()
+    {
+        if (currentSourcePhonetic != null || currentTargetPhonetic != null)
+        {
+            autoShowPhonetics = !autoShowPhonetics;
+            LayoutControls();
+            if (viewMode == ViewMode.Bilingual && !string.IsNullOrEmpty(lastTranslatedText))
+                RenderOutputForCurrentMode();
+            UpdateSpeechUi();
+            return;
+        }
+        var src = ReadText(inputEdit).Trim();
+        var tgt = (string.IsNullOrEmpty(lastTranslatedText) ? ReadText(outputEdit) : lastTranslatedText).Trim();
+        if (string.IsNullOrEmpty(src) && string.IsNullOrEmpty(tgt))
+        {
+            SetStatus("先输入或翻译内容后再查看音标");
+            return;
+        }
+        if (phoneticLoading) return;
+        phoneticLoading = true;
+        autoShowPhonetics = true;
+        phoneticCts?.Cancel();
+        phoneticCts = new CancellationTokenSource();
+        var ct = phoneticCts.Token;
+        int gen = ++phoneticGen;
+        var tgtLang = lastResolvedTarget;
+        var srcLang = TranslationLanguage.SavedSource;
+        SetStatus("正在生成双边音标与注音…");
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                var pair = await PhoneticService.LookupPairAsync(src, tgt, srcLang, tgtLang, ct);
+                var resolvedSrc = pair.Source;
+                var resolvedTgt = pair.Target;
+                if (resolvedSrc == null && !string.IsNullOrEmpty(src))
+                    resolvedSrc = await PhoneticService.LookupExplicitAsync(src, srcLang, ct);
+                if (resolvedTgt == null && !string.IsNullOrEmpty(tgt))
+                    resolvedTgt = await PhoneticService.LookupExplicitAsync(tgt, tgtLang, ct);
+                Program.RunOnUi(() =>
+                {
+                    if (Current != this) return;
+                    phoneticLoading = false;
+                    if (ct.IsCancellationRequested || gen != phoneticGen) return;
+                    if (resolvedSrc != null || resolvedTgt != null)
+                    {
+                        ApplyPhoneticPair(new BilingualPhonetics(resolvedSrc, resolvedTgt));
+                        SetStatus("已生成音标与注音");
+                    }
+                    else
+                    {
+                        SetStatus("暂未查到该内容的音标或注音");
+                    }
+                });
+            }
+            catch (Exception ex)
+            {
+                Program.RunOnUi(() =>
+                {
+                    if (Current != this) return;
+                    phoneticLoading = false;
+                    if (ct.IsCancellationRequested || gen != phoneticGen) return;
+                    SetStatus("获取音标失败：" + ex.Message);
+                });
+            }
+        });
+    }
+
+    void ApplyPhoneticPair(BilingualPhonetics pair)
+    {
+        currentSourcePhonetic = pair.Source;
+        currentTargetPhonetic = pair.Target;
+        PInvoke.SetWindowText(
+            srcPhoneticLabel,
+            pair.Source != null && !string.IsNullOrWhiteSpace(pair.Source.DisplaySummary)
+                ? $"{pair.Source.SourceLabel}：{pair.Source.DisplaySummary}"
+                : "");
+        PInvoke.SetWindowText(
+            phoneticLabel,
+            pair.Target != null && !string.IsNullOrWhiteSpace(pair.Target.DisplaySummary)
+                ? $"{pair.Target.SourceLabel}：{pair.Target.DisplaySummary}"
+                : "");
+        if (viewMode == ViewMode.Bilingual && !string.IsNullOrEmpty(lastTranslatedText))
+            RenderOutputForCurrentMode();
+        else
+            LayoutControls();
+        UpdateSpeechUi();
+    }
+
+    void ClearPhonetic()
+    {
+        phoneticCts?.Cancel();
+        phoneticGen++;
+        selLookupCts?.Cancel();
+        selLookupGen++;
+        selectedOutputSnippet = "";
+        ApplyPhoneticPair(new BilingualPhonetics(null, null));
+    }
+
+    void CopySourcePhonetic()
+    {
+        if (currentSourcePhonetic == null || string.IsNullOrWhiteSpace(currentSourcePhonetic.DisplaySummary)) return;
+        Program.WriteTextToClipboard(currentSourcePhonetic.DisplaySummary);
+        SetStatus("已复制原文音标");
+    }
+
+    void CopyPhonetic()
+    {
+        if (currentTargetPhonetic == null || string.IsNullOrWhiteSpace(currentTargetPhonetic.DisplaySummary)) return;
+        Program.WriteTextToClipboard(currentTargetPhonetic.DisplaySummary);
+        SetStatus("已复制译文音标");
+    }
+
+    static string? SelectedSlice(HWND edit)
+    {
+        uint start = 0, end = 0;
+        unsafe
+        {
+            PInvoke.SendMessage(edit, EmGetSel, (nuint)(&start), (nint)(&end));
+        }
+        if (end <= start) return null;
+        var full = ReadText(edit);
+        if (start > full.Length || end > full.Length) return null;
+        var slice = full[(int)start..(int)end].Trim();
+        return string.IsNullOrEmpty(slice) ? null : slice;
+    }
+
+    void RefreshOutputSelection()
+    {
+        var slice = SelectedSlice(outputEdit);
+        if (string.IsNullOrEmpty(slice) || slice.Length > 80 || slice.Contains('\n') || slice.Contains('\r'))
+        {
+            if (!string.IsNullOrEmpty(selectedOutputSnippet))
+            {
+                selectedOutputSnippet = "";
+                selLookupCts?.Cancel();
+                LayoutControls();
+                UpdateSpeechUi();
+            }
+            return;
+        }
+        if (slice == selectedOutputSnippet) return;
+        selectedOutputSnippet = slice;
+        LayoutControls();
+        UpdateSpeechUi();
+
+        if (slice.Length <= 36)
+        {
+            selLookupCts?.Cancel();
+            selLookupCts = new CancellationTokenSource();
+            var ct = selLookupCts.Token;
+            int gen = ++selLookupGen;
+            _ = Task.Run(async () =>
+            {
+                var info = await PhoneticService.LookupAutomaticAsync(slice, null, ct);
+                if (info == null) return;
+                Program.RunOnUi(() =>
+                {
+                    if (Current != this || ct.IsCancellationRequested || gen != selLookupGen || selectedOutputSnippet != slice) return;
+                    SetStatus($"「{slice}」{info.SourceLabel}：{info.DisplaySummary}");
+                });
+            });
+        }
+    }
+
+    void SpeakSelectionText(string word)
+    {
+        var trimmed = word.Trim();
+        if (string.IsNullOrEmpty(trimmed)) return;
+        var cached = PhoneticService.CachedYoudao(trimmed);
+        var url = SpeechService.EnglishAccent == "en-GB" ? cached?.UkAudioUrl : cached?.UsAudioUrl;
+        SpeechService.Toggle(trimmed, null, SpeechRole.PanelSelection, url);
+    }
+
+    void LookupSelectionPhoneticExplicit(string word)
+    {
+        var trimmed = word.Trim();
+        if (string.IsNullOrEmpty(trimmed)) return;
+        SetStatus($"正在查询「{trimmed}」音标…");
+        _ = Task.Run(async () =>
+        {
+            var info = await PhoneticService.LookupExplicitAsync(trimmed, null);
+            Program.RunOnUi(() =>
+            {
+                if (Current != this) return;
+                SetStatus(info != null ? $"「{trimmed}」{info.SourceLabel}：{info.DisplaySummary}" : $"暂未查到「{trimmed}」的音标");
+            });
+        });
+    }
+
+    void SpeakInput()
+    {
+        var selected = SelectedSlice(inputEdit);
+        var text = selected ?? ReadText(inputEdit).Trim();
+        if (string.IsNullOrEmpty(text))
+        {
+            SetStatus("先输入或粘贴要朗读的内容");
+            return;
+        }
+        var info = currentSourcePhonetic != null && string.Equals(currentSourcePhonetic.Text, text, StringComparison.OrdinalIgnoreCase)
+            ? currentSourcePhonetic : null;
+        var url = SpeechService.EnglishAccent == "en-GB" ? info?.UkAudioUrl : info?.UsAudioUrl;
+        SpeechService.Toggle(text, selected == null ? TranslationLanguage.SavedSource : null, SpeechRole.PanelSource, url);
+    }
+
+    void SpeakOutput()
+    {
+        if (!string.IsNullOrEmpty(selectedOutputSnippet))
+        {
+            SpeakSelectionText(selectedOutputSnippet);
+            return;
+        }
+        var text = (string.IsNullOrEmpty(lastTranslatedText) ? ReadText(outputEdit) : lastTranslatedText).Trim();
+        if (string.IsNullOrEmpty(text))
+        {
+            SetStatus("还没有可朗读的译文");
+            return;
+        }
+        var info = currentTargetPhonetic != null && string.Equals(currentTargetPhonetic.Text, text, StringComparison.OrdinalIgnoreCase)
+            ? currentTargetPhonetic : null;
+        var url = SpeechService.EnglishAccent == "en-GB" ? info?.UkAudioUrl : info?.UsAudioUrl;
+        SpeechService.Toggle(text, lastResolvedTarget, SpeechRole.PanelTarget, url);
+    }
+
+    void SpeakSourcePhoneticUs()
+    {
+        if (currentSourcePhonetic == null) return;
+        SpeechService.Toggle(
+            currentSourcePhonetic.Text,
+            TranslationLanguage.Resolve("en"),
+            SpeechRole.PanelSourcePhoneticUs,
+            currentSourcePhonetic.UsAudioUrl,
+            "en-US");
+    }
+
+    void SpeakSourcePhoneticUk()
+    {
+        if (currentSourcePhonetic == null) return;
+        SpeechService.Toggle(
+            currentSourcePhonetic.Text,
+            TranslationLanguage.Resolve("en"),
+            SpeechRole.PanelSourcePhoneticUk,
+            currentSourcePhonetic.UkAudioUrl,
+            "en-GB");
+    }
+
+    void SpeakPhoneticUs()
+    {
+        if (currentTargetPhonetic == null) return;
+        SpeechService.Toggle(
+            currentTargetPhonetic.Text,
+            TranslationLanguage.Resolve("en"),
+            SpeechRole.PanelPhoneticUs,
+            currentTargetPhonetic.UsAudioUrl,
+            "en-US");
+    }
+
+    void SpeakPhoneticUk()
+    {
+        if (currentTargetPhonetic == null) return;
+        SpeechService.Toggle(
+            currentTargetPhonetic.Text,
+            TranslationLanguage.Resolve("en"),
+            SpeechRole.PanelPhoneticUk,
+            currentTargetPhonetic.UkAudioUrl,
+            "en-GB");
+    }
+
+    unsafe void ShowSpeechOptionsMenu(int x, int y)
+    {
+        var menu = PInvoke.CreatePopupMenu();
+        var curAccent = SpeechService.EnglishAccent;
+        AddMenuItem(menu, 1, "美音 (en-US)", MENU_ITEM_FLAGS.MF_STRING | (curAccent == "en-US" ? MENU_ITEM_FLAGS.MF_CHECKED : 0));
+        AddMenuItem(menu, 2, "英音 (en-GB)", MENU_ITEM_FLAGS.MF_STRING | (curAccent == "en-GB" ? MENU_ITEM_FLAGS.MF_CHECKED : 0));
+        AddMenuItem(menu, 0, null);
+        var rate = SpeechService.SavedRate;
+        AddMenuItem(menu, 10, "0.8× 慢速", MENU_ITEM_FLAGS.MF_STRING | (Math.Abs(rate - 0.8f) < 0.05f ? MENU_ITEM_FLAGS.MF_CHECKED : 0));
+        AddMenuItem(menu, 11, "1.0× 正常", MENU_ITEM_FLAGS.MF_STRING | (Math.Abs(rate - 1.0f) < 0.05f ? MENU_ITEM_FLAGS.MF_CHECKED : 0));
+        AddMenuItem(menu, 12, "1.2× 较快", MENU_ITEM_FLAGS.MF_STRING | (Math.Abs(rate - 1.2f) < 0.05f ? MENU_ITEM_FLAGS.MF_CHECKED : 0));
+
+        PInvoke.SetForegroundWindow(Handle);
+        int cmd = PInvoke.TrackPopupMenuEx(menu, 0x0100, x, y, Handle, null);
+        PInvoke.DestroyMenu(menu);
+
+        switch (cmd)
+        {
+            case 1: SpeechService.EnglishAccent = "en-US"; SetStatus("英文发音已设为：美音 (en-US)"); break;
+            case 2: SpeechService.EnglishAccent = "en-GB"; SetStatus("英文发音已设为：英音 (en-GB)"); break;
+            case 10: SpeechService.SavedRate = 0.8f; SetStatus("朗读语速已设为 0.8×"); break;
+            case 11: SpeechService.SavedRate = 1.0f; SetStatus("朗读语速已设为 1.0×"); break;
+            case 12: SpeechService.SavedRate = 1.2f; SetStatus("朗读语速已设为 1.2×"); break;
+        }
     }
 
     void TogglePin()
@@ -1055,39 +1562,65 @@ sealed class TranslationPanelWindow
         return null;
     }
 
-    unsafe string? ShowSaveDialog(string defaultName, string defExt, string filter)
-    {
-        var fileBuf = new char[1024];
-        defaultName.CopyTo(0, fileBuf, 0, Math.Min(defaultName.Length, fileBuf.Length - 1));
-        fixed (char* pFile = fileBuf)
-        fixed (char* pFilter = filter)
-        fixed (char* pExt = defExt)
-        {
-            var ofn = new OPENFILENAMEW
-            {
-                lStructSize = (uint)Marshal.SizeOf<OPENFILENAMEW>(),
-                hwndOwner = Handle,
-                lpstrFilter = pFilter,
-                lpstrFile = pFile,
-                nMaxFile = (uint)fileBuf.Length,
-                lpstrDefExt = pExt,
-                Flags = OPEN_FILENAME_FLAGS.OFN_OVERWRITEPROMPT | OPEN_FILENAME_FLAGS.OFN_PATHMUSTEXIST,
-            };
-            if (PInvoke.GetSaveFileName(ref ofn))
-            {
-                int end = Array.IndexOf(fileBuf, '\0');
-                return new string(fileBuf, 0, end < 0 ? fileBuf.Length : end);
-            }
-        }
-        return null;
-    }
-
     void SubclassInputEdit(HWND edit)
     {
         EditOwners[edit] = this;
         var ptr = Marshal.GetFunctionPointerForDelegate(InputEditProcDelegate);
         var prev = PInvoke.SetWindowLongPtr(edit, WINDOW_LONG_PTR_INDEX.GWLP_WNDPROC, ptr);
         EditOriginals[edit] = Marshal.GetDelegateForFunctionPointer<WNDPROC>(prev);
+    }
+
+    void SubclassOutputEdit(HWND edit)
+    {
+        EditOwners[edit] = this;
+        var ptr = Marshal.GetFunctionPointerForDelegate(OutputEditProcDelegate);
+        var prev = PInvoke.SetWindowLongPtr(edit, WINDOW_LONG_PTR_INDEX.GWLP_WNDPROC, ptr);
+        EditOriginals[edit] = Marshal.GetDelegateForFunctionPointer<WNDPROC>(prev);
+    }
+
+    static unsafe LRESULT OutputEditWndProc(HWND hwnd, uint msg, WPARAM wParam, LPARAM lParam)
+    {
+        if (EditOwners.TryGetValue(hwnd, out var owner))
+        {
+            if (msg == WmContextMenu)
+            {
+                owner.RefreshOutputSelection();
+                var slice = SelectedSlice(hwnd);
+                if (!string.IsNullOrEmpty(slice) && slice.Length <= 80 && !slice.Contains('\n') && !slice.Contains('\r'))
+                {
+                    int sx = (short)(lParam.Value & 0xFFFF);
+                    int sy = (short)((lParam.Value >> 16) & 0xFFFF);
+                    if (sx == -1 && sy == -1)
+                    {
+                        PInvoke.GetCursorPos(out var pt);
+                        sx = pt.X;
+                        sy = pt.Y;
+                    }
+                    var clipped = slice.Length > 16 ? slice[..14] + "…" : slice;
+                    var menu = PInvoke.CreatePopupMenu();
+                    AddMenuItem(menu, 1, $"朗读「{clipped}」");
+                    AddMenuItem(menu, 2, $"查看「{clipped}」音标");
+                    AddMenuItem(menu, 0, null);
+                    AddMenuItem(menu, 3, "复制选中");
+                    PInvoke.SetForegroundWindow(owner.Handle);
+                    int cmd = PInvoke.TrackPopupMenuEx(menu, 0x0100, sx, sy, owner.Handle, null);
+                    PInvoke.DestroyMenu(menu);
+                    if (cmd == 1) owner.SpeakSelectionText(slice);
+                    else if (cmd == 2) owner.LookupSelectionPhoneticExplicit(slice);
+                    else if (cmd == 3) Program.WriteTextToClipboard(slice);
+                    return default;
+                }
+            }
+            var res = EditOriginals.TryGetValue(hwnd, out var origOut)
+                ? PInvoke.CallWindowProc(origOut, hwnd, msg, wParam, lParam)
+                : PInvoke.DefWindowProc(hwnd, msg, wParam, lParam);
+            if (msg is WmLButtonUp or WmKeyUp)
+                owner.RefreshOutputSelection();
+            return res;
+        }
+        return EditOriginals.TryGetValue(hwnd, out var orig)
+            ? PInvoke.CallWindowProc(orig, hwnd, msg, wParam, lParam)
+            : PInvoke.DefWindowProc(hwnd, msg, wParam, lParam);
     }
 
     static LRESULT InputEditWndProc(HWND hwnd, uint msg, WPARAM wParam, LPARAM lParam)
@@ -1097,7 +1630,8 @@ sealed class TranslationPanelWindow
             if (msg == WmKeyDown)
             {
                 bool ctrl = (PInvoke.GetKeyState(VkControl) & 0x8000) != 0;
-                if (ctrl && (int)wParam.Value == VkReturn)
+                bool shift = (PInvoke.GetKeyState(VkShift) & 0x8000) != 0;
+                if ((int)wParam.Value == VkReturn && (ctrl || !shift))
                 {
                     owner.StartOrCancelTranslation();
                     return default;
@@ -1110,6 +1644,12 @@ sealed class TranslationPanelWindow
                         return default;
                     }
                 }
+            }
+            if (msg == WmChar && (int)wParam.Value == VkReturn)
+            {
+                bool ctrl = (PInvoke.GetKeyState(VkControl) & 0x8000) != 0;
+                bool shift = (PInvoke.GetKeyState(VkShift) & 0x8000) != 0;
+                if (ctrl || !shift) return default;
             }
             if (msg == WmPaste)
             {
@@ -1156,11 +1696,39 @@ sealed class TranslationPanelWindow
                 if (!inputEdit.IsNull) PInvoke.SetFocus(inputEdit);
                 return default;
             case WmCtlColorStatic:
+                if ((HWND)lParam.Value == phoneticLabel || (HWND)lParam.Value == srcPhoneticLabel || (HWND)lParam.Value == submitHintLabel)
+                {
+                    PInvoke.SetBkMode(new HDC((nint)wParam.Value), BACKGROUND_MODE.TRANSPARENT);
+                    return new LRESULT((nint)cardBrush.Value);
+                }
                 PInvoke.SetBkMode(new HDC((nint)wParam.Value), BACKGROUND_MODE.TRANSPARENT);
                 return new LRESULT((nint)bgBrush.Value);
+            case WmContextMenu:
+                var ctxTarget = new HWND((nint)wParam.Value);
+                if (ctxTarget == readInputBtn || ctxTarget == speakOutputBtn)
+                {
+                    int sx = (short)(lParam.Value & 0xFFFF);
+                    int sy = (short)((lParam.Value >> 16) & 0xFFFF);
+                    if (sx == -1 && sy == -1)
+                    {
+                        PInvoke.GetWindowRect(ctxTarget, out var wr);
+                        sx = wr.left;
+                        sy = wr.bottom;
+                    }
+                    ShowSpeechOptionsMenu(sx, sy);
+                    return default;
+                }
+                break;
             case WmCtlColorEdit:
                 PInvoke.SetBkMode(new HDC((nint)wParam.Value), BACKGROUND_MODE.OPAQUE);
                 return new LRESULT((nint)cardBrush.Value);
+            case WmKeyDown:
+                if ((PInvoke.GetKeyState(VkControl) & 0x8000) != 0 && (int)wParam.Value == VkReturn)
+                {
+                    StartOrCancelTranslation();
+                    return default;
+                }
+                break;
             case WmCommand:
                 int id = (int)(wParam.Value & 0xFFFF);
                 int code = (int)((wParam.Value >> 16) & 0xFFFF);
@@ -1190,17 +1758,27 @@ sealed class TranslationPanelWindow
                             Program.SaveSettings();
                             return default;
                         case IdFormat: ShowFormatMenu(); return default;
-                        case IdTranslate: StartOrCancelTranslation(); return default;
                         case IdOpen: OpenDocument(); return default;
                         case IdClear: ClearAll(); return default;
-                        case IdSave: SaveOutput(); return default;
                         case IdCopy: CopyOutput(); return default;
+                        case IdSpeakInput: SpeakInput(); return default;
+                        case IdSpeakOutput: SpeakOutput(); return default;
+                        case IdPhonetic: ToggleOrLookupPhonetic(); return default;
+                        case IdPhoneticLabel: CopyPhonetic(); return default;
+                        case IdPhoneticUs: SpeakPhoneticUs(); return default;
+                        case IdPhoneticUk: SpeakPhoneticUk(); return default;
+                        case IdSrcPhoneticLabel: CopySourcePhonetic(); return default;
+                        case IdSrcPhoneticUs: SpeakSourcePhoneticUs(); return default;
+                        case IdSrcPhoneticUk: SpeakSourcePhoneticUk(); return default;
+                        case IdSelectionSpeak: SpeakSelectionText(selectedOutputSnippet); return default;
                     }
                 }
                 return default;
             case WmClose:
                 SaveFrame();
                 translateCts?.Cancel();
+                phoneticCts?.Cancel();
+                SpeechService.Stop();
                 running = false;
                 UpdateActionStates();
                 PInvoke.ShowWindow(Handle, SHOW_WINDOW_CMD.SW_HIDE);
@@ -1210,8 +1788,14 @@ sealed class TranslationPanelWindow
                 translateCts?.Cancel();
                 ocrCts?.Cancel();
                 modelCts?.Cancel();
+                phoneticCts?.Cancel();
+                selLookupCts?.Cancel();
+                SpeechService.StateChanged -= OnSpeechStateChanged;
+                SpeechService.Stop();
                 EditOwners.Remove(inputEdit);
                 EditOriginals.Remove(inputEdit);
+                EditOwners.Remove(outputEdit);
+                EditOriginals.Remove(outputEdit);
                 if (Current == this) Current = null;
                 if (!bgBrush.IsNull) PInvoke.DeleteObject(bgBrush);
                 if (!cardBrush.IsNull) PInvoke.DeleteObject(cardBrush);

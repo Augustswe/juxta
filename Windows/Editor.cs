@@ -31,6 +31,7 @@ sealed class Annotation
     public string Text = "";
     public float FontSize = 36;
     public bool Filled = true;
+    public float MaxWidth;
 
     public Annotation Clone()
     {
@@ -45,6 +46,7 @@ sealed class Annotation
             Text = Text,
             FontSize = FontSize,
             Filled = Filled,
+            MaxWidth = MaxWidth,
         };
     }
 }
@@ -54,6 +56,8 @@ sealed class ScreenshotEditor
 {
     const uint WmDestroy = 0x0002;
     const uint WmKeyDown = 0x0100;
+    const uint WmKeyUp = 0x0101;
+    const uint WmChar = 0x0102;
     const uint WmMouseMove = 0x0200;
     const uint WmLButtonDown = 0x0201;
     const uint WmLButtonUp = 0x0202;
@@ -62,9 +66,12 @@ sealed class ScreenshotEditor
     const uint WmMButtonUp = 0x0208;
     const uint WmMouseWheel = 0x020A;
     const uint WmMouseHWheel = 0x020E;
+    const uint WmPaste = 0x0302;
     const uint WmCommitEdit = 0x8001;
     const uint WmCancelEdit = 0x8002;
+    const uint WmResizeEdit = 0x8003;
     const uint WmSetFont = 0x0030;
+    const uint EmSetMargins = 0x00D3;
 
     const int VkReturn = 0x0D;
     const int VkEscape = 0x1B;
@@ -137,8 +144,8 @@ sealed class ScreenshotEditor
     OcrSidePanelWindow? ocrSidePanel;
     CancellationTokenSource? ocrCts;
 
-    sealed record TranslationBubble(RectangleF Box, string Text);
-    sealed record PlacedBubble(RectangleF Rect, string Text);
+    sealed record TranslationBubble(RectangleF Box, string Text, string SourceText);
+    sealed record PlacedBubble(RectangleF Rect, string Text, string SourceText);
     bool translationRunning;
     List<TranslationBubble> translationBubbles = [];
     List<PlacedBubble> placedBubbles = [];
@@ -176,6 +183,8 @@ sealed class ScreenshotEditor
     // inline text
     HWND activeEdit;
     PointF textAnchor;
+    PointF textCommitAnchor;
+    float textMaxWidthPx;
     float textFontPx = 36;
     Color activeTextColor = Color.Red;
     int editingTextIndex = -1;
@@ -329,9 +338,13 @@ sealed class ScreenshotEditor
             case WmCancelEdit:
                 CancelText();
                 return default;
+            case WmResizeEdit:
+                RelayoutTextEditor();
+                return default;
             case WmDestroy:
                 ocrCts?.Cancel();
                 translationCts?.Cancel();
+                SpeechService.Stop();
                 CloseOcrSidePanel();
                 CancelText();
                 if (Current == this) Current = null;
@@ -516,6 +529,7 @@ sealed class ScreenshotEditor
                 activeEditFont = replacement;
                 PInvoke.SendMessage(activeEdit, WmSetFont, new WPARAM((nuint)(nint)replacement.DangerousGetHandle()), 1);
                 previous?.Dispose();
+                RelayoutTextEditor();
             }
             catch
             {
@@ -739,20 +753,39 @@ sealed class ScreenshotEditor
             PointF p = P(a.Start);
             float fontPx = Math.Max(4f, a.FontSize * scale);
             using var font = TextFont(fontPx);
-            using var shadow = new SolidBrush(Color.FromArgb(150, 0, 0, 0));
             using var brush = new SolidBrush(color);
-            g.DrawString(a.Text, font, shadow, p.X + 1, p.Y + 2);
-            g.DrawString(a.Text, font, brush, p.X, p.Y);
+            using var fmt = TextStringFormat();
+            g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+            if (a.MaxWidth > 0)
+            {
+                var layoutRect = new RectangleF(p.X, p.Y, a.MaxWidth * scale + 2f, 10000f);
+                g.DrawString(a.Text, font, brush, layoutRect, fmt);
+            }
+            else
+            {
+                g.DrawString(a.Text, font, brush, p.X, p.Y, fmt);
+            }
         }
     }
 
-    SizeF MeasureText(string text, float fontPx)
+    static StringFormat TextStringFormat()
+    {
+        var fmt = new StringFormat(StringFormat.GenericTypographic);
+        fmt.FormatFlags |= StringFormatFlags.MeasureTrailingSpaces;
+        return fmt;
+    }
+
+    SizeF MeasureText(string text, float fontPx, float maxWidth = 0)
     {
         using var bmp = new Bitmap(1, 1);
         using var g = Graphics.FromImage(bmp);
+        g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
         using var font = TextFont(Math.Max(4f, fontPx));
-        var size = g.MeasureString(string.IsNullOrEmpty(text) ? " " : text, font);
-        return size;
+        using var fmt = TextStringFormat();
+        var sample = string.IsNullOrEmpty(text) ? " " : text;
+        if (maxWidth > 0)
+            return g.MeasureString(sample, font, new SizeF(maxWidth, 10000f), fmt);
+        return g.MeasureString(sample, font, PointF.Empty, fmt);
     }
 
     RectangleF BoundingBox(Annotation a)
@@ -782,7 +815,7 @@ sealed class ScreenshotEditor
                 float ppad = a.LineWidth / 2;
                 return RectangleF.FromLTRB(minX - ppad, minY - ppad, maxX + ppad, maxY + ppad);
             case AnnotationKind.Text:
-                var size = MeasureText(a.Text, a.FontSize);
+                var size = MeasureText(a.Text, a.FontSize, a.MaxWidth);
                 return new RectangleF(a.Start.X, a.Start.Y, size.Width, size.Height);
         }
         return RectangleF.Empty;
@@ -1219,6 +1252,96 @@ sealed class ScreenshotEditor
                 }
             }
         }
+        if (placedBubbles.Count > 0)
+        {
+            for (int i = placedBubbles.Count - 1; i >= 0; i--)
+            {
+                if (placedBubbles[i].Rect.Contains(point))
+                {
+                    ShowBubbleContextMenu(placedBubbles[i], point);
+                    return;
+                }
+            }
+        }
+    }
+
+    unsafe void ShowBubbleContextMenu(PlacedBubble bubble, PointF point)
+    {
+        var menu = PInvoke.CreatePopupMenu();
+        bool speaking = SpeechService.ActiveRole == SpeechRole.EditorBubble;
+        fixed (char* s1 = speaking ? "停止朗读" : "朗读译文")
+            PInvoke.AppendMenu(menu, MENU_ITEM_FLAGS.MF_STRING, 1, s1);
+        if (!string.IsNullOrWhiteSpace(bubble.SourceText))
+        {
+            fixed (char* s2 = "朗读原文")
+                PInvoke.AppendMenu(menu, MENU_ITEM_FLAGS.MF_STRING, 2, s2);
+        }
+        fixed (char* s3 = "查看音标 / 注音")
+            PInvoke.AppendMenu(menu, MENU_ITEM_FLAGS.MF_STRING, 3, s3);
+        fixed (char* s4 = "发送到翻译面板精查…")
+            PInvoke.AppendMenu(menu, MENU_ITEM_FLAGS.MF_STRING, 4, s4);
+        PInvoke.AppendMenu(menu, MENU_ITEM_FLAGS.MF_SEPARATOR, 0, default(PCWSTR));
+        fixed (char* s5 = "复制译文")
+            PInvoke.AppendMenu(menu, MENU_ITEM_FLAGS.MF_STRING, 5, s5);
+
+        int sx = windowX + (int)point.X;
+        int sy = windowY + (int)point.Y;
+        PInvoke.SetForegroundWindow(Handle);
+        int cmd = PInvoke.TrackPopupMenuEx(menu, 0x0100, sx, sy, Handle, null);
+        PInvoke.DestroyMenu(menu);
+
+        var srcTrimmed = bubble.SourceText.Trim();
+        switch (cmd)
+        {
+            case 1:
+                SpeechService.Toggle(bubble.Text, null, SpeechRole.EditorBubble);
+                break;
+            case 2:
+                SpeechService.Speak(srcTrimmed, null, SpeechRole.EditorBubble);
+                break;
+            case 3:
+            {
+                var target = PhoneticService.IsShortEnglishLookup(srcTrimmed) ? srcTrimmed : bubble.Text;
+                var lang = PhoneticService.IsShortEnglishLookup(srcTrimmed)
+                    ? TranslationLanguage.Resolve("en")
+                    : TranslationLanguage.EffectiveTarget(srcTrimmed);
+                LookupAndShowBubblePhonetic(target, lang);
+                break;
+            }
+            case 4:
+                TranslationPanelWindow.ShowWithText(string.IsNullOrEmpty(srcTrimmed) ? bubble.Text : srcTrimmed);
+                break;
+            case 5:
+                Program.WriteTextToClipboard(bubble.Text);
+                break;
+        }
+    }
+
+    void LookupAndShowBubblePhonetic(string target, TranslationLanguage? lang)
+    {
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                var info = await PhoneticService.LookupExplicitAsync(target, lang);
+                Program.RunOnUi(() =>
+                {
+                    if (Current != this) return;
+                    var msg = info != null
+                        ? $"{target}\n{info.SourceLabel}：{info.DisplaySummary}"
+                        : "暂未查到该内容的音标或注音";
+                    PInvoke.MessageBox(Handle, msg, "音标与注音", MESSAGEBOX_STYLE.MB_OK | MESSAGEBOX_STYLE.MB_ICONINFORMATION);
+                });
+            }
+            catch (Exception ex)
+            {
+                Program.RunOnUi(() =>
+                {
+                    if (Current == this)
+                        PInvoke.MessageBox(Handle, "查询音标失败：" + ex.Message, "音标与注音", MESSAGEBOX_STYLE.MB_OK | MESSAGEBOX_STYLE.MB_ICONERROR);
+                });
+            }
+        });
     }
 
     void HandleBarClick(string id, PointF point)
@@ -1816,6 +1939,7 @@ sealed class ScreenshotEditor
                     break;
             }
             copy.FontSize = newFont;
+            if (copy.MaxWidth > 0) copy.MaxWidth *= actual;
             copy.Start = new PointF(newLeft, newTop);
             return copy;
         }
@@ -2004,17 +2128,22 @@ sealed class ScreenshotEditor
 
     void OpenTextEditor(PointF anchor, string initial, float fontPx, float fontViewSize, Color color, int editingIndex)
     {
-        textAnchor = anchor;
+        var view = ToView(anchor);
+        int clampedViewX = Math.Clamp((int)MathF.Round(view.X), 4, Math.Max(4, panelW - 76));
+        float scale = Math.Max(0.0001f, displayScale);
+        textAnchor = new PointF((clampedViewX - imageOrigin.X) / scale, anchor.Y);
+        textCommitAnchor = textAnchor;
+        textMaxWidthPx = 0;
         textFontPx = fontPx;
         activeTextColor = color;
         editingTextIndex = editingIndex;
         activeTextFontViewSize = fontViewSize;
-        var view = ToView(anchor);
-        int sx = windowX + (int)MathF.Round(view.X);
-        int sy = windowY + (int)MathF.Round(view.Y) - 2;
-        int width = Math.Max(120, Math.Min(320, panelW - (int)MathF.Round(view.X) - 24));
-        int height = 30;
-        var style = WINDOW_STYLE.WS_POPUP | WINDOW_STYLE.WS_VISIBLE | (WINDOW_STYLE)0x0080u | WINDOW_STYLE.WS_BORDER;
+        int sx = windowX + clampedViewX;
+        int sy = windowY + (int)MathF.Round(view.Y);
+        int width = Math.Max(80, panelW - clampedViewX - 8);
+        int height = Math.Max(26, (int)MathF.Ceiling(fontViewSize * 1.4f));
+        // 多行无横向滚动，配合动态加宽与自动折行避免前半段隐藏
+        var style = WINDOW_STYLE.WS_POPUP | WINDOW_STYLE.WS_VISIBLE | (WINDOW_STYLE)0x0004u | WINDOW_STYLE.WS_BORDER;
         var edit = Program.CreateRawWindow(
             WINDOW_EX_STYLE.WS_EX_TOPMOST | WINDOW_EX_STYLE.WS_EX_TOOLWINDOW,
             "EDIT",
@@ -2024,9 +2153,10 @@ sealed class ScreenshotEditor
             Handle);
         if (edit.IsNull) return;
         activeEdit = edit;
+        PInvoke.SendMessage(edit, EmSetMargins, new WPARAM(3), 0);
         if (!string.IsNullOrEmpty(initial))
         {
-            PInvoke.SetWindowText(edit, initial);
+            PInvoke.SetWindowText(edit, initial.Replace("\r\n", "\n").Replace("\n", "\r\n"));
         }
         try
         {
@@ -2045,6 +2175,7 @@ sealed class ScreenshotEditor
             editOwners[edit] = this;
             editOriginals[edit] = Marshal.GetDelegateForFunctionPointer<WNDPROC>(old);
         }
+        RelayoutTextEditor();
         PInvoke.ShowWindow(edit, SHOW_WINDOW_CMD.SW_SHOW);
         PInvoke.SetForegroundWindow(Handle);
         PInvoke.SetFocus(edit);
@@ -2056,20 +2187,67 @@ sealed class ScreenshotEditor
         Render();
     }
 
+    void RelayoutTextEditor()
+    {
+        if (activeEdit == default) return;
+        float scale = Math.Max(0.0001f, displayScale);
+        float fontView = activeTextFontViewSize > 0 ? activeTextFontViewSize : TextFontView;
+        var view = ToView(textAnchor);
+        int viewX = (int)MathF.Round(view.X);
+        int viewY = (int)MathF.Round(view.Y);
+        int availableW = Math.Max(70, panelW - viewX - 8);
+        Span<char> buffer = stackalloc char[1024];
+        int len = PInvoke.GetWindowText(activeEdit, buffer);
+        string text = len > 0 ? new string(buffer[..Math.Min(len, buffer.Length)]).Replace("\r\n", "\n") : "";
+        var unwrapped = MeasureText(string.IsNullOrEmpty(text) ? "输入文字" : text, fontView, 0);
+        int minW = Math.Max(80, (int)MathF.Ceiling(MeasureText("输入文字", fontView, 0).Width) + 12);
+        int w;
+        int h;
+        if (unwrapped.Width + 12 <= availableW)
+        {
+            textMaxWidthPx = 0;
+            w = Math.Max(minW, (int)MathF.Ceiling(unwrapped.Width) + 12);
+            h = Math.Max(26, (int)MathF.Ceiling(unwrapped.Height) + 6);
+        }
+        else
+        {
+            textMaxWidthPx = availableW / scale;
+            var wrapped = MeasureText(text, fontView, availableW);
+            w = availableW;
+            h = Math.Max(26, (int)MathF.Ceiling(wrapped.Height) + 6);
+        }
+        int maxY = Math.Max(2, (int)canvasRect.Bottom - h);
+        int clampedY = Math.Min(viewY, maxY);
+        textCommitAnchor = new PointF((viewX - imageOrigin.X) / scale, (clampedY - imageOrigin.Y) / scale);
+        PInvoke.MoveWindow(activeEdit, windowX + viewX, windowY + clampedY, w, h, true);
+    }
+
     static LRESULT EditWndProc(HWND hwnd, uint msg, WPARAM wParam, LPARAM lParam)
     {
-        if (msg == WmKeyDown && editOwners.TryGetValue(hwnd, out var owner))
+        if (editOwners.TryGetValue(hwnd, out var owner))
         {
-            int vk = (int)wParam.Value;
-            if (vk == VkReturn)
+            if (msg == WmKeyDown)
             {
-                PInvoke.PostMessage(owner.Handle, WmCommitEdit, 0, 0);
+                int vk = (int)wParam.Value;
+                bool shift = (PInvoke.GetKeyState(VkShift) & 0x8000) != 0;
+                if (vk == VkReturn && !shift)
+                {
+                    PInvoke.PostMessage(owner.Handle, WmCommitEdit, 0, 0);
+                    return default;
+                }
+                if (vk == VkEscape)
+                {
+                    PInvoke.PostMessage(owner.Handle, WmCancelEdit, 0, 0);
+                    return default;
+                }
+            }
+            if (msg == WmChar && (int)wParam.Value == VkReturn && (PInvoke.GetKeyState(VkShift) & 0x8000) == 0)
+            {
                 return default;
             }
-            if (vk == VkEscape)
+            if (msg is WmKeyUp or WmChar or WmPaste)
             {
-                PInvoke.PostMessage(owner.Handle, WmCancelEdit, 0, 0);
-                return default;
+                PInvoke.PostMessage(owner.Handle, WmResizeEdit, 0, 0);
             }
         }
         if (editOriginals.TryGetValue(hwnd, out var original))
@@ -2086,7 +2264,10 @@ sealed class ScreenshotEditor
         activeEdit = default;
         Span<char> buffer = stackalloc char[1024];
         int len = PInvoke.GetWindowText(edit, buffer);
-        string text = len > 0 ? new string(buffer[..Math.Min(len, buffer.Length)]).Trim() : "";
+        string text = len > 0 ? new string(buffer[..Math.Min(len, buffer.Length)]).Replace("\r\n", "\n") : "";
+        bool isEmpty = string.IsNullOrWhiteSpace(text);
+        float maxW = textMaxWidthPx;
+        textMaxWidthPx = 0;
         int editingIndex = editingTextIndex;
         editingTextIndex = -1;
         editOwners.Remove(edit);
@@ -2097,22 +2278,30 @@ sealed class ScreenshotEditor
         if (editingIndex >= 0 && editingIndex < annotations.Count)
         {
             var original = annotations[editingIndex];
-            if (string.IsNullOrEmpty(text))
+            if (isEmpty)
             {
                 undoStack.Add(CloneAnnotations(annotations));
                 annotations.RemoveAt(editingIndex);
                 if (selectedIndex == editingIndex || selectedIndex >= annotations.Count)
                     selectedIndex = -1;
             }
-            else if (text != original.Text || activeTextColor.ToArgb() != original.Color.ToArgb() || MathF.Abs(textFontPx - original.FontSize) > 0.001f)
+            else if (text != original.Text
+                || activeTextColor.ToArgb() != original.Color.ToArgb()
+                || MathF.Abs(textFontPx - original.FontSize) > 0.001f
+                || MathF.Abs(maxW - original.MaxWidth) > 0.5f
+                || MathF.Abs(textCommitAnchor.X - original.Start.X) > 0.1f
+                || MathF.Abs(textCommitAnchor.Y - original.Start.Y) > 0.1f)
             {
                 undoStack.Add(CloneAnnotations(annotations));
                 annotations[editingIndex].Text = text;
                 annotations[editingIndex].Color = activeTextColor;
                 annotations[editingIndex].FontSize = textFontPx;
+                annotations[editingIndex].MaxWidth = maxW;
+                annotations[editingIndex].Start = textCommitAnchor;
+                annotations[editingIndex].End = textCommitAnchor;
             }
         }
-        else if (!string.IsNullOrEmpty(text))
+        else if (!isEmpty)
         {
             undoStack.Add(CloneAnnotations(annotations));
             annotations.Add(new Annotation
@@ -2120,10 +2309,11 @@ sealed class ScreenshotEditor
                 Kind = AnnotationKind.Text,
                 Color = activeTextColor,
                 LineWidth = Math.Max(1f, textFontPx * 0.12f),
-                Start = textAnchor,
-                End = textAnchor,
+                Start = textCommitAnchor,
+                End = textCommitAnchor,
                 Text = text,
                 FontSize = textFontPx,
+                MaxWidth = maxW,
             });
         }
         PInvoke.SetFocus(Handle);
@@ -2476,11 +2666,18 @@ sealed class ScreenshotEditor
     {
         var menu = PInvoke.CreatePopupMenu();
         string[] commonIds = { "zh-Hans", "zh-Hant", "en", "ja", "ko", "fr", "de", "es" };
+        bool isAuto = TranslationLanguage.IsAutoTarget;
         var curId = TranslationLanguage.SavedTarget.Id;
+        fixed (char* autoTxt = TranslationLanguage.AutoTargetTitle)
+        {
+            var autoFlags = MENU_ITEM_FLAGS.MF_STRING | (isAuto ? MENU_ITEM_FLAGS.MF_CHECKED : 0);
+            PInvoke.AppendMenu(menu, autoFlags, 99, autoTxt);
+        }
+        PInvoke.AppendMenu(menu, MENU_ITEM_FLAGS.MF_SEPARATOR, 0, default(PCWSTR));
         for (int i = 0; i < commonIds.Length; i++)
         {
             var lang = TranslationLanguage.All.First(l => l.Id == commonIds[i]);
-            var flags = MENU_ITEM_FLAGS.MF_STRING | (lang.Id == curId ? MENU_ITEM_FLAGS.MF_CHECKED : 0);
+            var flags = MENU_ITEM_FLAGS.MF_STRING | (!isAuto && lang.Id == curId ? MENU_ITEM_FLAGS.MF_CHECKED : 0);
             fixed (char* txt = lang.Title)
             {
                 PInvoke.AppendMenu(menu, flags, (nuint)(100 + i), txt);
@@ -2491,7 +2688,7 @@ sealed class ScreenshotEditor
         var others = TranslationLanguage.All.Where(l => !commonIds.Contains(l.Id)).ToArray();
         for (int i = 0; i < others.Length; i++)
         {
-            var flags = MENU_ITEM_FLAGS.MF_STRING | (others[i].Id == curId ? MENU_ITEM_FLAGS.MF_CHECKED : 0);
+            var flags = MENU_ITEM_FLAGS.MF_STRING | (!isAuto && others[i].Id == curId ? MENU_ITEM_FLAGS.MF_CHECKED : 0);
             fixed (char* txt = others[i].Title)
             {
                 PInvoke.AppendMenu(moreMenu, flags, (nuint)(200 + i), txt);
@@ -2513,7 +2710,13 @@ sealed class ScreenshotEditor
         int cmd = PInvoke.TrackPopupMenuEx(menu, 0x0100, pt.X, pt.Y, Handle, null);
         PInvoke.DestroyMenu(menu);
 
-        if (cmd >= 100 && cmd < 100 + commonIds.Length)
+        if (cmd == 99)
+        {
+            TranslationLanguage.SavedTargetTitle = TranslationLanguage.AutoTargetTitle;
+            TranslationPanelWindow.SyncTargetLanguage();
+            RestartInlineTranslation();
+        }
+        else if (cmd >= 100 && cmd < 100 + commonIds.Length)
         {
             TranslationLanguage.SavedTarget = TranslationLanguage.All.First(l => l.Id == commonIds[cmd - 100]);
             TranslationPanelWindow.SyncTargetLanguage();
@@ -2573,7 +2776,6 @@ sealed class ScreenshotEditor
         translationCts?.Cancel();
         translationCts = new CancellationTokenSource();
         var ct = translationCts.Token;
-        var target = TranslationLanguage.SavedTarget;
         var chosenLines = ocrMode && ocrSelected.Count > 0
             ? ocrSelected.OrderBy(i => i).Select(i => ocrLines[i]).ToList()
             : null;
@@ -2601,6 +2803,7 @@ sealed class ScreenshotEditor
                     Program.RunOnUi(() => { if (Current == this) ocrLines = lines; });
                 }
                 var blocks = WinOcr.TextBlocks(lines);
+                var target = TranslationLanguage.EffectiveTarget(string.Join("\n", blocks.Select(b => b.Text)));
                 var results = new List<TranslationBubble>();
                 if (backend.Config != null)
                 {
@@ -2608,7 +2811,7 @@ sealed class ScreenshotEditor
                     for (int i = 0; i < blocks.Count && i < translated.Count; i++)
                     {
                         if (!string.IsNullOrWhiteSpace(translated[i]))
-                            results.Add(new TranslationBubble(blocks[i].Box, translated[i].Trim()));
+                            results.Add(new TranslationBubble(blocks[i].Box, translated[i].Trim(), blocks[i].Text));
                     }
                     var snapshot = new List<TranslationBubble>(results);
                     Program.RunOnUi(() =>
@@ -2630,7 +2833,7 @@ sealed class ScreenshotEditor
                             AiMessage.System($"你是专业翻译助手。请把用户提供的文本翻译成{target.Prompt}。只输出译文本身，不要加任何解释或前缀。"),
                             AiMessage.User(AiMessagePart.FromText(block.Text)),
                         ], ct, backend.AllowHttp);
-                        results.Add(new TranslationBubble(block.Box, translated.Trim()));
+                        results.Add(new TranslationBubble(block.Box, translated.Trim(), block.Text));
                         var snapshot = new List<TranslationBubble>(results);
                         Program.RunOnUi(() =>
                         {
@@ -2679,6 +2882,7 @@ sealed class ScreenshotEditor
 
     void ClearTranslationBubbles()
     {
+        SpeechService.Stop();
         translationBubbles.Clear();
         placedBubbles.Clear();
         CollapseCanvasForTranslations();
@@ -2719,7 +2923,7 @@ sealed class ScreenshotEditor
         using var font = UiFont(12.5f);
 
         float needTop = 0, needLeft = 0, needRight = 0;
-        var desiredRects = new List<(RectangleF Rect, string Text)>();
+        var desiredRects = new List<(RectangleF Rect, string Text, string SourceText)>();
         foreach (var b in translationBubbles)
         {
             var srcRect = new RectangleF(
@@ -2748,7 +2952,7 @@ sealed class ScreenshotEditor
                 if (x < 8) needLeft = Math.Max(needLeft, 8 - x);
                 if (x + bw > panelW - 8) needRight = Math.Max(needRight, (x + bw) - (panelW - 8));
             }
-            desiredRects.Add((new RectangleF(x, y, bw, bh), b.Text));
+            desiredRects.Add((new RectangleF(x, y, bw, bh), b.Text, b.SourceText));
         }
 
         if (!fullScreen && translationBaseLayout.HasValue && (needTop > 0 || needLeft > 0 || needRight > 0))
@@ -2770,26 +2974,26 @@ sealed class ScreenshotEditor
             PInvoke.SetWindowPos(Handle, HWND.Null, windowX, windowY, panelW, panelH, SET_WINDOW_POS_FLAGS.SWP_NOZORDER);
 
             placedBubbles.Clear();
-            foreach (var (r, txt) in desiredRects)
+            foreach (var (r, txt, srcTxt) in desiredRects)
             {
                 var shifted = new RectangleF(
                     Math.Clamp(r.X + expandLeft, 6, Math.Max(6, panelW - r.Width - 6)),
                     Math.Clamp(r.Y + expandTop, 6, Math.Max(6, barY - r.Height - 4)),
                     r.Width,
                     r.Height);
-                placedBubbles.Add(new PlacedBubble(shifted, txt));
+                placedBubbles.Add(new PlacedBubble(shifted, txt, srcTxt));
             }
             return;
         }
 
-        foreach (var (r, txt) in desiredRects)
+        foreach (var (r, txt, srcTxt) in desiredRects)
         {
             var clamped = new RectangleF(
                 Math.Clamp(r.X, 6, Math.Max(6, panelW - r.Width - 6)),
                 Math.Clamp(r.Y, 6, Math.Max(6, barY - r.Height - 4)),
                 r.Width,
                 r.Height);
-            placedBubbles.Add(new PlacedBubble(clamped, txt));
+            placedBubbles.Add(new PlacedBubble(clamped, txt, srcTxt));
         }
     }
 

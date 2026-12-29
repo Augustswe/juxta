@@ -141,37 +141,49 @@ final class ScreenRecorder: NSObject {
         }
     }
 
-    /// 按屏幕上的前后顺序列出可录制的窗口（最前面的排最前），由鼠标指向的窗口决定选哪个。
-    static func windowCandidates(in content: SCShareableContent) -> [RecordingWindowSelector.Candidate] {
+    /// 按屏幕上的前后顺序列出可截取/录制的窗口（最前面的排最前），支持悬浮小窗口与浮图自身常规窗口。
+    static func windowCandidates(
+        in content: SCShareableContent,
+        excludingWindowIDs: Set<CGWindowID> = []
+    ) -> [RecordingWindowSelector.Candidate] {
         let ours = Bundle.main.bundleIdentifier
         var byID: [CGWindowID: SCWindow] = [:]
         for window in content.windows { byID[window.windowID] = window }
         guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
             return []
         }
+        let screenSizes = NSScreen.screens.map { $0.frame.size }
         var candidates: [RecordingWindowSelector.Candidate] = []
         var seen = Set<CGWindowID>()
         for info in list {
             guard let number = (info[kCGWindowNumber as String] as? NSNumber)?.uint32Value else { continue }
             let id = CGWindowID(number)
             guard seen.insert(id).inserted else { continue }
-            guard (info[kCGWindowLayer as String] as? NSNumber)?.intValue == 0 else { continue }
-            guard ((info[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1) > 0 else { continue }
+            guard !excludingWindowIDs.contains(id) else { continue }
+            let layer = (info[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0
+            // 0 = 普通窗口，1...19 = 置顶/悬浮小窗、模态面板等；>=20 为 Dock/菜单栏/弹窗菜单/遮罩。
+            guard layer >= 0, layer <= 19 else { continue }
+            guard ((info[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1) > 0.01 else { continue }
             guard let bounds = info[kCGWindowBounds as String] as? NSDictionary,
                   let x = (bounds["X"] as? NSNumber)?.doubleValue,
                   let y = (bounds["Y"] as? NSNumber)?.doubleValue,
                   let width = (bounds["Width"] as? NSNumber)?.doubleValue,
                   let height = (bounds["Height"] as? NSNumber)?.doubleValue else { continue }
             let frame = CGRect(x: x, y: y, width: width, height: height)
-            guard frame.width >= 80, frame.height >= 60 else { continue }
+            guard frame.width >= 24, frame.height >= 24 else { continue }
             guard let window = byID[id], window.isOnScreen,
                   let owner = window.owningApplication,
-                  !owner.bundleIdentifier.isEmpty, owner.bundleIdentifier != ours else { continue }
+                  !owner.bundleIdentifier.isEmpty else { continue }
             // 后台驱动、自动化工具会在最前面放一层看不见的全屏透明窗口，录它只会得到黑屏，不算可选窗口。
             guard let running = NSRunningApplication(processIdentifier: owner.processID),
                   running.activationPolicy != .prohibited else { continue }
             let app = owner.applicationName.trimmingCharacters(in: .whitespacesAndNewlines)
             let title = window.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if owner.bundleIdentifier == ours && title.isEmpty { continue }
+            if layer > 0 && title.isEmpty {
+                let coversScreen = screenSizes.contains { frame.width >= $0.width * 0.95 && frame.height >= $0.height * 0.95 }
+                if coversScreen { continue }
+            }
             let label: String
             if app.isEmpty {
                 label = title
@@ -352,6 +364,7 @@ private final class AVScreenRecorder: NSObject, @unchecked Sendable {
         session.beginConfiguration()
         input.capturesCursor = true
         input.minFrameDuration = CMTime(value: 1, timescale: 30)
+        input.scaleFactor = max(1, screen.backingScaleFactor)
         if let cropRect { input.cropRect = cropRect }
         guard session.canAddInput(input) else { throw NSError(domain: "local.tietu.pin", code: 4) }
         session.addInput(input)
@@ -459,6 +472,7 @@ private final class RecordingSession: @unchecked Sendable {
             AVVideoCodecKey: AVVideoCodecType.h264,
             AVVideoWidthKey: width,
             AVVideoHeightKey: height,
+            AVVideoScalingModeKey: AVVideoScalingModeResizeAspectFill,
         ]
         input = AVAssetWriterInput(mediaType: .video, outputSettings: settings)
         input.expectsMediaDataInRealTime = true

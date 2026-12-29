@@ -7,6 +7,7 @@ struct TranslationLanguage: Equatable {
     let prompt: String
 
     static let autoTitle = "自动检测"
+    static let autoTargetTitle = "自动（中英互译）"
     static let defaultTargetID = "zh-Hans"
 
     static let all: [TranslationLanguage] = [
@@ -83,11 +84,11 @@ struct TranslationLanguage: Equatable {
     ]
 
     static var sourceTitles: [String] { [autoTitle] + all.map(\.title) }
-    static var targetTitles: [String] { all.map(\.title) }
+    static var targetTitles: [String] { [autoTargetTitle] + all.map(\.title) }
 
     static func resolve(title: String) -> TranslationLanguage? {
         let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, trimmed != autoTitle else { return nil }
+        guard !trimmed.isEmpty, trimmed != autoTitle, trimmed != autoTargetTitle else { return nil }
         if let found = all.first(where: { $0.title == trimmed || $0.id == trimmed || $0.prompt == trimmed }) {
             return found
         }
@@ -103,17 +104,50 @@ struct TranslationLanguage: Equatable {
         resolve(title: savedSourceTitle)
     }
 
+    static var savedTargetTitle: String {
+        get { UserDefaults.standard.string(forKey: "translationTargetTitle") ?? autoTargetTitle }
+        set { UserDefaults.standard.set(newValue, forKey: "translationTargetTitle") }
+    }
+
+    static var isAutoTarget: Bool {
+        savedTargetTitle == autoTargetTitle
+    }
+
     static var savedTarget: TranslationLanguage {
         get {
-            if let title = UserDefaults.standard.string(forKey: "translationTargetTitle"),
-               let resolved = resolve(title: title) {
+            if let resolved = resolve(title: savedTargetTitle) {
                 return resolved
             }
             return all.first { $0.id == defaultTargetID } ?? all[0]
         }
         set {
-            UserDefaults.standard.set(newValue.title, forKey: "translationTargetTitle")
+            savedTargetTitle = newValue.title
         }
+    }
+
+    static func effectiveTarget(for inputText: String) -> TranslationLanguage {
+        if !isAutoTarget, let explicit = resolve(title: savedTargetTitle) {
+            return explicit
+        }
+        if containsChineseWithoutKana(inputText) {
+            return all.first { $0.id == "en" } ?? savedTarget
+        }
+        return all.first { $0.id == defaultTargetID } ?? savedTarget
+    }
+
+    static func containsChineseWithoutKana(_ text: String) -> Bool {
+        var hasHan = false
+        for scalar in text.unicodeScalars {
+            switch scalar.value {
+            case 0x3040...0x30FF, 0x31F0...0x31FF:
+                return false
+            case 0x4E00...0x9FFF, 0x3400...0x4DBF:
+                hasHan = true
+            default:
+                break
+            }
+        }
+        return hasHan
     }
 }
 

@@ -37,6 +37,9 @@ sealed class PickerOutcome
 sealed class ScreenshotPicker
 {
     const uint WmKeyDown = 0x0100;
+    const uint WmKeyUp = 0x0101;
+    const uint WmSysKeyDown = 0x0104;
+    const uint WmSysKeyUp = 0x0105;
     const uint WmMouseMove = 0x0200;
     const uint WmLButtonDown = 0x0201;
     const uint WmLButtonUp = 0x0202;
@@ -44,13 +47,21 @@ sealed class ScreenshotPicker
     const uint WmDestroy = 0x0002;
     const uint WmSetCursor = 0x0020;
 
+    const int VkMenu = 0x12;
     const int VkEscape = 0x1B;
+
+    [DllImport("user32.dll")]
+    static extern uint GetDpiForWindow(nint hwnd);
 
     sealed class WindowTarget
     {
         public HWND Handle;
         public Rectangle Bounds;
+        public Rectangle ParentBounds;
         public string Title = "";
+        public string? RegionTitle;
+        public bool IsOurs;
+        public bool IsSubRegion => RegionTitle != null;
     }
 
     public HWND Handle { get; }
@@ -92,6 +103,11 @@ sealed class ScreenshotPicker
         PInvoke.EnumWindows(enumProc, 0);
         GC.KeepAlive(enumProc);
 
+        if (mode == PickerMode.Screenshot)
+        {
+            EnrichVisualTargets();
+        }
+
         PInvoke.GetCursorPos(out var cursor);
         mouseScreen = new Point(cursor.X, cursor.Y);
         hovered = TargetAt(mouseScreen);
@@ -120,19 +136,24 @@ sealed class ScreenshotPicker
     unsafe BOOL EnumWindowCallback(HWND hwnd, LPARAM lParam)
     {
         if (hwnd.IsNull || hwnd == Handle || hwnd == Program.MessageWindow) return true;
+        if (ScreenshotEditor.Current is { } ed && hwnd == ed.Handle) return true;
         if (!PInvoke.IsWindowVisible(hwnd) || PInvoke.IsIconic(hwnd)) return true;
+
         uint pid = 0;
         PInvoke.GetWindowThreadProcessId(hwnd, &pid);
-        if (pid == Environment.ProcessId) return true;
+        bool isOurs = pid == Environment.ProcessId;
 
         long exStyle = PInvoke.GetWindowLongPtr(hwnd, WINDOW_LONG_PTR_INDEX.GWL_EXSTYLE);
-        if ((exStyle & 0x00000080) != 0) return true; // WS_EX_TOOLWINDOW
+        const long wsExToolWindow = 0x00000080L;
+        const long wsExNoActivate = 0x08000000L;
+        if ((exStyle & wsExNoActivate) != 0 && !isOurs) return true;
 
         Span<char> classBuf = stackalloc char[128];
         int classLen = PInvoke.GetClassName(hwnd, classBuf);
         string className = classLen > 0 ? new string(classBuf[..classLen]) : "";
         if (className is "Progman" or "WorkerW" or "Shell_TrayWnd" or "Shell_SecondaryTrayWnd"
-            or "Windows.UI.Core.CoreWindow" or "ApplicationManager_DesktopShellWindow" or "DV2ControlHost")
+            or "Windows.UI.Core.CoreWindow" or "ApplicationManager_DesktopShellWindow" or "DV2ControlHost"
+            or "NarratorHelperWindow" or "ForegroundStaging")
         {
             return true;
         }
@@ -147,16 +168,85 @@ sealed class ScreenshotPicker
         var extResult = PInvoke.DwmGetWindowAttribute(hwnd, (DWMWINDOWATTRIBUTE)9, &ext, (uint)sizeof(RECT));
         if ((int)extResult >= 0 && ext.right > ext.left && ext.bottom > ext.top)
             bounds = Rectangle.FromLTRB(ext.left, ext.top, ext.right, ext.bottom);
-        if (bounds.Width < 80 || bounds.Height < 60) return true;
+        if (bounds.Width < 24 || bounds.Height < 24) return true;
         if (!bounds.IntersectsWith(virtualScreen)) return true;
 
         Span<char> titleBuf = stackalloc char[256];
         int titleLen = PInvoke.GetWindowText(hwnd, titleBuf);
         string title = titleLen > 0 ? new string(titleBuf[..titleLen]).Trim() : "";
-        if (title.Length == 0) return true;
+        if (isOurs && title.Length == 0) return true;
+        if ((exStyle & wsExToolWindow) != 0 && title.Length == 0 && !isOurs) return true;
+        if (title.Length == 0) title = className.Length > 0 ? className : "窗口";
 
-        targets.Add(new WindowTarget { Handle = hwnd, Bounds = bounds, Title = title });
+        targets.Add(new WindowTarget
+        {
+            Handle = hwnd,
+            Bounds = bounds,
+            ParentBounds = bounds,
+            Title = title,
+            IsOurs = isOurs,
+        });
         return true;
+    }
+
+    static bool AltHeld => (PInvoke.GetKeyState(VkMenu) & 0x8000) != 0;
+
+    void EnrichVisualTargets()
+    {
+        if (targets.Count == 0) return;
+        var enriched = new List<WindowTarget>(targets.Count * 2);
+        var frontFrames = new List<Rectangle>();
+        int analyzed = 0;
+
+        foreach (var win in targets)
+        {
+            var visible = Rectangle.Intersect(win.Bounds, virtualScreen);
+            if (!win.IsOurs && analyzed < 8 && visible.Width > 0 && visible.Height > 0)
+            {
+                float scale = 1f;
+                unsafe
+                {
+                    try
+                    {
+                        uint dpi = GetDpiForWindow((nint)win.Handle.Value);
+                        if (dpi >= 96) scale = dpi / 96f;
+                    }
+                    catch
+                    {
+                    }
+                }
+                bool occludedMostly = frontFrames.Any(front =>
+                {
+                    var inter = Rectangle.Intersect(front, visible);
+                    return inter.Width > 0 && inter.Height > 0
+                        && (long)inter.Width * inter.Height >= (long)visible.Width * visible.Height * 9 / 10;
+                });
+                if (!occludedMostly && visible.Width >= 240 * scale && visible.Height >= 160 * scale)
+                {
+                    analyzed++;
+                    var regions = VisualRegionDetector.Detect(snapshot, virtualScreen.Location, win.Bounds, scale);
+                    foreach (var r in regions)
+                    {
+                        var center = new Point(r.Bounds.X + r.Bounds.Width / 2, r.Bounds.Y + r.Bounds.Height / 2);
+                        if (frontFrames.Any(front => front.Contains(center))) continue;
+                        enriched.Add(new WindowTarget
+                        {
+                            Handle = win.Handle,
+                            Bounds = r.Bounds,
+                            ParentBounds = win.Bounds,
+                            Title = win.Title,
+                            RegionTitle = r.Title,
+                            IsOurs = win.IsOurs,
+                        });
+                    }
+                }
+            }
+            enriched.Add(win);
+            frontFrames.Add(win.Bounds);
+        }
+
+        targets.Clear();
+        targets.AddRange(enriched);
     }
 
     WindowTarget? TargetAt(Point screenPoint)
@@ -216,6 +306,20 @@ sealed class ScreenshotPicker
                 if ((int)wParam.Value == VkEscape)
                 {
                     Cancel();
+                    return default;
+                }
+                if ((int)wParam.Value == VkMenu)
+                {
+                    Render();
+                    return default;
+                }
+                break;
+            case WmKeyUp:
+            case WmSysKeyDown:
+            case WmSysKeyUp:
+                if ((int)wParam.Value == VkMenu)
+                {
+                    Render();
                     return default;
                 }
                 break;
@@ -295,7 +399,7 @@ sealed class ScreenshotPicker
             }
             else if (hovered != null)
             {
-                var rect = hovered.Bounds;
+                var rect = (AltHeld && hovered.IsSubRegion) ? hovered.ParentBounds : hovered.Bounds;
                 rect.Intersect(Rectangle.FromLTRB(
                     virtualScreen.Left, virtualScreen.Top,
                     virtualScreen.Right, virtualScreen.Bottom));
@@ -345,7 +449,20 @@ sealed class ScreenshotPicker
         string hint;
         if (dragging) hint = "拖动框选，Esc 取消";
         else if (hovered != null)
-            hint = mode == PickerMode.Record ? "单击录制这个窗口，拖动框选录制区域" : "单击截取窗口，拖动框选区域";
+        {
+            if (mode == PickerMode.Record)
+            {
+                hint = "单击录制这个窗口，拖动框选录制区域";
+            }
+            else if (hovered.IsSubRegion)
+            {
+                hint = AltHeld ? "单击截取整个窗口，拖动框选" : $"单击截取{hovered.RegionTitle}，拖动框选 · Alt 截整窗";
+            }
+            else
+            {
+                hint = "单击截取窗口，拖动框选区域";
+            }
+        }
         else
             hint = mode == PickerMode.Record ? "单击窗口或拖动框选录制范围，Esc 取消" : "单击窗口截取，拖动框选区域，Esc 取消";
 
@@ -404,7 +521,28 @@ sealed class ScreenshotPicker
 
     void FinishWindow(WindowTarget target)
     {
-        var (image, trimmedBounds) = CaptureWindow(target.Handle, target.Bounds);
+        if (target.IsSubRegion && !AltHeld)
+        {
+            var clipped = Rectangle.Intersect(target.Bounds, virtualScreen);
+            if (clipped.Width >= 1 && clipped.Height >= 1)
+            {
+                var local = LocalRect(clipped);
+                var crop = snapshot.Clone(local, PixelFormat.Format32bppArgb);
+                Finish(new PickerOutcome
+                {
+                    Kind = PickerResultKind.Window,
+                    Image = crop,
+                    Bounds = clipped,
+                    Title = string.IsNullOrWhiteSpace(target.Title)
+                        ? target.RegionTitle!
+                        : $"{target.Title} · {target.RegionTitle}",
+                    Window = target.Handle,
+                });
+                return;
+            }
+        }
+        var captureBounds = target.IsSubRegion ? target.ParentBounds : target.Bounds;
+        var (image, trimmedBounds) = CaptureWindow(target.Handle, captureBounds);
         var outcome = new PickerOutcome
         {
             Kind = PickerResultKind.Window,

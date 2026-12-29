@@ -446,6 +446,7 @@ static class AiClient
 sealed record TranslationLanguage(string Id, string Title, string Prompt)
 {
     public const string AutoTitle = "自动检测";
+    public const string AutoTargetTitle = "自动（中英互译）";
     public const string DefaultTargetId = "zh-Hans";
 
     public static readonly TranslationLanguage[] All =
@@ -523,12 +524,12 @@ sealed record TranslationLanguage(string Id, string Title, string Prompt)
     ];
 
     public static string[] SourceTitles => [AutoTitle, .. All.Select(l => l.Title)];
-    public static string[] TargetTitles => [.. All.Select(l => l.Title)];
+    public static string[] TargetTitles => [AutoTargetTitle, .. All.Select(l => l.Title)];
 
     public static TranslationLanguage? Resolve(string? title)
     {
         var trimmed = (title ?? "").Trim();
-        if (string.IsNullOrEmpty(trimmed) || trimmed == AutoTitle) return null;
+        if (string.IsNullOrEmpty(trimmed) || trimmed == AutoTitle || trimmed == AutoTargetTitle) return null;
         var found = All.FirstOrDefault(l => l.Title == trimmed || l.Id == trimmed || l.Prompt == trimmed);
         return found ?? new TranslationLanguage($"custom:{trimmed}", trimmed, trimmed);
     }
@@ -545,19 +546,48 @@ sealed record TranslationLanguage(string Id, string Title, string Prompt)
 
     public static TranslationLanguage? SavedSource => Resolve(SavedSourceTitle);
 
-    public static TranslationLanguage SavedTarget
+    public static string SavedTargetTitle
     {
-        get => Resolve(Program.Settings.TranslationTargetTitle) ?? All[0];
+        get => string.IsNullOrWhiteSpace(Program.Settings.TranslationTargetTitle) ? AutoTargetTitle : Program.Settings.TranslationTargetTitle;
         set
         {
-            Program.Settings.TranslationTargetTitle = value.Title;
+            Program.Settings.TranslationTargetTitle = string.IsNullOrWhiteSpace(value) ? AutoTargetTitle : value.Trim();
             Program.SaveSettings();
         }
+    }
+
+    public static bool IsAutoTarget => SavedTargetTitle == AutoTargetTitle;
+
+    public static TranslationLanguage SavedTarget
+    {
+        get => Resolve(SavedTargetTitle) ?? All[0];
+        set => SavedTargetTitle = value.Title;
+    }
+
+    public static TranslationLanguage EffectiveTarget(string inputText)
+    {
+        if (!IsAutoTarget && Resolve(SavedTargetTitle) is { } explicitTarget)
+            return explicitTarget;
+        if (ContainsChineseWithoutKana(inputText))
+            return All.First(l => l.Id == "en");
+        return All[0];
+    }
+
+    public static bool ContainsChineseWithoutKana(string text)
+    {
+        bool hasHan = false;
+        foreach (var ch in text)
+        {
+            if ((ch >= '\u3040' && ch <= '\u30FF') || (ch >= '\u31F0' && ch <= '\u31FF')) return false;
+            if ((ch >= '\u4E00' && ch <= '\u9FFF') || (ch >= '\u3400' && ch <= '\u4DBF')) hasHan = true;
+        }
+        return hasHan;
     }
 
     public static string ShortCode(string title) => title switch
     {
         AutoTitle => "自动",
+        AutoTargetTitle => "自动",
         "简体中文" => "中",
         "繁體中文" => "繁",
         "英语（English）" => "EN",
@@ -574,6 +604,7 @@ sealed record TranslationLanguage(string Id, string Title, string Prompt)
     public static string DisplayName(string title)
     {
         if (title == AutoTitle) return "自动检测";
+        if (title == AutoTargetTitle) return "自动（中英互译）";
         int idx = title.IndexOf('（');
         return idx > 0 ? title[..idx] : title;
     }

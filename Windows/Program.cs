@@ -66,6 +66,8 @@ sealed class AppSettings
     public bool TranslationAutoTranslateOnPaste { get; set; }
     public bool TranslationPanelPinned { get; set; } = true;
     public int[]? TranslationPanelRect { get; set; }
+    public float SpeechRate { get; set; } = 1.0f;
+    public string SpeechEnglishAccent { get; set; } = "en-US";
     public string LastUpdateNotifiedVersion { get; set; } = "";
     public Dictionary<int, HotkeyBinding> Hotkeys { get; set; } = [];
 }

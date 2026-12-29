@@ -240,10 +240,13 @@ private final class SubtleIconButton: NSButton {
     }
 }
 
-private final class TranslationInputTextView: NSTextView {
+final class TranslationInputTextView: NSTextView {
     var onPasteAction: (() -> Void)?
     var onPasteImage: ((CGImage) -> Void)?
     var onSubmitShortcut: (() -> Void)?
+    var onTypingStateChange: ((Bool) -> Void)?
+
+    private(set) var isTypingActive = false
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
@@ -254,6 +257,44 @@ private final class TranslationInputTextView: NSTextView {
         return super.performKeyEquivalent(with: event)
     }
 
+    override func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
+        let incomingNonEmpty: Bool
+        if let text = string as? String {
+            incomingNonEmpty = !text.isEmpty
+        } else if let attr = string as? NSAttributedString {
+            incomingNonEmpty = attr.length > 0
+        } else {
+            incomingNonEmpty = false
+        }
+        isTypingActive = incomingNonEmpty
+        onTypingStateChange?(incomingNonEmpty)
+        super.setMarkedText(string, selectedRange: selectedRange, replacementRange: replacementRange)
+        let active = hasMarkedText()
+        if isTypingActive != active {
+            isTypingActive = active
+            onTypingStateChange?(active)
+        }
+    }
+
+    override func unmarkText() {
+        super.unmarkText()
+        let active = hasMarkedText()
+        isTypingActive = active
+        onTypingStateChange?(active)
+    }
+
+    override func insertText(_ string: Any, replacementRange: NSRange) {
+        super.insertText(string, replacementRange: replacementRange)
+        isTypingActive = hasMarkedText()
+        onTypingStateChange?(isTypingActive)
+    }
+
+    override func didChangeText() {
+        super.didChangeText()
+        isTypingActive = hasMarkedText()
+        onTypingStateChange?(isTypingActive)
+    }
+
     override func keyDown(with event: NSEvent) {
         if (event.keyCode == 36 || event.keyCode == 76), !hasMarkedText() {
             let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
@@ -262,7 +303,25 @@ private final class TranslationInputTextView: NSTextView {
                 return
             }
         }
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        let isTypingKey = !flags.contains(.command)
+            && !flags.contains(.control)
+            && !(event.charactersIgnoringModifiers ?? "").isEmpty
+            && event.keyCode != 53
+            && event.keyCode != 51
+            && event.keyCode != 117
+            && event.keyCode != 48
+            && !(123...126).contains(event.keyCode)
+        if isTypingKey {
+            isTypingActive = true
+            onTypingStateChange?(true)
+        }
         super.keyDown(with: event)
+        let active = hasMarkedText()
+        if isTypingActive != active {
+            isTypingActive = active
+            onTypingStateChange?(active)
+        }
     }
 
     override func paste(_ sender: Any?) {
@@ -785,6 +844,9 @@ final class TranslationPanelController: NSObject, NSWindowDelegate, NSTextViewDe
         inputView.onSubmitShortcut = { [weak self] in
             self?.toggleTranslationShortcut()
         }
+        inputView.onTypingStateChange = { [weak self] _ in
+            self?.updatePlaceholders()
+        }
         inputScroll.translatesAutoresizingMaskIntoConstraints = false
 
         let outputScroll = makeOutputTextView()
@@ -903,8 +965,8 @@ final class TranslationPanelController: NSObject, NSWindowDelegate, NSTextViewDe
         inputStack.spacing = 0
         inputStack.translatesAutoresizingMaskIntoConstraints = false
 
-        inputCard.addSubview(inputStack)
         inputCard.addSubview(inputPlaceholder)
+        inputCard.addSubview(inputStack)
         inputCard.addSubview(readInputButton)
         inputCard.addSubview(inputInlineActions)
 
@@ -961,8 +1023,8 @@ final class TranslationPanelController: NSObject, NSWindowDelegate, NSTextViewDe
             self.speakSelectionText(self.selectedOutputSnippet)
         }
 
-        outputCard.addSubview(outputStack)
         outputCard.addSubview(outputPlaceholder)
+        outputCard.addSubview(outputStack)
         outputCard.addSubview(selectionSpeakButton)
 
         cardsStack = NSStackView(views: [inputCard, outputCard])
@@ -1795,6 +1857,7 @@ final class TranslationPanelController: NSObject, NSWindowDelegate, NSTextViewDe
         ocrTask?.cancel()
         phoneticTask?.cancel()
         SpeechService.shared.stop()
+        inputView.unmarkText()
         inputView.string = ""
         outputView.string = ""
         lastInputText = ""
@@ -2284,7 +2347,8 @@ final class TranslationPanelController: NSObject, NSWindowDelegate, NSTextViewDe
     }
 
     private func updatePlaceholders() {
-        inputPlaceholder?.isHidden = !inputView.string.isEmpty
+        let hasInputOrComposition = !inputView.string.isEmpty || inputView.hasMarkedText() || inputView.isTypingActive
+        inputPlaceholder?.isHidden = hasInputOrComposition
         let src = Self.displayLanguageName(TranslationLanguage.savedSourceTitle)
         let tgt = Self.displayLanguageName(TranslationLanguage.savedTargetTitle)
         outputPlaceholder?.stringValue = running

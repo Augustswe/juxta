@@ -1528,6 +1528,7 @@ static class UpdateChecker
             if (!IsNewer(latest, Program.AppVersion))
             {
                 AvailableVersion = null;
+                Program.RunOnUi(() => Program.RefreshTrayUpdateState());
                 if (userInitiated)
                 {
                     Program.RunOnUi(() => Windows.Win32.PInvoke.MessageBox(
@@ -1549,12 +1550,18 @@ static class UpdateChecker
             availableNotes = notes;
             availableDownload = dl;
             availablePackageUrl = winUrl;
+            Program.RunOnUi(() => Program.RefreshTrayUpdateState());
 
             if (userInitiated || Program.Settings.LastUpdateNotifiedVersion != latest)
             {
                 Program.Settings.LastUpdateNotifiedVersion = latest;
                 Program.SaveSettings();
-                Program.RunOnUi(() => Present(latest, notes, dl, winUrl));
+                Program.RunOnUi(() =>
+                {
+                    Program.RefreshTrayUpdateState();
+                    Program.ShowUpdateBalloon(latest, notes);
+                    Present(latest, notes, dl, winUrl);
+                });
             }
         }
         catch (Exception ex)

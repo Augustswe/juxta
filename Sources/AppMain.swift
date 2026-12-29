@@ -79,6 +79,7 @@ private enum SingleInstanceGuard {
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem!
+    private var updateBadgeView: NSView?
     private let menu = NSMenu()
     private var hotkeySettings: HotkeySettingsController?
     private let helpController = HelpWindowController()
@@ -109,6 +110,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             button.image = image
             button.toolTip = AppInfo.name
         }
+        setupUpdateBadge()
+        UpdateChecker.shared.onAvailabilityChange = { [weak self] update in
+            self?.refreshUpdateBadge(update)
+        }
+        refreshUpdateBadge(UpdateChecker.shared.availableUpdate)
         menu.delegate = self
         statusItem.menu = menu
         rebuildMenu()
@@ -127,6 +133,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
             case .capture:
                 CaptureHub.shared.captureRegion()
+            case .captureBlock:
+                CaptureHub.shared.captureRegion(includeSubRegions: true)
             case .captureScreen:
                 CaptureHub.shared.captureFullScreen()
             case .record:
@@ -169,6 +177,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             showHelp(firstLaunch: true, launch: true)
         }
         if !CommandLine.arguments.contains("--no-update-check") {
+            UpdateChecker.shared.startPeriodicChecks()
             Task { @MainActor in
                 try? await Task.sleep(nanoseconds: 3_000_000_000)
                 UpdateChecker.shared.checkOnLaunch()
@@ -183,6 +192,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             ScreenRecorder.shared.stop()
         }
         CaptureHub.shared.stop()
+        UpdateChecker.shared.stopPeriodicChecks()
+    }
+
+    private func setupUpdateBadge() {
+        guard let button = statusItem.button else { return }
+        let badge = UpdateBadgeDotView()
+        badge.wantsLayer = true
+        badge.layer?.backgroundColor = NSColor.systemRed.cgColor
+        badge.layer?.cornerRadius = 4
+        badge.layer?.borderWidth = 1
+        badge.layer?.borderColor = NSColor.windowBackgroundColor.cgColor
+        badge.isHidden = true
+        button.addSubview(badge)
+        updateBadgeView = badge
+    }
+
+    private func refreshUpdateBadge(_ update: AppUpdate?) {
+        guard let button = statusItem.button else { return }
+        button.layoutSubtreeIfNeeded()
+        if let update {
+            let dot: CGFloat = 8
+            let rawSize = button.bounds.size
+            let size = rawSize.width > 1 && rawSize.height > 1 ? rawSize : NSSize(width: 24, height: 22)
+            let y = button.isFlipped ? 2 : max(2, size.height - dot - 2)
+            updateBadgeView?.frame = NSRect(x: max(0, size.width - dot - 2), y: y, width: dot, height: dot)
+            updateBadgeView?.isHidden = false
+            button.toolTip = "\(AppInfo.name) · 发现新版本 v\(update.version)"
+        } else {
+            updateBadgeView?.isHidden = true
+            button.toolTip = AppInfo.name
+        }
+        button.needsDisplay = true
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
@@ -300,6 +341,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func rebuildMenu() {
         menu.removeAllItems()
         add(labeled("截图", .capture), action: #selector(capture))
+        add(labeled("区块截图", .captureBlock), action: #selector(captureBlock))
         add(labeled("截取整个屏幕", .captureScreen), action: #selector(captureScreen))
         add(labeled("贴上最近的图片", .pin), action: #selector(pinLatest))
         let recordTitle = ScreenRecorder.shared.isRecording ? "停止录制屏幕" : "开始录制…"
@@ -478,6 +520,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func pinLatest() { CaptureHub.shared.pinLatest() }
     @objc private func capture() { CaptureHub.shared.captureRegion() }
+    @objc private func captureBlock() { CaptureHub.shared.captureRegion(includeSubRegions: true) }
     @objc private func captureScreen() { CaptureHub.shared.captureFullScreen() }
     @objc private func toggleRecording() { ScreenRecorder.shared.toggle() }
     @objc private func toggleHidden() { PinManager.shared.toggleHidden() }
@@ -591,6 +634,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func showHelp(firstLaunch: Bool, launch: Bool = false) {
         helpController.show(firstLaunch: firstLaunch, launch: launch)
     }
+}
+
+private final class UpdateBadgeDotView: NSView {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
 }
 
 private func runSelfTest() -> Int32 {

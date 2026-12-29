@@ -22,8 +22,9 @@ final class HotkeySettingsController: NSObject, NSWindowDelegate {
 
     private func ensureWindow() -> NSWindow {
         if let window { return window }
+        let windowHeight = max(600, CGFloat(HotkeyCenter.Action.allCases.count * 38 + 152))
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 480, height: 600),
+            contentRect: NSRect(x: 0, y: 0, width: 480, height: windowHeight),
             styleMask: [.titled, .closable],
             backing: .buffered,
             defer: false

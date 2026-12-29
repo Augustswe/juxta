@@ -112,6 +112,88 @@ enum NoteSelfTest {
         failures += editingChecks()
         failures += historyOrderChecks()
         failures += visualRegionChecks()
+        failures += editorCropChecks()
+        failures += translationPlaceholderChecks()
+        failures += updateCheckerChecks()
+        return failures
+    }
+
+    private static func updateCheckerChecks() -> [String] {
+        var failures: [String] = []
+        if !UpdateChecker.isNewer("1.3.8", than: "1.3.7") {
+            failures.append("update compare: 1.3.8 should be newer than 1.3.7")
+        }
+        if UpdateChecker.isNewer("1.3.7", than: "1.3.7") {
+            failures.append("update compare: equal versions should not be newer")
+        }
+        if UpdateChecker.compare("1.10.0", "1.9.9") <= 0 {
+            failures.append("update compare: 1.10.0 should be newer than 1.9.9")
+        }
+        return failures
+    }
+
+    private static func translationPlaceholderChecks() -> [String] {
+        var failures: [String] = []
+        let tv = TranslationInputTextView(frame: NSRect(x: 0, y: 0, width: 320, height: 100))
+        var states: [Bool] = []
+        tv.onTypingStateChange = { active in
+            states.append(active)
+        }
+        tv.setMarkedText("fanyi", selectedRange: NSRange(location: 5, length: 0), replacementRange: NSRange(location: NSNotFound, length: 0))
+        if !tv.hasMarkedText() || !tv.isTypingActive || states.first != true {
+            failures.append("translation IME marked text did not hide placeholder: hasMarked=\(tv.hasMarkedText()) active=\(tv.isTypingActive) states=\(states)")
+        }
+        tv.unmarkText()
+        if tv.hasMarkedText() || tv.isTypingActive {
+            failures.append("translation unmarkText did not reset typing active")
+        }
+        return failures
+    }
+
+    private static func editorCropChecks() -> [String] {
+        var failures: [String] = []
+        let w = 200
+        let h = 120
+        guard let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let ctx = CGContext(
+                data: nil,
+                width: w,
+                height: h,
+                bitsPerComponent: 8,
+                bytesPerRow: w * 4,
+                space: space,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+              ) else {
+            return ["editor crop context creation failed"]
+        }
+        ctx.setFillColor(red: 0, green: 0, blue: 1, alpha: 1)
+        ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+        // 在图像上部 (top-down y: 10..50 -> bottom-up y: 70..110) 放一块绿色区域
+        ctx.setFillColor(red: 0, green: 1, blue: 0, alpha: 1)
+        ctx.fill(CGRect(x: 20, y: 70, width: 60, height: 40))
+        guard let cg = ctx.makeImage() else {
+            return ["editor crop image creation failed"]
+        }
+        let canvas = AnnotationCanvasView(cgImage: cg, frame: NSRect(x: 0, y: 0, width: w, height: h))
+        canvas.configureCropRect(CGRect(x: 20, y: 70, width: 60, height: 40))
+        guard let exportRect = canvas.exportCropTopLeftPixels(imageWidth: w, imageHeight: h) else {
+            return ["editor crop exportCropTopLeftPixels returned nil"]
+        }
+        if exportRect != CGRect(x: 20, y: 10, width: 60, height: 40) {
+            failures.append("editor crop top-left mismatch: \(exportRect)")
+        }
+        if let flat = ScreenshotMarkup.flatten(cgImage: cg, annotations: []),
+           let cropped = flat.cropping(to: exportRect) {
+            if cropped.width != 60 || cropped.height != 40 {
+                failures.append("editor crop output size: \(cropped.width)x\(cropped.height)")
+            } else if let rep = NSBitmapImageRep(cgImage: cropped).colorAt(x: 30, y: 20) {
+                if rep.greenComponent < 0.8 || rep.blueComponent > 0.2 {
+                    failures.append("editor crop color mismatch (Y flipped?): \(rep)")
+                }
+            }
+        } else {
+            failures.append("editor crop flatten/cropping failed")
+        }
         return failures
     }
 

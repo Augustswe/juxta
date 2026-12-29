@@ -75,7 +75,7 @@ sealed class AppSettings
 static class Program
 {
     public const string AppName = "浮图";
-    public const string AppVersion = "1.3.7";
+    public const string AppVersion = "1.3.8";
 
     const uint WmHotkey = 0x0312;
     const uint WmClipboard = 0x031D;
@@ -103,6 +103,7 @@ static class Program
     static uint suppressClipboardSequence;
     static Recorder? recorder;
     static HICON trayIcon;
+    static HICON trayIconBadge;
     static FileSystemWatcher? screenshotWatcher;
 
     public static HWND MessageWindow => messageWindow;
@@ -154,6 +155,11 @@ static class Program
         {
             await Task.Delay(3000);
             UpdateChecker.CheckOnLaunch();
+            while (true)
+            {
+                await Task.Delay(TimeSpan.FromHours(6));
+                UpdateChecker.CheckOnLaunch();
+            }
         });
 
         while (PInvoke.GetMessage(out var msg, HWND.Null, 0, 0))
@@ -228,7 +234,10 @@ static class Program
                 else PinLatest();
                 break;
             case HotkeyAction.Capture:
-                StartScreenshotPicker();
+                StartScreenshotPicker(includeSubRegions: false);
+                break;
+            case HotkeyAction.CaptureBlock:
+                StartScreenshotPicker(includeSubRegions: true);
                 break;
             case HotkeyAction.CaptureScreen:
                 CaptureFullScreen();
@@ -392,7 +401,7 @@ static class Program
         }
     }
 
-    static void StartScreenshotPicker()
+    static void StartScreenshotPicker(bool includeSubRegions = false)
     {
         if (Picker != null || Editor != null)
         {
@@ -404,8 +413,17 @@ static class Program
             if (outcome == null) return;
             var item = Remember(outcome.Image, outcome.Title, pin: false);
             outcome.Image.Dispose();
-            ScreenshotEditor.Open(item, fullScreen: false, anchor: outcome.Bounds);
-        });
+            RectangleF? initialCrop = null;
+            if (outcome.CropBounds is { } cb)
+            {
+                initialCrop = new RectangleF(
+                    cb.X - outcome.Bounds.X,
+                    cb.Y - outcome.Bounds.Y,
+                    cb.Width,
+                    cb.Height);
+            }
+            ScreenshotEditor.Open(item, fullScreen: false, anchor: outcome.Bounds, initialCrop: initialCrop);
+        }, includeSubRegions: includeSubRegions);
     }
 
     static void CaptureFullScreen()
@@ -936,7 +954,7 @@ static class Program
         return path;
     }
 
-    static void AddTrayIcon()
+    static HICON CreateTrayIcon(bool withBadge)
     {
         using var bitmap = new Bitmap(32, 32);
         using (var g = Graphics.FromImage(bitmap))
@@ -952,8 +970,21 @@ static class Program
             using var mark = RoundedRect(new RectangleF(9.5f, 11.5f, 9.5f, 7.5f), 2);
             g.DrawPath(red, mark);
             g.DrawLine(red, 24f, 22.5f, 19.5f, 19.5f);
+            if (withBadge)
+            {
+                using var halo = new SolidBrush(Color.White);
+                g.FillEllipse(halo, 18, 1, 13, 13);
+                using var dot = new SolidBrush(Color.FromArgb(255, 59, 48));
+                g.FillEllipse(dot, 20.5f, 3.5f, 8f, 8f);
+            }
         }
-        trayIcon = (HICON)bitmap.GetHicon();
+        return (HICON)bitmap.GetHicon();
+    }
+
+    static void AddTrayIcon()
+    {
+        trayIcon = CreateTrayIcon(false);
+        trayIconBadge = CreateTrayIcon(true);
         var data = new NOTIFYICONDATAW
         {
             cbSize = (uint)Marshal.SizeOf<NOTIFYICONDATAW>(),
@@ -967,6 +998,42 @@ static class Program
         PInvoke.Shell_NotifyIcon(NOTIFY_ICON_MESSAGE.NIM_ADD, data);
     }
 
+    public static void RefreshTrayUpdateState()
+    {
+        if (messageWindow.IsNull) return;
+        var version = UpdateChecker.AvailableVersion;
+        bool hasUpdate = !string.IsNullOrWhiteSpace(version);
+        var data = new NOTIFYICONDATAW
+        {
+            cbSize = (uint)Marshal.SizeOf<NOTIFYICONDATAW>(),
+            hWnd = messageWindow,
+            uID = 1,
+            uFlags = NOTIFY_ICON_DATA_FLAGS.NIF_ICON | NOTIFY_ICON_DATA_FLAGS.NIF_TIP,
+            hIcon = hasUpdate ? trayIconBadge : trayIcon,
+            szTip = hasUpdate ? $"{AppName} · 发现新版本 v{version}" : AppName,
+        };
+        PInvoke.Shell_NotifyIcon(NOTIFY_ICON_MESSAGE.NIM_MODIFY, data);
+    }
+
+    public static void ShowUpdateBalloon(string version, string notes)
+    {
+        if (messageWindow.IsNull) return;
+        var body = string.IsNullOrWhiteSpace(notes) ? "点击托盘图标查看并更新" : notes.Trim();
+        if (body.Length > 200) body = body[..197] + "…";
+        var data = new NOTIFYICONDATAW
+        {
+            cbSize = (uint)Marshal.SizeOf<NOTIFYICONDATAW>(),
+            hWnd = messageWindow,
+            uID = 1,
+            uFlags = NOTIFY_ICON_DATA_FLAGS.NIF_INFO,
+            szInfo = body,
+            szInfoTitle = $"发现新版本 v{version}",
+            dwInfoFlags = NOTIFY_ICON_INFOTIP_FLAGS.NIIF_INFO,
+        };
+        data.Anonymous.uTimeout = 10000;
+        PInvoke.Shell_NotifyIcon(NOTIFY_ICON_MESSAGE.NIM_MODIFY, data);
+    }
+
     static string Labeled(string title, HotkeyAction action)
     {
         var key = HotkeyManager.DisplayOf(action);
@@ -977,6 +1044,7 @@ static class Program
     {
         var menu = PInvoke.CreatePopupMenu();
         AddMenuItem(menu, MENU_ITEM_FLAGS.MF_STRING, 2, Labeled("截图", HotkeyAction.Capture));
+        AddMenuItem(menu, MENU_ITEM_FLAGS.MF_STRING, 6, Labeled("区块截图", HotkeyAction.CaptureBlock));
         AddMenuItem(menu, MENU_ITEM_FLAGS.MF_STRING, 3, Labeled("截取整个屏幕", HotkeyAction.CaptureScreen));
         AddMenuItem(menu, MENU_ITEM_FLAGS.MF_STRING, 1, Labeled("贴上最近的图片", HotkeyAction.Pin));
         AddMenuItem(menu, MENU_ITEM_FLAGS.MF_STRING, 4, Labeled(recorder == null ? "开始录制…" : "停止录制", HotkeyAction.Record));
@@ -1055,7 +1123,8 @@ static class Program
         switch (command)
         {
             case 1: PinLatest(); break;
-            case 2: StartScreenshotPicker(); break;
+            case 2: StartScreenshotPicker(includeSubRegions: false); break;
+            case 6: StartScreenshotPicker(includeSubRegions: true); break;
             case 3: CaptureFullScreen(); break;
             case 4: if (recorder != null) StopRecording(); else StartRecordPicker(); break;
             case 5: StartRecordingWholeScreen(); break;
@@ -1194,6 +1263,7 @@ static class Program
     static void ShowHelp()
     {
         var cap = HotkeyManager.DisplayOf(HotkeyAction.Capture);
+        var capBlock = HotkeyManager.DisplayOf(HotkeyAction.CaptureBlock);
         var full = HotkeyManager.DisplayOf(HotkeyAction.CaptureScreen);
         var pin = HotkeyManager.DisplayOf(HotkeyAction.Pin);
         var rec = HotkeyManager.DisplayOf(HotkeyAction.Record);
@@ -1202,7 +1272,7 @@ static class Program
         var collect = HotkeyManager.DisplayOf(HotkeyAction.CollectToNote);
         var text =
             $"浮图已启动（v{AppVersion}）：右下角托盘图标就是它，右键打开菜单。\n\n" +
-            $"1. 截图：{cap} 点窗口或拖动框选，{full} 截整屏。\n" +
+            $"1. 截图：{cap} 截整窗或拖动框选；{capBlock} 区块截图（识别分栏与卡片，按住 Alt 截整窗）；{full} 截整屏。\n" +
             "2. 标注与识别：R 矩形 · O 椭圆 · A 箭头 · P 画笔 · T 文字 · F 填充 · V 放下工具。\n" +
             "   Ctrl+T（或工具栏「字」）识别文字并在图上框选复制；工具栏「译」内嵌翻译截图（右键可选目标语言）。\n" +
             $"3. 贴图：{pin} 贴到屏幕（光标在输入框里直接粘贴）。拖动移动，Ctrl+滚轮缩放，右键可识别图中文字。\n" +

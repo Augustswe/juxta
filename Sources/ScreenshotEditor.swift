@@ -13,12 +13,17 @@ final class ScreenshotEditor {
         controllers.last?.bringToFront()
     }
 
-    func open(cgImage: CGImage, fullScreen: Bool = false, anchorFrame: NSRect? = nil) {
+    func open(cgImage: CGImage, fullScreen: Bool = false, anchorFrame: NSRect? = nil, initialCrop: CGRect? = nil) {
         for existing in controllers {
             existing.close()
         }
         controllers.removeAll()
-        let controller = ScreenshotOverlayController(cgImage: cgImage, fullScreen: fullScreen, anchorFrame: anchorFrame)
+        let controller = ScreenshotOverlayController(
+            cgImage: cgImage,
+            fullScreen: fullScreen,
+            anchorFrame: anchorFrame,
+            initialCrop: initialCrop
+        )
         controller.onClose = { [weak self, weak controller] in
             guard let self, let controller else { return }
             self.controllers.removeAll { $0 === controller }
@@ -313,7 +318,7 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
     private static let barSize = NSSize(width: 600, height: 38)
     private static let barGap: CGFloat = 6
 
-    init(cgImage: CGImage, fullScreen: Bool, anchorFrame: NSRect? = nil) {
+    init(cgImage: CGImage, fullScreen: Bool, anchorFrame: NSRect? = nil, initialCrop: CGRect? = nil) {
         self.cgImage = cgImage
         self.fullScreen = fullScreen
         let screen: NSScreen
@@ -394,6 +399,7 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
 
         root = OverlayRootView(frame: NSRect(origin: .zero, size: panelFrame.size))
         canvas = AnnotationCanvasView(cgImage: cgImage, frame: canvasFrame)
+        canvas.configureCropRect(initialCrop)
         canvas.configureZoom(baseScale: displayScale)
         canvas.currentLineWidth = EditorPreferences.lineWidth
         canvas.fillEnabled = EditorPreferences.fillEnabled
@@ -415,6 +421,17 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
         canvas.currentColor = ScreenshotMarkup.staticColor(palette[0])
         canvas.onChange = { [weak self] in
             self?.refreshControls()
+        }
+        canvas.onCropChange = { [weak self] in
+            guard let self else { return }
+            self.ocrDidLoad = false
+            self.ocrCache = []
+            if self.canvas.ocrMode {
+                self.exitOCRMode()
+            }
+            if self.canvas.hasTranslations {
+                self.clearTranslationBubbles()
+            }
         }
         canvas.onClose = { [weak self] in
             self?.close()
@@ -939,8 +956,30 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
         let generation = ocrGeneration
         HUD.shared.show("正在识别文字…")
         let image = cgImage
+        let activeCrop = canvas.cropRectInBottomLeftPixels()
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let lines = OCRService.recognize(cgImage: image)
+            let ocrInput: CGImage
+            if let activeCrop {
+                let topY = max(0, min(CGFloat(image.height) - activeCrop.height, CGFloat(image.height) - activeCrop.maxY))
+                let px = CGRect(x: activeCrop.minX, y: topY, width: activeCrop.width, height: activeCrop.height).integral
+                ocrInput = image.cropping(to: px) ?? image
+            } else {
+                ocrInput = image
+            }
+            var lines = OCRService.recognize(cgImage: ocrInput)
+            if let activeCrop {
+                let fullW = max(1, CGFloat(image.width))
+                let fullH = max(1, CGFloat(image.height))
+                lines = lines.map { line in
+                    let mappedBox = CGRect(
+                        x: (activeCrop.minX + line.box.minX * activeCrop.width) / fullW,
+                        y: (activeCrop.minY + line.box.minY * activeCrop.height) / fullH,
+                        width: line.box.width * activeCrop.width / fullW,
+                        height: line.box.height * activeCrop.height / fullH
+                    )
+                    return OCRLine(text: line.text, box: mappedBox)
+                }
+            }
             DispatchQueue.main.async { [weak self] in
                 guard let self, generation == self.ocrGeneration else { return }
                 self.ocrLoading = false
@@ -1267,8 +1306,30 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
         refreshControls()
         HUD.shared.show("正在识别文字…")
         let image = cgImage
+        let activeCrop = canvas.cropRectInBottomLeftPixels()
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let lines = OCRService.recognize(cgImage: image)
+            let ocrInput: CGImage
+            if let activeCrop {
+                let topY = max(0, min(CGFloat(image.height) - activeCrop.height, CGFloat(image.height) - activeCrop.maxY))
+                let px = CGRect(x: activeCrop.minX, y: topY, width: activeCrop.width, height: activeCrop.height).integral
+                ocrInput = image.cropping(to: px) ?? image
+            } else {
+                ocrInput = image
+            }
+            var lines = OCRService.recognize(cgImage: ocrInput)
+            if let activeCrop {
+                let fullW = max(1, CGFloat(image.width))
+                let fullH = max(1, CGFloat(image.height))
+                lines = lines.map { line in
+                    let mappedBox = CGRect(
+                        x: (activeCrop.minX + line.box.minX * activeCrop.width) / fullW,
+                        y: (activeCrop.minY + line.box.minY * activeCrop.height) / fullH,
+                        width: line.box.width * activeCrop.width / fullW,
+                        height: line.box.height * activeCrop.height / fullH
+                    )
+                    return OCRLine(text: line.text, box: mappedBox)
+                }
+            }
             DispatchQueue.main.async { [weak self] in
                 guard let self, generation == self.ocrGeneration else { return }
                 self.ocrLoading = false
@@ -1556,6 +1617,10 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
         canvas.commitText()
         guard let flat = ScreenshotMarkup.flatten(cgImage: cgImage, annotations: canvas.annotations) else {
             return nil
+        }
+        if let crop = canvas.exportCropTopLeftPixels(imageWidth: flat.width, imageHeight: flat.height),
+           let cropped = flat.cropping(to: crop) {
+            return ImageDecoding.stableImage(cgImage: cropped)
         }
         return ImageDecoding.stableImage(cgImage: flat)
     }
@@ -1872,12 +1937,20 @@ final class AnnotationCanvasView: NSView, NSTextViewDelegate {
     var fillEnabled = true
     var allowsWindowDrag = false
     var onChange: (() -> Void)?
+    var onCropChange: (() -> Void)?
     var onClose: (() -> Void)?
     var displayScale: CGFloat = 1 {
         didSet { needsDisplay = true }
     }
     private var baseScale: CGFloat = 1
     private var imageOrigin: CGPoint = .zero
+
+    // 可编辑裁剪框（图像像素坐标，左下角原点）
+    private var cropRect: CGRect?
+    private var cropDragHandle: ResizeHandleKind?
+    private var cropDragOriginal: CGRect?
+    private var cropMoveStart: CGPoint?
+    private var cropDidChange = false
 
     private var undoStack: [[ScreenshotMarkup.Annotation]] = []
     private var draft: ScreenshotMarkup.Annotation?
@@ -1935,6 +2008,39 @@ final class AnnotationCanvasView: NSView, NSTextViewDelegate {
     var currentScale: CGFloat { displayScale }
     var zoomBaseScale: CGFloat { baseScale }
     var currentImageOrigin: CGPoint { imageOrigin }
+
+    func configureCropRect(_ rect: CGRect?) {
+        guard let rect else {
+            cropRect = nil
+            return
+        }
+        let imgW = CGFloat(cgImage.width)
+        let imgH = CGFloat(cgImage.height)
+        let clamped = rect.intersection(CGRect(x: 0, y: 0, width: imgW, height: imgH))
+        guard !clamped.isNull, clamped.width >= 12, clamped.height >= 12 else {
+            cropRect = nil
+            return
+        }
+        if clamped.width >= imgW - 2 && clamped.height >= imgH - 2 {
+            cropRect = nil
+        } else {
+            cropRect = clamped
+        }
+        needsDisplay = true
+    }
+
+    func cropRectInBottomLeftPixels() -> CGRect? {
+        cropRect
+    }
+
+    func exportCropTopLeftPixels(imageWidth: Int, imageHeight: Int) -> CGRect? {
+        guard let cropRect else { return nil }
+        let x = max(0, min(CGFloat(imageWidth - 1), cropRect.minX.rounded()))
+        let w = max(1, min(CGFloat(imageWidth) - x, cropRect.width.rounded()))
+        let h = max(1, min(CGFloat(imageHeight), cropRect.height.rounded()))
+        let topY = max(0, min(CGFloat(imageHeight) - h, (CGFloat(imageHeight) - cropRect.maxY).rounded()))
+        return CGRect(x: x, y: topY, width: w, height: h)
+    }
 
     func configureZoom(baseScale: CGFloat) {
         self.baseScale = max(0.0001, baseScale)
@@ -2051,8 +2157,40 @@ final class AnnotationCanvasView: NSView, NSTextViewDelegate {
     override func resetCursorRects() {
         if ocrMode {
             addCursorRect(bounds, cursor: .arrow)
-        } else {
-            addCursorRect(bounds, cursor: tool == nil ? .arrow : .crosshair)
+            return
+        }
+        let baseCursor: NSCursor = tool == nil ? .arrow : .crosshair
+        addCursorRect(bounds, cursor: baseCursor)
+        guard let crop = cropRect else { return }
+        let viewCrop = NSRect(
+            x: imageOrigin.x + crop.minX * displayScale,
+            y: imageOrigin.y + crop.minY * displayScale,
+            width: crop.width * displayScale,
+            height: crop.height * displayScale
+        ).intersection(bounds)
+        guard !viewCrop.isNull else { return }
+        if tool == nil {
+            addCursorRect(viewCrop, cursor: .openHand)
+            let topEdge = NSRect(x: viewCrop.minX, y: viewCrop.maxY - 5, width: viewCrop.width, height: 10).intersection(bounds)
+            let botEdge = NSRect(x: viewCrop.minX, y: viewCrop.minY - 5, width: viewCrop.width, height: 10).intersection(bounds)
+            let leftEdge = NSRect(x: viewCrop.minX - 5, y: viewCrop.minY, width: 10, height: viewCrop.height).intersection(bounds)
+            let rightEdge = NSRect(x: viewCrop.maxX - 5, y: viewCrop.minY, width: 10, height: viewCrop.height).intersection(bounds)
+            if !topEdge.isNull { addCursorRect(topEdge, cursor: .resizeUpDown) }
+            if !botEdge.isNull { addCursorRect(botEdge, cursor: .resizeUpDown) }
+            if !leftEdge.isNull { addCursorRect(leftEdge, cursor: .resizeLeftRight) }
+            if !rightEdge.isNull { addCursorRect(rightEdge, cursor: .resizeLeftRight) }
+        }
+        for handle in cropHandles(for: crop) {
+            let hx = imageOrigin.x + handle.point.x * displayScale
+            let hy = imageOrigin.y + handle.point.y * displayScale
+            let rect = NSRect(x: hx - 8, y: hy - 8, width: 16, height: 16).intersection(bounds)
+            guard !rect.isNull else { continue }
+            let cursor: NSCursor = switch handle.kind {
+            case .left, .right: .resizeLeftRight
+            case .top, .bottom: .resizeUpDown
+            default: .crosshair
+            }
+            addCursorRect(rect, cursor: cursor)
         }
     }
 
@@ -2352,7 +2490,11 @@ final class AnnotationCanvasView: NSView, NSTextViewDelegate {
         if let draft {
             ScreenshotMarkup.draw(draft, in: ctx, scale: displayScale)
         }
-        drawImageBoundary(in: ctx)
+        if let cropRect {
+            drawCropOverlay(cropRect, in: ctx)
+        } else {
+            drawImageBoundary(in: ctx)
+        }
         if let selectedIndex {
             drawSelectionOutline(index: selectedIndex, in: ctx)
         }
@@ -2363,6 +2505,106 @@ final class AnnotationCanvasView: NSView, NSTextViewDelegate {
         if !translationBubbles.isEmpty {
             drawTranslationBubbles()
         }
+    }
+
+    private func drawCropOverlay(_ crop: CGRect, in ctx: CGContext) {
+        let imgRect = CGRect(
+            x: 0,
+            y: 0,
+            width: CGFloat(cgImage.width) * displayScale,
+            height: CGFloat(cgImage.height) * displayScale
+        )
+        let viewCrop = CGRect(
+            x: crop.minX * displayScale,
+            y: crop.minY * displayScale,
+            width: crop.width * displayScale,
+            height: crop.height * displayScale
+        )
+        ctx.saveGState()
+        ctx.beginPath()
+        ctx.addRect(imgRect)
+        ctx.addRect(viewCrop)
+        ctx.clip(using: .evenOdd)
+        ctx.setFillColor(NSColor.black.withAlphaComponent(0.38).cgColor)
+        ctx.fill(imgRect)
+        ctx.restoreGState()
+
+        ctx.saveGState()
+        ctx.setStrokeColor(NSColor.controlAccentColor.cgColor)
+        ctx.setLineWidth(2)
+        ctx.stroke(viewCrop)
+        let handlePts = [
+            CGPoint(x: viewCrop.minX, y: viewCrop.maxY),
+            CGPoint(x: viewCrop.midX, y: viewCrop.maxY),
+            CGPoint(x: viewCrop.maxX, y: viewCrop.maxY),
+            CGPoint(x: viewCrop.maxX, y: viewCrop.midY),
+            CGPoint(x: viewCrop.maxX, y: viewCrop.minY),
+            CGPoint(x: viewCrop.midX, y: viewCrop.minY),
+            CGPoint(x: viewCrop.minX, y: viewCrop.minY),
+            CGPoint(x: viewCrop.minX, y: viewCrop.midY),
+        ]
+        for pt in handlePts {
+            let dot = CGRect(x: pt.x - 4, y: pt.y - 4, width: 8, height: 8)
+            ctx.setFillColor(NSColor.white.cgColor)
+            ctx.fillEllipse(in: dot)
+            ctx.setStrokeColor(NSColor.controlAccentColor.cgColor)
+            ctx.setLineWidth(1.5)
+            ctx.strokeEllipse(in: dot)
+        }
+        if cropDragHandle != nil || cropMoveStart != nil {
+            let sizeText = "\(Int(crop.width.rounded())) × \(Int(crop.height.rounded()))"
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .semibold),
+                .foregroundColor: NSColor.white,
+            ]
+            let ts = (sizeText as NSString).size(withAttributes: attrs)
+            let lx = min(max(4, viewCrop.minX), max(4, imgRect.maxX - ts.width - 14))
+            let ly = viewCrop.maxY + ts.height + 10 <= imgRect.maxY
+                ? viewCrop.maxY + 6
+                : max(4, viewCrop.maxY - ts.height - 8)
+            let pill = CGRect(x: lx, y: ly, width: ts.width + 10, height: ts.height + 4)
+            ctx.setFillColor(NSColor.black.withAlphaComponent(0.72).cgColor)
+            ctx.addPath(CGPath(roundedRect: pill, cornerWidth: 4, cornerHeight: 4, transform: nil))
+            ctx.fillPath()
+            (sizeText as NSString).draw(at: NSPoint(x: pill.minX + 5, y: pill.minY + 2), withAttributes: attrs)
+        }
+        ctx.restoreGState()
+    }
+
+    private func cropHandles(for crop: CGRect) -> [ResizeHandlePoint] {
+        [
+            ResizeHandlePoint(kind: .topLeft, point: CGPoint(x: crop.minX, y: crop.maxY)),
+            ResizeHandlePoint(kind: .top, point: CGPoint(x: crop.midX, y: crop.maxY)),
+            ResizeHandlePoint(kind: .topRight, point: CGPoint(x: crop.maxX, y: crop.maxY)),
+            ResizeHandlePoint(kind: .right, point: CGPoint(x: crop.maxX, y: crop.midY)),
+            ResizeHandlePoint(kind: .bottomRight, point: CGPoint(x: crop.maxX, y: crop.minY)),
+            ResizeHandlePoint(kind: .bottom, point: CGPoint(x: crop.midX, y: crop.minY)),
+            ResizeHandlePoint(kind: .bottomLeft, point: CGPoint(x: crop.minX, y: crop.minY)),
+            ResizeHandlePoint(kind: .left, point: CGPoint(x: crop.minX, y: crop.midY)),
+        ]
+    }
+
+    private func cropHandleHit(at point: CGPoint, allowEdges: Bool) -> ResizeHandleKind? {
+        guard let crop = cropRect else { return nil }
+        let scale = max(0.0001, displayScale)
+        let radius = 10 / scale
+        var best: (kind: ResizeHandleKind, distance: CGFloat)?
+        for handle in cropHandles(for: crop) {
+            let d = hypot(point.x - handle.point.x, point.y - handle.point.y)
+            if d <= radius, best == nil || d < best!.distance {
+                best = (handle.kind, d)
+            }
+        }
+        if let best { return best.kind }
+        guard allowEdges else { return nil }
+        let edgeSlop = 6 / scale
+        let withinX = point.x >= crop.minX - edgeSlop && point.x <= crop.maxX + edgeSlop
+        let withinY = point.y >= crop.minY - edgeSlop && point.y <= crop.maxY + edgeSlop
+        if withinX && abs(point.y - crop.maxY) <= edgeSlop { return .top }
+        if withinX && abs(point.y - crop.minY) <= edgeSlop { return .bottom }
+        if withinY && abs(point.x - crop.minX) <= edgeSlop { return .left }
+        if withinY && abs(point.x - crop.maxX) <= edgeSlop { return .right }
+        return nil
     }
 
     private func drawImageBoundary(in ctx: CGContext) {
@@ -2459,6 +2701,15 @@ final class AnnotationCanvasView: NSView, NSTextViewDelegate {
             startResizing(index: index, handle: handle)
             return
         }
+        if let cropHandle = cropHandleHit(at: anchorPoint, allowEdges: tool == nil), let crop = cropRect {
+            selectedIndex = nil
+            cropDragHandle = cropHandle
+            cropDragOriginal = crop
+            cropMoveStart = nil
+            cropDidChange = false
+            needsDisplay = true
+            return
+        }
         if let index = hitIndex(at: anchorPoint) {
             if selectedIndex == index, annotations.indices.contains(index), annotations[index].kind == .text {
                 pendingTextEditIndex = index
@@ -2468,6 +2719,14 @@ final class AnnotationCanvasView: NSView, NSTextViewDelegate {
         }
         selectedIndex = nil
         activeResizeCleanup()
+        if tool == nil, let crop = cropRect, crop.contains(anchorPoint) {
+            cropDragHandle = nil
+            cropDragOriginal = crop
+            cropMoveStart = anchorPoint
+            cropDidChange = false
+            needsDisplay = true
+            return
+        }
         guard let activeTool = tool else {
             needsDisplay = true
             if allowsWindowDrag, let window {
@@ -2499,6 +2758,51 @@ final class AnnotationCanvasView: NSView, NSTextViewDelegate {
     override func mouseDragged(with event: NSEvent) {
         if let drag = windowDragStart, let window {
             dragOverlayWindow(window, from: drag.mouse, originStart: drag.origin)
+            return
+        }
+        if let handle = cropDragHandle, let orig = cropDragOriginal {
+            let point = clamped(imagePoint(for: event))
+            let minSide = max(12, 12 / max(0.0001, displayScale))
+            var left = orig.minX
+            var right = orig.maxX
+            var bottom = orig.minY
+            var top = orig.maxY
+            switch handle {
+            case .topLeft:
+                left = min(point.x, right - minSide)
+                top = max(point.y, bottom + minSide)
+            case .top:
+                top = max(point.y, bottom + minSide)
+            case .topRight:
+                right = max(point.x, left + minSide)
+                top = max(point.y, bottom + minSide)
+            case .right:
+                right = max(point.x, left + minSide)
+            case .bottomRight:
+                right = max(point.x, left + minSide)
+                bottom = min(point.y, top - minSide)
+            case .bottom:
+                bottom = min(point.y, top - minSide)
+            case .bottomLeft:
+                left = min(point.x, right - minSide)
+                bottom = min(point.y, top - minSide)
+            case .left:
+                left = min(point.x, right - minSide)
+            case .arrowStart, .arrowEnd:
+                break
+            }
+            cropRect = CGRect(x: left, y: bottom, width: right - left, height: top - bottom)
+            cropDidChange = true
+            needsDisplay = true
+            return
+        }
+        if let start = cropMoveStart, let orig = cropDragOriginal {
+            let point = clamped(imagePoint(for: event))
+            let dx = min(max(point.x - start.x, -orig.minX), CGFloat(cgImage.width) - orig.maxX)
+            let dy = min(max(point.y - start.y, -orig.minY), CGFloat(cgImage.height) - orig.maxY)
+            cropRect = orig.offsetBy(dx: dx, dy: dy)
+            cropDidChange = true
+            needsDisplay = true
             return
         }
         if resizeIndex != nil {
@@ -2556,6 +2860,18 @@ final class AnnotationCanvasView: NSView, NSTextViewDelegate {
     override func mouseUp(with event: NSEvent) {
         if windowDragStart != nil {
             windowDragStart = nil
+            return
+        }
+        if cropDragHandle != nil || cropMoveStart != nil {
+            cropDragHandle = nil
+            cropDragOriginal = nil
+            cropMoveStart = nil
+            if cropDidChange {
+                cropDidChange = false
+                window?.invalidateCursorRects(for: self)
+                onCropChange?()
+            }
+            needsDisplay = true
             return
         }
         if resizeIndex != nil {

@@ -10,7 +10,8 @@ struct VisualRegion {
 /// 一张屏幕冻帧的快速亮度快照，供多个窗口共享采样而无需重复拷贝整屏像素。
 final class ScreenVisualBuffer: @unchecked Sendable {
     let frame: CGRect
-    let scale: CGFloat
+    let scaleX: CGFloat
+    let scaleY: CGFloat
     let width: Int
     let height: Int
     let bytesPerRow: Int
@@ -24,7 +25,8 @@ final class ScreenVisualBuffer: @unchecked Sendable {
 
     private init(
         frame: CGRect,
-        scale: CGFloat,
+        scaleX: CGFloat,
+        scaleY: CGFloat,
         width: Int,
         height: Int,
         bytesPerRow: Int,
@@ -37,7 +39,8 @@ final class ScreenVisualBuffer: @unchecked Sendable {
         basePointer: UnsafePointer<UInt8>
     ) {
         self.frame = frame
-        self.scale = scale
+        self.scaleX = scaleX
+        self.scaleY = scaleY
         self.width = width
         self.height = height
         self.bytesPerRow = bytesPerRow
@@ -54,6 +57,8 @@ final class ScreenVisualBuffer: @unchecked Sendable {
         let pxW = image.width
         let pxH = image.height
         guard pxW >= 64, pxH >= 64 else { return nil }
+        let actualScaleX = frame.width > 0 ? CGFloat(pxW) / frame.width : max(1, scale)
+        let actualScaleY = frame.height > 0 ? CGFloat(pxH) / frame.height : max(1, scale)
 
         // 优先零拷贝直读 32bpp 位图内存
         if image.bitsPerComponent == 8,
@@ -66,14 +71,14 @@ final class ScreenVisualBuffer: @unchecked Sendable {
                 let alpha = image.alphaInfo
                 if order == .byteOrder32Little && (alpha == .premultipliedFirst || alpha == .first || alpha == .noneSkipFirst) {
                     return ScreenVisualBuffer(
-                        frame: frame, scale: scale, width: pxW, height: pxH,
+                        frame: frame, scaleX: actualScaleX, scaleY: actualScaleY, width: pxW, height: pxH,
                         bytesPerRow: bpr, bytesPerPixel: 4, rOffset: 2, gOffset: 1, bOffset: 0,
                         backingData: providerData, ownedData: nil, basePointer: ptr
                     )
                 }
                 if (order == .byteOrder32Big || order == []) && (alpha == .premultipliedLast || alpha == .last || alpha == .noneSkipLast) {
                     return ScreenVisualBuffer(
-                        frame: frame, scale: scale, width: pxW, height: pxH,
+                        frame: frame, scaleX: actualScaleX, scaleY: actualScaleY, width: pxW, height: pxH,
                         bytesPerRow: bpr, bytesPerPixel: 4, rOffset: 0, gOffset: 1, bOffset: 2,
                         backingData: providerData, ownedData: nil, basePointer: ptr
                     )
@@ -93,7 +98,7 @@ final class ScreenVisualBuffer: @unchecked Sendable {
         ctx.draw(image, in: CGRect(x: 0, y: 0, width: pxW, height: pxH))
         let ptr = mutable.bytes.assumingMemoryBound(to: UInt8.self)
         return ScreenVisualBuffer(
-            frame: frame, scale: scale, width: pxW, height: pxH,
+            frame: frame, scaleX: actualScaleX, scaleY: actualScaleY, width: pxW, height: pxH,
             bytesPerRow: bpr, bytesPerPixel: 4, rOffset: 0, gOffset: 1, bOffset: 2,
             backingData: nil, ownedData: mutable, basePointer: ptr
         )
@@ -106,22 +111,28 @@ enum VisualRegionDetector {
         let visible = regionRect.intersection(buffer.frame)
         guard !visible.isNull, visible.width >= 240, visible.height >= 160 else { return [] }
 
-        let scale = max(1, buffer.scale)
-        let originPxX = max(0, Int(((visible.minX - buffer.frame.minX) * scale).rounded()))
-        let originPxY = max(0, Int(((visible.minY - buffer.frame.minY) * scale).rounded()))
+        let scaleX = max(0.5, buffer.scaleX)
+        let scaleY = max(0.5, buffer.scaleY)
+        let originPxX = max(0, Int(((visible.minX - buffer.frame.minX) * scaleX).rounded()))
+        let originPxY = max(0, Int(((visible.minY - buffer.frame.minY) * scaleY).rounded()))
         let maxPxW = buffer.width - originPxX
         let maxPxH = buffer.height - originPxY
-        let pxW = min(maxPxW, Int((visible.width * scale).rounded()))
-        let pxH = min(maxPxH, Int((visible.height * scale).rounded()))
+        let pxW = min(maxPxW, Int((visible.width * scaleX).rounded()))
+        let pxH = min(maxPxH, Int((visible.height * scaleY).rounded()))
         guard pxW >= 64, pxH >= 64 else { return [] }
 
-        let ptW = CGFloat(pxW) / scale
-        let ptH = CGFloat(pxH) / scale
+        let alignedOriginX = buffer.frame.minX + CGFloat(originPxX) / scaleX
+        let alignedOriginY = buffer.frame.minY + CGFloat(originPxY) / scaleY
+        let ptW = CGFloat(pxW) / scaleX
+        let ptH = CGFloat(pxH) / scaleY
+        let avgScale = (scaleX + scaleY) * 0.5
         let targetCellPt = max(2.0, max(ptW, ptH) / 720.0)
-        let stepPx = max(1, Int((targetCellPt * scale).rounded()))
+        let stepPx = max(1, Int((targetCellPt * avgScale).rounded()))
         let gw = pxW / stepPx
         let gh = pxH / stepPx
-        let cellPt = CGFloat(stepPx) / scale
+        let cellPtX = CGFloat(stepPx) / scaleX
+        let cellPtY = CGFloat(stepPx) / scaleY
+        let cellPt = (cellPtX + cellPtY) * 0.5
         guard gw >= 30, gh >= 25 else { return [] }
 
         var luma = [UInt8](repeating: 0, count: gw * gh)
@@ -192,11 +203,102 @@ enum VisualRegionDetector {
 
         func toGlobalRect(_ x0: Int, _ y0: Int, _ x1: Int, _ y1: Int) -> CGRect {
             CGRect(
-                x: visible.minX + CGFloat(x0) * cellPt,
-                y: visible.minY + CGFloat(y0) * cellPt,
-                width: CGFloat(x1 - x0) * cellPt,
-                height: CGFloat(y1 - y0) * cellPt
+                x: alignedOriginX + CGFloat(x0) * cellPtX,
+                y: alignedOriginY + CGFloat(y0) * cellPtY,
+                width: CGFloat(x1 - x0) * cellPtX,
+                height: CGFloat(y1 - y0) * cellPtY
             ).intersection(regionRect)
+        }
+
+        // 1px 级外缘精细对齐并加 3pt 安全外扩，确保框线与裁剪绝不切掉内容边缘
+        func refineOuterBounds(x0: Int, y0: Int, x1: Int, y1: Int, paneBounds: (Int, Int, Int, Int)) -> CGRect {
+            let maxSearchPx = max(6, stepPx * 2)
+            let padPtX = 3.0
+            let padPtY = 3.0
+            let paneMinX = alignedOriginX + CGFloat(paneBounds.0) * cellPtX
+            let paneMinY = alignedOriginY + CGFloat(paneBounds.1) * cellPtY
+            let paneMaxX = min(regionRect.maxX, alignedOriginX + CGFloat(paneBounds.2) * cellPtX)
+            let paneMaxY = min(regionRect.maxY, alignedOriginY + CGFloat(paneBounds.3) * cellPtY)
+
+            let approxLeftPx = originPxX + x0 * stepPx + stepPx / 2
+            let approxRightPx = originPxX + x1 * stepPx + stepPx / 2
+            let approxTopPx = originPxY + y0 * stepPx + stepPx / 2
+            let approxBotPx = originPxY + y1 * stepPx + stepPx / 2
+            let midX = max(originPxX + 2, min(originPxX + pxW - 3, (approxLeftPx + approxRightPx) / 2))
+            let midY = max(originPxY + 2, min(originPxY + pxH - 3, (approxTopPx + approxBotPx) / 2))
+            let spanW = max(20, approxRightPx - approxLeftPx)
+            let spanH = max(20, approxBotPx - approxTopPx)
+
+            // 沿多条采样线找到最外侧边缘像素，避免局部亮块导致边缘缩进
+            func outerEdgeX(near centerPx: Int, dirOut: Int) -> Int {
+                var bestOuter = centerPx
+                var found = false
+                let ySamples = [
+                    approxTopPx + spanH / 4,
+                    midY,
+                    approxTopPx + (spanH * 3) / 4,
+                ]
+                for sy in ySamples where sy >= originPxY + 1 && sy < originPxY + pxH - 1 {
+                    let start = centerPx - dirOut * maxSearchPx
+                    let end = centerPx + dirOut * maxSearchPx
+                    var px = end
+                    while dirOut < 0 ? (px <= start) : (px >= start) {
+                        let clamped = max(originPxX + 1, min(originPxX + pxW - 2, px))
+                        let d = abs(pixelLuma(clamped, sy) - pixelLuma(clamped + dirOut, sy))
+                        if d >= 6 {
+                            if !found || (dirOut < 0 ? clamped < bestOuter : clamped > bestOuter) {
+                                bestOuter = clamped
+                                found = true
+                            }
+                            break
+                        }
+                        px -= dirOut
+                    }
+                }
+                return bestOuter
+            }
+
+            func outerEdgeY(near centerPx: Int, dirOut: Int) -> Int {
+                var bestOuter = centerPx
+                var found = false
+                let xSamples = [
+                    approxLeftPx + spanW / 4,
+                    midX,
+                    approxLeftPx + (spanW * 3) / 4,
+                ]
+                for sx in xSamples where sx >= originPxX + 1 && sx < originPxX + pxW - 1 {
+                    let start = centerPx - dirOut * maxSearchPx
+                    let end = centerPx + dirOut * maxSearchPx
+                    var py = end
+                    while dirOut < 0 ? (py <= start) : (py >= start) {
+                        let clamped = max(originPxY + 1, min(originPxY + pxH - 2, py))
+                        let d = abs(pixelLuma(sx, clamped) - pixelLuma(sx, clamped + dirOut))
+                        if d >= 6 {
+                            if !found || (dirOut < 0 ? clamped < bestOuter : clamped > bestOuter) {
+                                bestOuter = clamped
+                                found = true
+                            }
+                            break
+                        }
+                        py -= dirOut
+                    }
+                }
+                return bestOuter
+            }
+
+            let leftPx = outerEdgeX(near: approxLeftPx, dirOut: -1)
+            let rightPx = outerEdgeX(near: approxRightPx, dirOut: 1) + 1
+            let topPx = outerEdgeY(near: approxTopPx, dirOut: -1)
+            let botPx = outerEdgeY(near: approxBotPx, dirOut: 1) + 1
+
+            let leftPt = max(paneMinX, buffer.frame.minX + CGFloat(leftPx) / scaleX - padPtX)
+            let topPt = max(paneMinY, buffer.frame.minY + CGFloat(topPx) / scaleY - padPtY)
+            let rightPt = min(paneMaxX, buffer.frame.minX + CGFloat(rightPx) / scaleX + padPtX)
+            let botPt = min(paneMaxY, buffer.frame.minY + CGFloat(botPx) / scaleY + padPtY)
+            guard rightPt > leftPt + 8, botPt > topPt + 8 else {
+                return toGlobalRect(x0, y0, x1, y1)
+            }
+            return CGRect(x: leftPt, y: topPt, width: rightPt - leftPt, height: botPt - topPt).intersection(regionRect)
         }
 
         // 1. 递归 XY-Cut 分割顶部栏与多栏布局
@@ -222,7 +324,7 @@ enum VisualRegionDetector {
             guard validCount > 10 else { return 0 }
             let edgeRatio = Double(edgeHits) / Double(validCount)
             let smoothRatio = Double(smoothHits) / Double(validCount)
-            return (edgeRatio >= 0.82 && smoothRatio >= 0.84) ? (edgeRatio + smoothRatio) : 0
+            return (edgeRatio >= 0.93 && smoothRatio >= 0.86) ? (edgeRatio + smoothRatio) : 0
         }
 
         func horizontalDividerScore(_ y: Int, _ x0: Int, _ x1: Int) -> Double {
@@ -243,7 +345,7 @@ enum VisualRegionDetector {
             guard validCount > 10 else { return 0 }
             let edgeRatio = Double(edgeHits) / Double(validCount)
             let smoothRatio = Double(smoothHits) / Double(validCount)
-            return (edgeRatio >= 0.82 && smoothRatio >= 0.84) ? (edgeRatio + smoothRatio) : 0
+            return (edgeRatio >= 0.93 && smoothRatio >= 0.86) ? (edgeRatio + smoothRatio) : 0
         }
 
         func splitPane(_ x0: Int, _ y0: Int, _ x1: Int, _ y1: Int, depth: Int) {
@@ -279,14 +381,14 @@ enum VisualRegionDetector {
         }
         splitPane(2, 2, gw - 2, gh - 2, depth: 0)
 
-        // 2. 在各分栏内部匹配闭合轮廓卡片（四边连续且不跨空白缝隙合并多张卡片）
-        let minCardW = max(20, Int((115.0 / cellPt).rounded()))
+        // 2. 在各分栏内部匹配闭合轮廓卡片与图片框（就近吸附圆角并校验外侧背景连续性，避免截断图片或外溢到父框）
+        let minCardW = max(20, Int((100.0 / cellPt).rounded()))
         let minCardH = max(8, Int((32.0 / cellPt).rounded()))
-        let baseCornerSkip = max(2, Int((8.0 / cellPt).rounded()))
-        let maxCornerSkip = max(3, Int((18.0 / cellPt).rounded()))
+        let baseCornerSkip = max(2, Int((6.0 / cellPt).rounded()))
+        let maxCornerSearch = max(3, Int((11.0 / cellPt).rounded()))
         let maxGap = max(2, Int((4.0 / cellPt).rounded()))
 
-        struct HRun { let y: Int; let x0: Int; let x1: Int }
+        struct HRun { let y: Int; let x0: Int; let x1: Int; let strength: Int }
         var cardRects: [CGRect] = []
 
         for (px0, py0, px1, py1) in panes {
@@ -297,6 +399,7 @@ enum VisualRegionDetector {
             var hRuns: [HRun] = []
             for y in (py0 + 2)..<(py1 - 2) {
                 var runStart = -1
+                var strength = 0
                 for x in (px0 + 1)..<(px1 - 1) {
                     let idx = y * gw + x
                     let e = max(Int(edgeH[idx]), Int(edgeH[(y - 1) * gw + x]), Int(edgeH[(y + 1) * gw + x]))
@@ -304,16 +407,17 @@ enum VisualRegionDetector {
                     let sAbove = abs(Int(luma[(y - 1) * gw + x]) - Int(luma[(y - 1) * gw + x - 1])) <= 8
                     let sBelow = abs(Int(luma[(y + 1) * gw + x]) - Int(luma[(y + 1) * gw + x - 1])) <= 8
                     if e >= 6 && (sOn || sAbove || sBelow) {
-                        if runStart < 0 { runStart = x }
+                        if runStart < 0 { runStart = x; strength = 0 }
+                        strength += Int(edgeH[idx])
                     } else if runStart >= 0 {
-                        if x - runStart >= minCardW - maxCornerSkip * 2 {
-                            hRuns.append(HRun(y: y, x0: runStart, x1: x))
+                        if x - runStart >= minCardW / 2 {
+                            hRuns.append(HRun(y: y, x0: runStart, x1: x, strength: strength))
                         }
                         runStart = -1
                     }
                 }
-                if runStart >= 0 && (px1 - 1) - runStart >= minCardW - maxCornerSkip * 2 {
-                    hRuns.append(HRun(y: y, x0: runStart, x1: px1 - 1))
+                if runStart >= 0 && (px1 - 1) - runStart >= minCardW / 2 {
+                    hRuns.append(HRun(y: y, x0: runStart, x1: px1 - 1, strength: strength))
                 }
             }
 
@@ -321,79 +425,168 @@ enum VisualRegionDetector {
             for r in hRuns {
                 if let last = filteredH.last,
                    abs(last.y - r.y) <= 2 && abs(last.x0 - r.x0) <= 6 && abs(last.x1 - r.x1) <= 6 {
+                    if r.strength > last.strength {
+                        filteredH[filteredH.count - 1] = r
+                    }
                     continue
                 }
                 filteredH.append(r)
             }
 
-            func vEdgeContinuousCoverage(x: Int, y0: Int, y1: Int, skip: Int) -> Double {
+            func vEdgeContinuousCoverage(x: Int, y0: Int, y1: Int, skip: Int) -> (cov: Double, exactX: Int) {
                 let ys = y0 + skip
                 let ye = y1 - skip
-                guard ye > ys + 2 else { return 0 }
+                guard ye > ys + 2 else { return (0, x) }
                 var hits = 0
                 var curGap = 0
+                var hits0 = 0
+                var hitsM = 0
+                var hitsP = 0
                 for y in ys..<ye {
-                    var hit = false
-                    for dx in -2...2 {
-                        let xx = x + dx
-                        if xx >= 1 && xx < gw - 1 && edgeV[y * gw + xx] >= 6 {
-                            hit = true
-                            break
-                        }
-                    }
-                    if hit {
+                    let c0 = (x >= 1 && x < gw - 1) ? Int(edgeV[y * gw + x]) : 0
+                    let cm = (x - 1 >= 1) ? Int(edgeV[y * gw + x - 1]) : 0
+                    let cp = (x + 1 < gw - 1) ? Int(edgeV[y * gw + x + 1]) : 0
+                    if c0 >= 6 || cm >= 6 || cp >= 6 {
                         hits += 1
                         curGap = 0
+                        if c0 >= cm && c0 >= cp { hits0 += 1 }
+                        else if cm >= cp { hitsM += 1 }
+                        else { hitsP += 1 }
                     } else {
                         curGap += 1
-                        if curGap > maxGap { return 0 }
+                        if curGap > maxGap { return (0, x) }
                     }
                 }
-                return Double(hits) / Double(ye - ys)
+                let exactX = (hitsM > hits0 && hitsM >= hitsP) ? (x - 1) : ((hitsP > hits0 && hitsP > hitsM) ? (x + 1) : x)
+                return (Double(hits) / Double(ye - ys), exactX)
+            }
+
+            func hOutsideStats(y: Int, dir: Int, x0: Int, x1: Int, skip: Int) -> (clean: Bool, avgLuma: Int) {
+                let oy = y + dir * 2
+                guard oy >= 1, oy < gh - 1, x1 - x0 > skip * 2 + 4 else { return (true, -1) }
+                var dirty = 0
+                var sum = 0
+                var total = 0
+                for x in (x0 + skip)..<(x1 - skip) {
+                    total += 1
+                    let l = Int(luma[oy * gw + x])
+                    sum += l
+                    if abs(l - Int(luma[oy * gw + x - 1])) > 8 || edgeV[oy * gw + x] >= 8 {
+                        dirty += 1
+                    }
+                }
+                guard total > 0 else { return (true, -1) }
+                return (Double(dirty) / Double(total) <= 0.18, sum / total)
+            }
+
+            func hCoverage(y: Int, x0: Int, x1: Int, skip: Int) -> Double {
+                let xs = x0 + skip
+                let xe = x1 - skip
+                guard xe > xs + 2 else { return 0 }
+                var hits = 0
+                for x in xs..<xe {
+                    let e = max(Int(edgeH[y * gw + x]), Int(edgeH[(y - 1) * gw + x]), Int(edgeH[(y + 1) * gw + x]))
+                    if e >= 6 { hits += 1 }
+                }
+                return Double(hits) / Double(xe - xs)
             }
 
             for i in 0..<filteredH.count {
                 let top = filteredH[i]
-                var matchedInner: HRun?
-                var matchedOuter: HRun?
+                var firstMatch: (rect: CGRect, botY: Int, clean: Bool, lumaMatch: Bool)?
+                var outerMatch: (rect: CGRect, botY: Int, clean: Bool, lumaMatch: Bool)?
+
                 for j in (i + 1)..<filteredH.count {
                     let bot = filteredH[j]
                     let ch = bot.y - top.y
                     if ch < minCardH { continue }
                     if ch > Int(Double(ph) * 0.94) { break }
-                    if abs(top.x0 - bot.x0) > 10 || abs(top.x1 - bot.x1) > 10 { continue }
+                    let leftAligned = abs(top.x0 - bot.x0) <= 6
+                    let rightAligned = abs(top.x1 - bot.x1) <= 6
+                    guard leftAligned || rightAligned else { continue }
+                    guard abs(top.x0 - bot.x0) <= 24, abs(top.x1 - bot.x1) <= 24 else { continue }
 
-                    let skip = min(maxCornerSkip, max(baseCornerSkip, ch / 6))
                     let lx = min(top.x0, bot.x0)
                     let rx = max(top.x1, bot.x1)
+                    guard rx - lx >= minCardW else { continue }
+
+                    let skip = min(maxCornerSearch, max(baseCornerSkip, ch / 7))
 
                     var bestLC = 0.0
                     var bestLX = lx
-                    for candX in max(px0, lx - skip)...min(px1 - 1, lx + 2) {
-                        let c = vEdgeContinuousCoverage(x: candX, y0: top.y, y1: bot.y, skip: skip)
-                        if c > bestLC { bestLC = c; bestLX = candX }
+                    for d in 0...skip {
+                        let candidates = (d == 0) ? [lx] : (d <= 2 ? [lx - d, lx + d] : [lx - d])
+                        for cx in candidates {
+                            guard cx >= px0, cx < px1 - 1 else { continue }
+                            let res = vEdgeContinuousCoverage(x: cx, y0: top.y, y1: bot.y, skip: skip)
+                            if res.cov >= 0.86 {
+                                bestLC = res.cov
+                                bestLX = res.exactX
+                                break
+                            }
+                            if res.cov > bestLC {
+                                bestLC = res.cov
+                                bestLX = res.exactX
+                            }
+                        }
+                        if bestLC >= 0.86 { break }
                     }
                     guard bestLC >= 0.80 else { continue }
 
                     var bestRC = 0.0
                     var bestRX = rx
-                    for candX in max(px0 + 1, rx - 2)...min(px1, rx + skip) {
-                        let c = vEdgeContinuousCoverage(x: candX, y0: top.y, y1: bot.y, skip: skip)
-                        if c > bestRC { bestRC = c; bestRX = candX }
+                    for d in 0...skip {
+                        let candidates = (d == 0) ? [rx] : (d <= 2 ? [rx + d, rx - d] : [rx + d])
+                        for cx in candidates {
+                            guard cx > px0 + 1, cx <= px1 else { continue }
+                            let res = vEdgeContinuousCoverage(x: cx, y0: top.y, y1: bot.y, skip: skip)
+                            if res.cov >= 0.86 {
+                                bestRC = res.cov
+                                bestRX = res.exactX
+                                break
+                            }
+                            if res.cov > bestRC {
+                                bestRC = res.cov
+                                bestRX = res.exactX
+                            }
+                        }
+                        if bestRC >= 0.86 { break }
                     }
                     guard bestRC >= 0.80, bestRX - bestLX >= minCardW else { continue }
 
-                    if matchedInner == nil {
-                        matchedInner = HRun(y: bot.y, x0: bestLX, x1: bestRX)
-                        let rect = toGlobalRect(bestLX, top.y, bestRX, bot.y)
-                        if !rect.isEmpty { cardRects.append(rect) }
+                    let topCov = hCoverage(y: top.y, x0: bestLX, x1: bestRX, skip: skip)
+                    let botCov = hCoverage(y: bot.y, x0: bestLX, x1: bestRX, skip: skip)
+                    let topOut = hOutsideStats(y: top.y, dir: -1, x0: bestLX, x1: bestRX, skip: skip)
+                    let botOut = hOutsideStats(y: bot.y, dir: 1, x0: bestLX, x1: bestRX, skip: skip)
+                    let lumaMatch = topOut.avgLuma < 0 || botOut.avgLuma < 0 || abs(topOut.avgLuma - botOut.avgLuma) <= 22
+                    let standardEdges = topCov >= 0.65 && botCov >= 0.65 && max(topCov, botCov) >= 0.82
+                    let brightTopPhoto = topCov >= 0.35 && botCov >= 0.80 && bestLC >= 0.85 && bestRC >= 0.85 && topOut.clean && botOut.clean && lumaMatch
+                    guard standardEdges || brightTopPhoto else { continue }
+
+                    let rect = refineOuterBounds(
+                        x0: bestLX, y0: top.y, x1: bestRX, y1: bot.y,
+                        paneBounds: (px0, py0, px1, py1)
+                    )
+                    guard !rect.isEmpty else { continue }
+
+                    let entry = (rect: rect, botY: bot.y, clean: botOut.clean, lumaMatch: lumaMatch)
+                    if firstMatch == nil {
+                        firstMatch = entry
                     } else {
-                        matchedOuter = HRun(y: bot.y, x0: bestLX, x1: bestRX)
+                        outerMatch = entry
                     }
                 }
-                if let outer = matchedOuter, let inner = matchedInner, outer.y - inner.y >= minCardH {
-                    let rect = toGlobalRect(outer.x0, top.y, outer.x1, outer.y)
-                    if !rect.isEmpty { cardRects.append(rect) }
+
+                if let first = firstMatch {
+                    if let outer = outerMatch,
+                       (!first.clean || !first.lumaMatch) && outer.clean && outer.lumaMatch {
+                        cardRects.append(outer.rect)
+                    } else {
+                        cardRects.append(first.rect)
+                        if let outer = outerMatch, outer.botY - first.botY >= minCardH {
+                            cardRects.append(outer.rect)
+                        }
+                    }
                 }
             }
         }

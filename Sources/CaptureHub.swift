@@ -132,8 +132,8 @@ final class CaptureHub {
         }
     }
 
-    /// 截图：鼠标移到窗口上高亮，单击截这个窗口；按住拖动框选区域。
-    func captureRegion(intoNote: Bool = false) {
+    /// 截图：鼠标移到窗口上高亮，单击截这个窗口（开启区块模式时识别分栏与卡片）；按住拖动框选区域。
+    func captureRegion(intoNote: Bool = false, includeSubRegions: Bool = false) {
         if ScreenshotSelector.isActive || isCapturingWindow || ScreenshotEditor.shared.hasOpenEditor {
             if ScreenshotSelector.isActive {
                 ScreenshotSelector.focusActive()
@@ -144,18 +144,19 @@ final class CaptureHub {
             return
         }
         ScreenRecorder.shared.cancelChoosing()
-        guard prepareScreenCapture(feature: "截图") else { return }
-        ScreenshotSelector.begin { [weak self] result in
+        guard prepareScreenCapture(feature: includeSubRegions ? "区块截图" : "截图") else { return }
+        ScreenshotSelector.begin(includeSubRegions: includeSubRegions) { [weak self] result in
             guard let self, let result else { return }
             switch result {
-            case .region(let image, let frame):
+            case .region(let image, let frame, let title, let initialCrop):
                 self.finishScreenshot(
                     cgImage: image,
-                    title: "截图",
+                    title: title,
                     intoNote: intoNote,
-                    anchorFrame: ScreenGeometry.appKitRect(fromCG: frame)
+                    anchorFrame: ScreenGeometry.appKitRect(fromCG: frame),
+                    initialCrop: initialCrop
                 )
-            case .window(let window, let title, let crop, let frame):
+            case .window(let window, let title, let crop, let frame, let localBlockInBase):
                 self.isCapturingWindow = true
                 Task { @MainActor [weak self] in
                     guard let self else { return }
@@ -173,11 +174,23 @@ final class CaptureHub {
                         } else {
                             anchorFrame = ScreenGeometry.appKitRect(fromCG: frame)
                         }
+                        var initialCropPx: CGRect?
+                        if let block = localBlockInBase, frame.width > 0, frame.height > 0 {
+                            let sx = CGFloat(captured.image.width) / frame.width
+                            let sy = CGFloat(captured.image.height) / frame.height
+                            let minX = max(0, (block.minX * sx).rounded())
+                            let w = max(4, min(CGFloat(captured.image.width) - minX, (block.width * sx).rounded()))
+                            let h = max(4, min(CGFloat(captured.image.height), (block.height * sy).rounded()))
+                            let topOff = max(0, (block.minY * sy).rounded())
+                            let minY = max(0, min(CGFloat(captured.image.height) - h, CGFloat(captured.image.height) - topOff - h))
+                            initialCropPx = CGRect(x: minX, y: minY, width: w, height: h)
+                        }
                         self.finishScreenshot(
                             cgImage: captured.image,
                             title: title,
                             intoNote: intoNote,
-                            anchorFrame: anchorFrame
+                            anchorFrame: anchorFrame,
+                            initialCrop: initialCropPx
                         )
                     } else {
                         HUD.shared.show("无法截取这个窗口")
@@ -187,8 +200,22 @@ final class CaptureHub {
         }
     }
 
-    private func finishScreenshot(cgImage: CGImage, title: String, intoNote: Bool, anchorFrame: NSRect? = nil) {
-        let image = ImageDecoding.stableImage(cgImage: cgImage)
+    private func finishScreenshot(
+        cgImage: CGImage,
+        title: String,
+        intoNote: Bool,
+        anchorFrame: NSRect? = nil,
+        initialCrop: CGRect? = nil
+    ) {
+        let exportImage: CGImage
+        if intoNote, let initialCrop {
+            let topY = max(0, min(CGFloat(cgImage.height) - initialCrop.height, CGFloat(cgImage.height) - initialCrop.maxY))
+            let px = CGRect(x: initialCrop.minX, y: topY, width: initialCrop.width, height: initialCrop.height)
+            exportImage = cgImage.cropping(to: px) ?? cgImage
+        } else {
+            exportImage = cgImage
+        }
+        let image = ImageDecoding.stableImage(cgImage: exportImage)
         guard let item = remember(image: image, title: title, source: .screenshot, date: Date()) else {
             HUD.shared.show("无法读取截图")
             return
@@ -196,7 +223,7 @@ final class CaptureHub {
         if intoNote {
             NoteCenter.shared.collect(image: item.image, ocr: nil, announce: false)
         } else {
-            ScreenshotEditor.shared.open(cgImage: item.cgImage, fullScreen: false, anchorFrame: anchorFrame)
+            ScreenshotEditor.shared.open(cgImage: item.cgImage, fullScreen: false, anchorFrame: anchorFrame, initialCrop: initialCrop)
         }
     }
 

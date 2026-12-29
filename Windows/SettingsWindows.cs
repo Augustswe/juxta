@@ -13,6 +13,7 @@ enum HotkeyAction
 {
     Pin = 1,
     Capture = 2,
+    CaptureBlock = 12,
     CaptureScreen = 7,
     Record = 8,
     PassThrough = 3,
@@ -37,6 +38,7 @@ static class HotkeyManager
     [
         HotkeyAction.Pin,
         HotkeyAction.Capture,
+        HotkeyAction.CaptureBlock,
         HotkeyAction.CaptureScreen,
         HotkeyAction.Record,
         HotkeyAction.PassThrough,
@@ -54,7 +56,8 @@ static class HotkeyManager
     public static string TitleOf(HotkeyAction action) => action switch
     {
         HotkeyAction.Pin => "贴上最近的图片",
-        HotkeyAction.Capture => "截图（点窗口或框选）",
+        HotkeyAction.Capture => "截图（整窗或框选）",
+        HotkeyAction.CaptureBlock => "区块截图（分栏与卡片）",
         HotkeyAction.CaptureScreen => "截取整个屏幕",
         HotkeyAction.Record => "开始或停止录制屏幕",
         HotkeyAction.PassThrough => "鼠标穿透",
@@ -74,6 +77,7 @@ static class HotkeyManager
         {
             HotkeyAction.Pin => (uint)'V',
             HotkeyAction.Capture => (uint)'A',
+            HotkeyAction.CaptureBlock => (uint)'2',
             HotkeyAction.CaptureScreen => (uint)'3',
             HotkeyAction.Record => (uint)'R',
             HotkeyAction.PassThrough => (uint)'T',
@@ -1051,7 +1055,7 @@ sealed class HotkeySettingsWindow
         int screenW = Math.Max(800, PInvoke.GetSystemMetrics(SYSTEM_METRICS_INDEX.SM_CXSCREEN));
         int screenH = Math.Max(600, PInvoke.GetSystemMetrics(SYSTEM_METRICS_INDEX.SM_CYSCREEN));
         int width = 460;
-        int height = 520;
+        int height = Math.Max(520, 58 + HotkeyManager.AllActions.Length * 34 + 104);
         int x = (screenW - width) / 2;
         int y = (screenH - height) / 2;
 

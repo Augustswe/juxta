@@ -55,6 +55,7 @@ sealed class Annotation
 sealed class ScreenshotEditor
 {
     const uint WmDestroy = 0x0002;
+    const uint WmSetCursor = 0x0020;
     const uint WmKeyDown = 0x0100;
     const uint WmKeyUp = 0x0101;
     const uint WmChar = 0x0102;
@@ -180,6 +181,14 @@ sealed class ScreenshotEditor
     bool resizeChanged;
     List<Annotation>? resizeSnapshot;
 
+    // 可编辑裁剪框（图像像素坐标，左上角原点）
+    RectangleF? cropRect;
+    ResizeHandle cropDragHandle;
+    RectangleF? cropDragOriginal;
+    PointF cropMoveStart;
+    bool cropMoving;
+    bool cropChanged;
+
     // inline text
     HWND activeEdit;
     PointF textAnchor;
@@ -194,12 +203,21 @@ sealed class ScreenshotEditor
     DateTime lastTextResizeAt = DateTime.MinValue;
     IDisposable? activeEditFont;
 
-    ScreenshotEditor(CaptureItem item, bool fullScreen, Rectangle anchor)
+    ScreenshotEditor(CaptureItem item, bool fullScreen, Rectangle anchor, RectangleF? initialCrop = null)
     {
         this.item = item;
         this.fullScreen = fullScreen;
         this.anchorRect = anchor;
         source = item.Image;
+        if (initialCrop is { } ic)
+        {
+            var clamped = RectangleF.Intersect(ic, new RectangleF(0, 0, source.Width, source.Height));
+            if (clamped.Width >= 12 && clamped.Height >= 12 &&
+                (clamped.Width < source.Width - 2 || clamped.Height < source.Height - 2))
+            {
+                cropRect = clamped;
+            }
+        }
         previousForeground = PInvoke.GetForegroundWindow();
         currentLineWidth = Math.Clamp(Program.Settings.EditorLineWidth, 1f, 24f);
         fillEnabled = Program.Settings.EditorFillEnabled;
@@ -255,10 +273,10 @@ sealed class ScreenshotEditor
         Current = this;
     }
 
-    public static void Open(CaptureItem item, bool fullScreen, Rectangle anchor)
+    public static void Open(CaptureItem item, bool fullScreen, Rectangle anchor, RectangleF? initialCrop = null)
     {
         Program.CloseEditor();
-        var editor = new ScreenshotEditor(item, fullScreen, anchor);
+        var editor = new ScreenshotEditor(item, fullScreen, anchor, initialCrop);
         Program.Editor = editor;
         PInvoke.ShowWindow(editor.Handle, SHOW_WINDOW_CMD.SW_SHOW);
         PInvoke.SetForegroundWindow(editor.Handle);
@@ -299,6 +317,9 @@ sealed class ScreenshotEditor
     {
         switch (msg)
         {
+            case WmSetCursor:
+                if (UpdateEditorCursor()) return new LRESULT(1);
+                break;
             case WmLButtonDown:
                 OnLeftDown(ClientPoint(lParam));
                 return default;
@@ -596,11 +617,18 @@ sealed class ScreenshotEditor
             {
                 DrawAnnotation(g, draft, displayScale, imageOrigin);
             }
-            DrawImageBoundary(g, new RectangleF(
-                imageOrigin.X,
-                imageOrigin.Y,
-                source.Width * displayScale,
-                source.Height * displayScale));
+            if (cropRect is { } activeCrop)
+            {
+                DrawCropOverlay(g, activeCrop);
+            }
+            else
+            {
+                DrawImageBoundary(g, new RectangleF(
+                    imageOrigin.X,
+                    imageOrigin.Y,
+                    source.Width * displayScale,
+                    source.Height * displayScale));
+            }
             if (selectedIndex >= 0 && selectedIndex < annotations.Count)
             {
                 DrawSelection(g, annotations[selectedIndex]);
@@ -617,6 +645,168 @@ sealed class ScreenshotEditor
             DrawBar(g);
         }
         Layered.Show(Handle, bitmap, 1f);
+    }
+
+    void DrawCropOverlay(Graphics g, RectangleF crop)
+    {
+        var imgRect = new RectangleF(
+            imageOrigin.X,
+            imageOrigin.Y,
+            source.Width * displayScale,
+            source.Height * displayScale);
+        var viewCrop = new RectangleF(
+            imageOrigin.X + crop.X * displayScale,
+            imageOrigin.Y + crop.Y * displayScale,
+            crop.Width * displayScale,
+            crop.Height * displayScale);
+
+        using (var path = new GraphicsPath(FillMode.Alternate))
+        {
+            path.AddRectangle(imgRect);
+            path.AddRectangle(viewCrop);
+            using var dim = new SolidBrush(Color.FromArgb(98, 0, 0, 0));
+            g.FillPath(dim, path);
+        }
+
+        using (var pen = new Pen(Color.FromArgb(0, 122, 255), 2f))
+        {
+            g.DrawRectangle(pen, viewCrop.X, viewCrop.Y, viewCrop.Width, viewCrop.Height);
+        }
+
+        PointF[] pts =
+        [
+            new(viewCrop.Left, viewCrop.Top),
+            new(viewCrop.Left + viewCrop.Width / 2f, viewCrop.Top),
+            new(viewCrop.Right, viewCrop.Top),
+            new(viewCrop.Right, viewCrop.Top + viewCrop.Height / 2f),
+            new(viewCrop.Right, viewCrop.Bottom),
+            new(viewCrop.Left + viewCrop.Width / 2f, viewCrop.Bottom),
+            new(viewCrop.Left, viewCrop.Bottom),
+            new(viewCrop.Left, viewCrop.Top + viewCrop.Height / 2f),
+        ];
+        using (var fill = new SolidBrush(Color.White))
+        using (var ring = new Pen(Color.FromArgb(0, 122, 255), 1.5f))
+        {
+            foreach (var pt in pts)
+            {
+                var dot = new RectangleF(pt.X - 4f, pt.Y - 4f, 8f, 8f);
+                g.FillEllipse(fill, dot);
+                g.DrawEllipse(ring, dot);
+            }
+        }
+
+        if (cropDragHandle != ResizeHandle.None || cropMoving)
+        {
+            string label = $"{(int)MathF.Round(crop.Width)} × {(int)MathF.Round(crop.Height)}";
+            using var font = new Font("Segoe UI", 11.5f, FontStyle.Bold, GraphicsUnit.Pixel);
+            var ts = g.MeasureString(label, font);
+            float lx = Math.Clamp(viewCrop.Left, imgRect.Left + 4, Math.Max(imgRect.Left + 4, imgRect.Right - ts.Width - 14));
+            float ly = viewCrop.Top - ts.Height - 10 >= imgRect.Top
+                ? viewCrop.Top - ts.Height - 8
+                : Math.Min(imgRect.Bottom - ts.Height - 6, viewCrop.Top + 6);
+            var pill = new RectangleF(lx, ly, ts.Width + 10, ts.Height + 4);
+            using var bg = new SolidBrush(Color.FromArgb(185, 0, 0, 0));
+            using var pillPath = RoundRect(pill, 4);
+            g.FillPath(bg, pillPath);
+            using var fg = new SolidBrush(Color.White);
+            g.DrawString(label, font, fg, pill.X + 5, pill.Y + 2);
+        }
+    }
+
+    ResizeHandle? CropHandleHit(PointF point, bool allowEdges)
+    {
+        if (cropRect is not { } crop) return null;
+        float scale = Math.Max(0.0001f, displayScale);
+        float radius = 10f / scale;
+        float mx = crop.X + crop.Width / 2f;
+        float my = crop.Y + crop.Height / 2f;
+        (ResizeHandle Kind, PointF Pt)[] handles =
+        [
+            (ResizeHandle.TopLeft, new PointF(crop.Left, crop.Top)),
+            (ResizeHandle.Top, new PointF(mx, crop.Top)),
+            (ResizeHandle.TopRight, new PointF(crop.Right, crop.Top)),
+            (ResizeHandle.Right, new PointF(crop.Right, my)),
+            (ResizeHandle.BottomRight, new PointF(crop.Right, crop.Bottom)),
+            (ResizeHandle.Bottom, new PointF(mx, crop.Bottom)),
+            (ResizeHandle.BottomLeft, new PointF(crop.Left, crop.Bottom)),
+            (ResizeHandle.Left, new PointF(crop.Left, my)),
+        ];
+        ResizeHandle? best = null;
+        float bestDist = float.MaxValue;
+        foreach (var h in handles)
+        {
+            float d = MathF.Sqrt((point.X - h.Pt.X) * (point.X - h.Pt.X) + (point.Y - h.Pt.Y) * (point.Y - h.Pt.Y));
+            if (d <= radius && d < bestDist)
+            {
+                bestDist = d;
+                best = h.Kind;
+            }
+        }
+        if (best.HasValue) return best;
+        if (!allowEdges) return null;
+        float edgeSlop = 6f / scale;
+        bool withinX = point.X >= crop.Left - edgeSlop && point.X <= crop.Right + edgeSlop;
+        bool withinY = point.Y >= crop.Top - edgeSlop && point.Y <= crop.Bottom + edgeSlop;
+        if (withinX && MathF.Abs(point.Y - crop.Top) <= edgeSlop) return ResizeHandle.Top;
+        if (withinX && MathF.Abs(point.Y - crop.Bottom) <= edgeSlop) return ResizeHandle.Bottom;
+        if (withinY && MathF.Abs(point.X - crop.Left) <= edgeSlop) return ResizeHandle.Left;
+        if (withinY && MathF.Abs(point.X - crop.Right) <= edgeSlop) return ResizeHandle.Right;
+        return null;
+    }
+
+    Rectangle RoundedCropRect(RectangleF crop)
+    {
+        int x = Math.Clamp((int)MathF.Round(crop.X), 0, Math.Max(0, source.Width - 1));
+        int y = Math.Clamp((int)MathF.Round(crop.Y), 0, Math.Max(0, source.Height - 1));
+        int w = Math.Clamp((int)MathF.Round(crop.Width), 1, Math.Max(1, source.Width - x));
+        int h = Math.Clamp((int)MathF.Round(crop.Height), 1, Math.Max(1, source.Height - y));
+        return new Rectangle(x, y, w, h);
+    }
+
+    unsafe bool UpdateEditorCursor()
+    {
+        if (ocrMode)
+        {
+            PInvoke.SetCursor(PInvoke.LoadCursor(default, (char*)32512));
+            return true;
+        }
+        if (!PInvoke.GetCursorPos(out var screenPt)) return false;
+        var pt = new PointF(screenPt.X - windowX, screenPt.Y - windowY);
+        if (!canvasRect.Contains(pt))
+        {
+            PInvoke.SetCursor(PInvoke.LoadCursor(default, (char*)32512));
+            return true;
+        }
+        var imgPt = ClampedImage(ToImage(pt));
+        int cursorId = tool == null ? 32512 : 32515;
+        if (cropRect is { } crop)
+        {
+            var handle = cropDragHandle != ResizeHandle.None ? cropDragHandle : CropHandleHit(imgPt, allowEdges: tool == null);
+            if (handle.HasValue && handle.Value != ResizeHandle.None)
+            {
+                cursorId = handle.Value switch
+                {
+                    ResizeHandle.TopLeft or ResizeHandle.BottomRight => 32642,
+                    ResizeHandle.TopRight or ResizeHandle.BottomLeft => 32643,
+                    ResizeHandle.Left or ResizeHandle.Right => 32644,
+                    ResizeHandle.Top or ResizeHandle.Bottom => 32645,
+                    _ => cursorId,
+                };
+            }
+            else if (tool == null && (cropMoving || (HitIndex(imgPt) < 0 && crop.Contains(imgPt))))
+            {
+                cursorId = 32646;
+            }
+        }
+        PInvoke.SetCursor(PInvoke.LoadCursor(default, (char*)cursorId));
+        return true;
+    }
+
+    void OnCropChanged()
+    {
+        ocrLines = [];
+        if (ocrMode) ExitOcrMode();
+        if (translationBubbles.Count > 0) ClearTranslationBubbles();
     }
 
     static void DrawImageBoundary(Graphics g, RectangleF rect)
@@ -1195,6 +1385,18 @@ sealed class ScreenshotEditor
                 return;
             }
         }
+        var cropHandle = CropHandleHit(anchor, allowEdges: tool == null);
+        if (cropHandle.HasValue && cropRect is { } currentCrop)
+        {
+            selectedIndex = -1;
+            cropDragHandle = cropHandle.Value;
+            cropDragOriginal = currentCrop;
+            cropMoving = false;
+            cropChanged = false;
+            PInvoke.SetCapture(Handle);
+            Render();
+            return;
+        }
         int hitIndex = HitIndex(anchor);
         if (hitIndex >= 0)
         {
@@ -1207,6 +1409,17 @@ sealed class ScreenshotEditor
         selectedIndex = -1;
         if (tool == null)
         {
+            if (cropRect is { } moveCrop && moveCrop.Contains(anchor))
+            {
+                cropDragHandle = ResizeHandle.None;
+                cropDragOriginal = moveCrop;
+                cropMoveStart = anchor;
+                cropMoving = true;
+                cropChanged = false;
+                PInvoke.SetCapture(Handle);
+                Render();
+                return;
+            }
             StartWindowDrag();
             Render();
             return;
@@ -1450,6 +1663,60 @@ sealed class ScreenshotEditor
             UpdateWindowDrag();
             return;
         }
+        if (cropDragHandle != ResizeHandle.None && cropDragOriginal is { } origCrop)
+        {
+            var p = ClampedImage(ToImage(point));
+            float minSide = Math.Max(12f, 12f / Math.Max(0.0001f, displayScale));
+            float left = origCrop.Left;
+            float right = origCrop.Right;
+            float top = origCrop.Top;
+            float bottom = origCrop.Bottom;
+            switch (cropDragHandle)
+            {
+                case ResizeHandle.TopLeft:
+                    left = Math.Min(p.X, right - minSide);
+                    top = Math.Min(p.Y, bottom - minSide);
+                    break;
+                case ResizeHandle.Top:
+                    top = Math.Min(p.Y, bottom - minSide);
+                    break;
+                case ResizeHandle.TopRight:
+                    right = Math.Max(p.X, left + minSide);
+                    top = Math.Min(p.Y, bottom - minSide);
+                    break;
+                case ResizeHandle.Right:
+                    right = Math.Max(p.X, left + minSide);
+                    break;
+                case ResizeHandle.BottomRight:
+                    right = Math.Max(p.X, left + minSide);
+                    bottom = Math.Max(p.Y, top + minSide);
+                    break;
+                case ResizeHandle.Bottom:
+                    bottom = Math.Max(p.Y, top + minSide);
+                    break;
+                case ResizeHandle.BottomLeft:
+                    left = Math.Min(p.X, right - minSide);
+                    bottom = Math.Max(p.Y, top + minSide);
+                    break;
+                case ResizeHandle.Left:
+                    left = Math.Min(p.X, right - minSide);
+                    break;
+            }
+            cropRect = RectangleF.FromLTRB(left, top, right, bottom);
+            cropChanged = true;
+            Render();
+            return;
+        }
+        if (cropMoving && cropDragOriginal is { } moveOrig)
+        {
+            var p = ClampedImage(ToImage(point));
+            float dx = Math.Clamp(p.X - cropMoveStart.X, -moveOrig.Left, source.Width - moveOrig.Right);
+            float dy = Math.Clamp(p.Y - cropMoveStart.Y, -moveOrig.Top, source.Height - moveOrig.Bottom);
+            cropRect = new RectangleF(moveOrig.X + dx, moveOrig.Y + dy, moveOrig.Width, moveOrig.Height);
+            cropChanged = true;
+            Render();
+            return;
+        }
         if (resizeIndex >= 0)
         {
             if (resizeOriginal == null) return;
@@ -1546,6 +1813,19 @@ sealed class ScreenshotEditor
         if (draggingWindow)
         {
             draggingWindow = false;
+            return;
+        }
+        if (cropDragHandle != ResizeHandle.None || cropMoving)
+        {
+            cropDragHandle = ResizeHandle.None;
+            cropDragOriginal = null;
+            cropMoving = false;
+            if (cropChanged)
+            {
+                cropChanged = false;
+                OnCropChanged();
+            }
+            Render();
             return;
         }
         if (resizeIndex >= 0)
@@ -2361,12 +2641,24 @@ sealed class ScreenshotEditor
     Bitmap Flatten()
     {
         var output = new Bitmap(source.Width, source.Height, PixelFormat.Format32bppArgb);
-        using var g = Graphics.FromImage(output);
-        g.SmoothingMode = SmoothingMode.AntiAlias;
-        g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
-        g.DrawImage(source, 0, 0, source.Width, source.Height);
-        foreach (var annotation in annotations)
-            DrawAnnotation(g, annotation, 1f, PointF.Empty);
+        using (var g = Graphics.FromImage(output))
+        {
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+            g.DrawImage(source, 0, 0, source.Width, source.Height);
+            foreach (var annotation in annotations)
+                DrawAnnotation(g, annotation, 1f, PointF.Empty);
+        }
+        if (cropRect is { } crop)
+        {
+            var r = RoundedCropRect(crop);
+            if (r.Width >= 1 && r.Height >= 1 && (r.Width < output.Width || r.Height < output.Height))
+            {
+                var cropped = output.Clone(r, PixelFormat.Format32bppArgb);
+                output.Dispose();
+                return cropped;
+            }
+        }
         return output;
     }
 
@@ -2500,6 +2792,35 @@ sealed class ScreenshotEditor
         return best;
     }
 
+    (Bitmap Image, RectangleF? Crop) PrepareOcrInput()
+    {
+        if (cropRect is { } crop)
+        {
+            var r = RoundedCropRect(crop);
+            if (r.Width >= 2 && r.Height >= 2 && (r.Width < source.Width || r.Height < source.Height))
+                return (source.Clone(r, PixelFormat.Format32bppArgb), new RectangleF(r.X, r.Y, r.Width, r.Height));
+        }
+        return (CaptureItem.CloneBitmap(source), null);
+    }
+
+    List<OcrLine> RemapOcrLines(List<OcrLine> lines, RectangleF? crop)
+    {
+        if (crop is not { } c) return lines;
+        float fullW = Math.Max(1f, source.Width);
+        float fullH = Math.Max(1f, source.Height);
+        var mapped = new List<OcrLine>(lines.Count);
+        foreach (var line in lines)
+        {
+            var box = new RectangleF(
+                (c.X + line.Box.Left * c.Width) / fullW,
+                (c.Y + line.Box.Top * c.Height) / fullH,
+                line.Box.Width * c.Width / fullW,
+                line.Box.Height * c.Height / fullH);
+            mapped.Add(new OcrLine(line.Text, box));
+        }
+        return mapped;
+    }
+
     void ToggleOcrMode()
     {
         if (ocrMode)
@@ -2518,12 +2839,12 @@ sealed class ScreenshotEditor
         ocrCts?.Cancel();
         ocrCts = new CancellationTokenSource();
         var ct = ocrCts.Token;
-        var clone = CaptureItem.CloneBitmap(source);
+        var (clone, ocrCrop) = PrepareOcrInput();
         _ = Task.Run(async () =>
         {
             try
             {
-                var lines = await WinOcr.RecognizeAsync(clone, ct);
+                var lines = RemapOcrLines(await WinOcr.RecognizeAsync(clone, ct), ocrCrop);
                 Program.RunOnUi(() =>
                 {
                     if (Current != this) return;
@@ -2779,13 +3100,13 @@ sealed class ScreenshotEditor
         var chosenLines = ocrMode && ocrSelected.Count > 0
             ? ocrSelected.OrderBy(i => i).Select(i => ocrLines[i]).ToList()
             : null;
-        var clone = CaptureItem.CloneBitmap(source);
+        var (clone, ocrCrop) = PrepareOcrInput();
 
         _ = Task.Run(async () =>
         {
             try
             {
-                var lines = chosenLines ?? (ocrLines.Count > 0 ? ocrLines : await WinOcr.RecognizeAsync(clone, ct));
+                var lines = chosenLines ?? (ocrLines.Count > 0 ? ocrLines : RemapOcrLines(await WinOcr.RecognizeAsync(clone, ct), ocrCrop));
                 ct.ThrowIfCancellationRequested();
                 if (lines.Count == 0)
                 {

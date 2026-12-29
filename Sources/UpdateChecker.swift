@@ -21,9 +21,34 @@ final class UpdateChecker {
     }
 
     private let defaultDownloadURL = "https://github.com/Augustswe/juxta/releases/latest"
-    private(set) var availableUpdate: AppUpdate?
+    private(set) var availableUpdate: AppUpdate? {
+        didSet {
+            if oldValue?.version != availableUpdate?.version {
+                onAvailabilityChange?(availableUpdate)
+            }
+        }
+    }
+    var onAvailabilityChange: ((AppUpdate?) -> Void)?
     private var checking = false
     private var updating = false
+    private var periodicTimer: Timer?
+
+    func startPeriodicChecks(interval: TimeInterval = 6 * 3600) {
+        periodicTimer?.invalidate()
+        let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.checkOnLaunch()
+            }
+        }
+        timer.tolerance = 300
+        RunLoop.main.add(timer, forMode: .common)
+        periodicTimer = timer
+    }
+
+    func stopPeriodicChecks() {
+        periodicTimer?.invalidate()
+        periodicTimer = nil
+    }
 
     private var manifestURL: URL {
         if let override = ProcessInfo.processInfo.environment["JUXTA_UPDATE_MANIFEST_URL"],

@@ -13,6 +13,7 @@ struct ScreenshotTarget {
     let hitFrame: CGRect
     let windowTitle: String
     let regionTitle: String?
+    let canCropFromFreeze: Bool
 }
 
 struct CapturedWindow {
@@ -25,8 +26,8 @@ struct CapturedWindow {
 @MainActor
 final class ScreenshotSelector: NSObject {
     enum Result {
-        case window(SCWindow, String, CGRect?, CGRect)
-        case region(CGImage, CGRect)
+        case window(SCWindow, String, CGRect?, CGRect, CGRect? = nil)
+        case region(CGImage, CGRect, String = "截图", CGRect? = nil)
     }
 
     private static var active: ScreenshotSelector?
@@ -43,14 +44,14 @@ final class ScreenshotSelector: NSObject {
     private var flagsMonitor: Any?
     private var completion: (@MainActor (Result?) -> Void)?
 
-    static func begin(completion: @escaping @MainActor (Result?) -> Void) {
+    static func begin(includeSubRegions: Bool = false, completion: @escaping @MainActor (Result?) -> Void) {
         guard active == nil else {
             active?.focusUnderMouse()
             return
         }
         let selector = ScreenshotSelector()
         active = selector
-        selector.prepare(completion: completion)
+        selector.prepare(includeSubRegions: includeSubRegions, completion: completion)
     }
 
     @discardableResult
@@ -76,7 +77,7 @@ final class ScreenshotSelector: NSObject {
         }
     }
 
-    private func prepare(completion: @escaping @MainActor (Result?) -> Void) {
+    private func prepare(includeSubRegions: Bool, completion: @escaping @MainActor (Result?) -> Void) {
         self.completion = completion
         let shots = Self.captureScreenShots()
         guard !shots.isEmpty else {
@@ -100,12 +101,14 @@ final class ScreenshotSelector: NSObject {
                     windowFrame: candidate.frame,
                     hitFrame: candidate.frame,
                     windowTitle: candidate.title,
-                    regionTitle: nil
+                    regionTitle: nil,
+                    canCropFromFreeze: false
                 )
             }
             for view in self.pickerViews {
                 view.updateTargets(baseTargets)
             }
+            guard includeSubRegions else { return }
 
             var browserQueries: [(index: Int, pid: pid_t, bundleID: String, frame: CGRect, title: String)] = []
             for (index, candidate) in candidates.enumerated() {
@@ -121,14 +124,25 @@ final class ScreenshotSelector: NSObject {
             }
 
             let ownPID = ProcessInfo.processInfo.processIdentifier
+            let mouseCG = ScreenGeometry.cgPoint(fromAppKit: NSEvent.mouseLocation)
+            let frontMostBrowserIndices = Set(
+                browserQueries
+                    .filter { q in q.frame.contains(mouseCG) || !candidates.prefix(q.index).contains(where: { $0.frame.contains(CGPoint(x: q.frame.midX, y: q.frame.midY)) }) }
+                    .prefix(3)
+                    .map(\.index)
+            )
             let windowMeta: [(index: Int, frame: CGRect, pid: pid_t, window: SCWindow, title: String)] = candidates.enumerated().map {
                 ($0.offset, $0.element.frame, $0.element.window.owningApplication?.processID ?? 0, $0.element.window, $0.element.title)
             }
             let screenSnapshots = shots.map { (frame: $0.frame, scale: $0.scale, image: $0.image) }
 
             let enriched: [ScreenshotTarget] = await Task.detached(priority: .userInitiated) {
+                let buffers = screenSnapshots.compactMap { snap -> ScreenVisualBuffer? in
+                    ScreenVisualBuffer.make(from: snap.image, frame: snap.frame, scale: snap.scale)
+                }
+
                 var browserMap: [Int: [BrowserRegion]] = [:]
-                for q in browserQueries {
+                for q in browserQueries where frontMostBrowserIndices.contains(q.index) {
                     if let regions = BrowserRegionDetector.regions(
                         pid: q.pid,
                         bundleID: q.bundleID,
@@ -137,10 +151,6 @@ final class ScreenshotSelector: NSObject {
                     ), !regions.isEmpty {
                         browserMap[q.index] = regions
                     }
-                }
-
-                let buffers = screenSnapshots.compactMap { snap -> ScreenVisualBuffer? in
-                    ScreenVisualBuffer.make(from: snap.image, frame: snap.frame, scale: snap.scale)
                 }
 
                 var result: [ScreenshotTarget] = []
@@ -158,12 +168,14 @@ final class ScreenshotSelector: NSObject {
 
                     // 浏览器工具栏（标签栏、地址栏、书签栏）保持在最优先
                     for region in browserRegions {
+                        let unoccluded = !frontFrames.contains { $0.intersects(region.frame) }
                         result.append(ScreenshotTarget(
                             window: item.window,
                             windowFrame: winFrame,
                             hitFrame: region.frame,
                             windowTitle: item.title,
-                            regionTitle: region.title
+                            regionTitle: region.title,
+                            canCropFromFreeze: unoccluded
                         ))
                     }
 
@@ -171,7 +183,7 @@ final class ScreenshotSelector: NSObject {
                     let eligibleForVisual = item.pid != ownPID
                         && winFrame.width >= 260
                         && winFrame.height >= 180
-                        && analyzedVisual < 8
+                        && (winFrame.contains(mouseCG) || analyzedVisual < 4)
                     if eligibleForVisual {
                         let searchRect = (webAreaFrame ?? winFrame).intersection(winFrame)
                         let occludedMostly = frontFrames.contains { front in
@@ -189,24 +201,28 @@ final class ScreenshotSelector: NSObject {
                                 if frontFrames.contains(where: { $0.contains(center) }) {
                                     continue
                                 }
+                                let unoccluded = !frontFrames.contains { $0.intersects(vr.frame) }
                                 result.append(ScreenshotTarget(
                                     window: item.window,
                                     windowFrame: winFrame,
                                     hitFrame: vr.frame,
                                     windowTitle: item.title,
-                                    regionTitle: vr.title
+                                    regionTitle: vr.title,
+                                    canCropFromFreeze: unoccluded
                                 ))
                             }
                         }
                     }
 
                     if let webAreaFrame {
+                        let unoccluded = !frontFrames.contains { $0.intersects(webAreaFrame) }
                         result.append(ScreenshotTarget(
                             window: item.window,
                             windowFrame: winFrame,
                             hitFrame: webAreaFrame,
                             windowTitle: item.title,
-                            regionTitle: "网页内容"
+                            regionTitle: "网页内容",
+                            canCropFromFreeze: unoccluded
                         ))
                     }
 
@@ -215,7 +231,8 @@ final class ScreenshotSelector: NSObject {
                         windowFrame: winFrame,
                         hitFrame: winFrame,
                         windowTitle: item.title,
-                        regionTitle: nil
+                        regionTitle: nil,
+                        canCropFromFreeze: false
                     ))
                     frontFrames.append(winFrame)
                 }
@@ -577,6 +594,25 @@ private final class ScreenshotPickerView: NSView {
         NSCursor.crosshair.set()
     }
 
+    private static func contextFrame(around hitFrame: CGRect, inside containerFrame: CGRect) -> CGRect {
+        let padX = max(140, min(260, hitFrame.width * 0.6))
+        let padY = max(120, min(220, hitFrame.height * 0.6))
+        let expanded = hitFrame.insetBy(dx: -padX, dy: -padY).intersection(containerFrame)
+        return expanded.isNull || expanded.width < hitFrame.width || expanded.height < hitFrame.height
+            ? hitFrame
+            : expanded
+    }
+
+    private func localCropInPixels(cropCG: CGRect, containerCG: CGRect, imageWidth: Int, imageHeight: Int) -> CGRect {
+        let scaleX = containerCG.width > 0 ? CGFloat(imageWidth) / containerCG.width : 1
+        let scaleY = containerCG.height > 0 ? CGFloat(imageHeight) / containerCG.height : 1
+        let minX = max(0, ((cropCG.minX - containerCG.minX) * scaleX).rounded())
+        let w = max(4, min(CGFloat(imageWidth) - minX, (cropCG.width * scaleX).rounded()))
+        let h = max(4, min(CGFloat(imageHeight), (cropCG.height * scaleY).rounded()))
+        let topOffset = max(0, ((cropCG.minY - containerCG.minY) * scaleY).rounded())
+        let minY = max(0, min(CGFloat(imageHeight) - h, CGFloat(imageHeight) - topOffset - h))
+        return CGRect(x: minX, y: minY, width: w, height: h)
+    }
     private func target(atCG point: CGPoint) -> ScreenshotTarget? {
         targets.first { $0.hitFrame.contains(point) }
     }
@@ -622,11 +658,13 @@ private final class ScreenshotPickerView: NSView {
         let globalY = localRect.minY + contentOrigin.y
         let localX = globalX - shot.frame.minX
         let localY = globalY - shot.frame.minY
+        let scaleX = shot.frame.width > 0 ? CGFloat(shot.image.width) / shot.frame.width : shot.scale
+        let scaleY = shot.frame.height > 0 ? CGFloat(shot.image.height) / shot.frame.height : shot.scale
         let pixels = CGRect(
-            x: (localX * shot.scale).rounded(),
-            y: (localY * shot.scale).rounded(),
-            width: (localRect.width * shot.scale).rounded(),
-            height: (localRect.height * shot.scale).rounded()
+            x: (localX * scaleX).rounded(),
+            y: (localY * scaleY).rounded(),
+            width: (localRect.width * scaleX).rounded(),
+            height: (localRect.height * scaleY).rounded()
         ).intersection(CGRect(x: 0, y: 0, width: CGFloat(shot.image.width), height: CGFloat(shot.image.height)))
         guard pixels.width >= 1, pixels.height >= 1 else { return nil }
         return shot.image.cropping(to: pixels)
@@ -824,19 +862,48 @@ private final class ScreenshotPickerView: NSView {
             return
         }
         if optionHeld, target.regionTitle != nil {
-            onPick?(.window(target.window, target.windowTitle, nil, target.windowFrame))
+            onPick?(.window(target.window, target.windowTitle, nil, target.windowFrame, nil))
             return
         }
         if let region = target.regionTitle {
+            if target.canCropFromFreeze {
+                let shotBounds = shots.first { $0.frame.intersects(target.hitFrame) }?.frame ?? CGRect(origin: contentOrigin, size: bounds.size)
+                let visibleWin = target.windowFrame.intersection(shotBounds)
+                let baseCG = Self.contextFrame(around: target.hitFrame, inside: visibleWin.isNull ? target.hitFrame : visibleWin)
+                let localBase = viewRect(for: baseCG).intersection(bounds)
+                if localBase.width >= 4, localBase.height >= 4, let image = cropRegion(localRect: localBase) {
+                    let frame = CGRect(
+                        x: localBase.minX + contentOrigin.x,
+                        y: localBase.minY + contentOrigin.y,
+                        width: localBase.width,
+                        height: localBase.height
+                    )
+                    let initialCrop = localCropInPixels(
+                        cropCG: target.hitFrame,
+                        containerCG: frame,
+                        imageWidth: image.width,
+                        imageHeight: image.height
+                    )
+                    onPick?(.region(image, frame, "\(target.windowTitle) · \(region)", initialCrop))
+                    return
+                }
+            }
+            let baseCG = Self.contextFrame(around: target.hitFrame, inside: target.windowFrame)
             let crop = CGRect(
-                x: target.hitFrame.minX - target.windowFrame.minX,
-                y: target.hitFrame.minY - target.windowFrame.minY,
+                x: baseCG.minX - target.windowFrame.minX,
+                y: baseCG.minY - target.windowFrame.minY,
+                width: baseCG.width,
+                height: baseCG.height
+            )
+            let localInContext = CGRect(
+                x: target.hitFrame.minX - baseCG.minX,
+                y: target.hitFrame.minY - baseCG.minY,
                 width: target.hitFrame.width,
                 height: target.hitFrame.height
             )
-            onPick?(.window(target.window, "\(target.windowTitle) · \(region)", crop, target.hitFrame))
+            onPick?(.window(target.window, "\(target.windowTitle) · \(region)", crop, baseCG, localInContext))
         } else {
-            onPick?(.window(target.window, target.windowTitle, nil, target.windowFrame))
+            onPick?(.window(target.window, target.windowTitle, nil, target.windowFrame, nil))
         }
     }
 

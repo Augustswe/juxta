@@ -286,6 +286,7 @@ final class HelpWindowController: NSObject, NSWindowDelegate {
     private func quickStartViews() -> [NSView] {
         let pin = hotkey(.pin)
         let capture = hotkey(.capture)
+        let block = hotkey(.captureBlock)
         let full = hotkey(.captureScreen)
         var views: [NSView] = []
         if launchMode {
@@ -304,7 +305,7 @@ final class HelpWindowController: NSObject, NSWindowDelegate {
         views.append(stepCard(
             number: "1",
             title: "截图",
-            detail: "按 \(capture) 点窗口或拖动框选，按 \(full) 截整屏。截完直接出现在原位，可以马上标注。",
+            detail: "按 \(capture) 截整窗或拖动框选，按 \(block) 按页面分栏和卡片区块截取，按 \(full) 截整屏。截完直接出现在原位，可以马上标注。",
             keycap: capture
         ))
         views.append(stepCard(
@@ -361,6 +362,7 @@ final class HelpWindowController: NSObject, NSWindowDelegate {
 
     private func captureViews() -> [NSView] {
         let capture = hotkey(.capture)
+        let block = hotkey(.captureBlock)
         let full = hotkey(.captureScreen)
         var views: [NSView] = [
             header("截图与标注", subtitle: "截图后在原位直接编辑，确认后自动复制并成为最近一张。"),
@@ -369,8 +371,8 @@ final class HelpWindowController: NSObject, NSWindowDelegate {
             symbol: "camera.viewfinder",
             title: "怎么截",
             bullets: [
-                "按 \(capture)：鼠标移到窗口上高亮，单击截这个窗口；按住拖动框选区域。",
-                "macOS 浏览器窗口会按标签栏、地址栏、书签栏、网页内容拆分，悬停哪块截哪块；按住 ⌥ 单击截整个窗口。",
+                "按 \(capture)：鼠标移到窗口上高亮，单击截整个窗口；按住拖动自由框选区域。",
+                "按 \(block)：自动识别页面的顶部栏、分栏、卡片或浏览器标签/地址栏，悬停哪块截哪块；按住 ⌥ 单击仍可截整个窗口。",
                 "按 \(full)：截取鼠标所在的整块屏幕。按 Esc 或右键取消。",
             ]
         ))

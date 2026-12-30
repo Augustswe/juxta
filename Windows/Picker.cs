@@ -29,7 +29,6 @@ sealed class PickerOutcome
     public PickerResultKind Kind;
     public Bitmap Image = null!;
     public Rectangle Bounds;
-    public Rectangle? CropBounds;
     public string Title = "";
     public HWND Window;
 }
@@ -520,15 +519,6 @@ sealed class ScreenshotPicker
         Finish(outcome);
     }
 
-    static Rectangle ContextBoundsAround(Rectangle hit, Rectangle container)
-    {
-        int padX = Math.Clamp((int)MathF.Round(hit.Width * 0.6f), 140, 260);
-        int padY = Math.Clamp((int)MathF.Round(hit.Height * 0.6f), 120, 220);
-        var expanded = Rectangle.Inflate(hit, padX, padY);
-        expanded.Intersect(container);
-        return (expanded.Width >= hit.Width && expanded.Height >= hit.Height) ? expanded : hit;
-    }
-
     void FinishWindow(WindowTarget target)
     {
         if (target.IsSubRegion && !AltHeld)
@@ -536,18 +526,13 @@ sealed class ScreenshotPicker
             var clipped = Rectangle.Intersect(target.Bounds, virtualScreen);
             if (clipped.Width >= 1 && clipped.Height >= 1)
             {
-                var container = Rectangle.Intersect(target.ParentBounds, virtualScreen);
-                if (container.Width < clipped.Width || container.Height < clipped.Height)
-                    container = virtualScreen;
-                var contextBounds = ContextBoundsAround(clipped, container);
-                var local = LocalRect(contextBounds);
+                var local = LocalRect(clipped);
                 var crop = snapshot.Clone(local, PixelFormat.Format32bppArgb);
                 Finish(new PickerOutcome
                 {
                     Kind = PickerResultKind.Window,
                     Image = crop,
-                    Bounds = contextBounds,
-                    CropBounds = clipped,
+                    Bounds = clipped,
                     Title = string.IsNullOrWhiteSpace(target.Title)
                         ? target.RegionTitle!
                         : $"{target.Title} · {target.RegionTitle}",

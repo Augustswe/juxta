@@ -42,6 +42,28 @@ enum ScreenshotMarkup {
         case text
     }
 
+    enum LabelAnchor: Int, CaseIterable {
+        case top = 0
+        case inside = 1
+        case bottom = 2
+
+        var next: LabelAnchor {
+            switch self {
+            case .top: return .inside
+            case .inside: return .bottom
+            case .bottom: return .top
+            }
+        }
+
+        var menuTitle: String {
+            switch self {
+            case .top: return "框上方"
+            case .inside: return "框内居中"
+            case .bottom: return "框下方"
+            }
+        }
+    }
+
     struct Annotation {
         var kind: ShapeKind
         var color: NSColor
@@ -53,6 +75,9 @@ enum ScreenshotMarkup {
         var fontSize: CGFloat = 36
         var filled: Bool = true
         var maxWidth: CGFloat = 0
+        var id: UUID = UUID()
+        var attachedId: UUID? = nil
+        var anchor: LabelAnchor = .top
     }
 
     static func staticColor(_ color: NSColor) -> NSColor {
@@ -63,9 +88,10 @@ enum ScreenshotMarkup {
         text: String,
         fontSize: CGFloat,
         maxWidth: CGFloat = 0,
-        color: NSColor = .black
+        color: NSColor = .black,
+        weight: NSFont.Weight = .semibold
     ) -> (storage: NSTextStorage, layoutManager: NSLayoutManager, container: NSTextContainer, size: CGSize) {
-        let font = NSFont.systemFont(ofSize: max(4, fontSize), weight: .semibold)
+        let font = NSFont.systemFont(ofSize: max(4, fontSize), weight: weight)
         let attrs: [NSAttributedString.Key: Any] = [
             .font: font,
             .foregroundColor: color,
@@ -84,8 +110,65 @@ enum ScreenshotMarkup {
         return (storage, lm, tc, size)
     }
 
-    static func textSize(for text: String, fontSize: CGFloat, maxWidth: CGFloat = 0) -> CGSize {
-        textLayout(text: text.isEmpty ? " " : text, fontSize: fontSize, maxWidth: maxWidth).size
+    static func textSize(for text: String, fontSize: CGFloat, maxWidth: CGFloat = 0, weight: NSFont.Weight = .semibold) -> CGSize {
+        textLayout(text: text.isEmpty ? " " : text, fontSize: fontSize, maxWidth: maxWidth, weight: weight).size
+    }
+
+    struct AttachedLabelPlacement {
+        let origin: CGPoint
+        let size: CGSize
+        let maxWidth: CGFloat
+        let badgeRect: CGRect
+    }
+
+    /// 依附说明底牌内边距（图像像素，随字号比例固定，缩放画布时不漂移）。
+    static func attachedLabelPadding(fontSize: CGFloat) -> (x: CGFloat, y: CGFloat) {
+        (max(2, fontSize * 0.42), max(1, fontSize * 0.2))
+    }
+
+    /// 依附说明在图像像素坐标（左下角原点）下的落位：底牌实色填充并连住框线，文字居中绘制在底牌内。
+    static func attachedLabelPlacement(
+        text: String,
+        fontSize: CGFloat,
+        anchor: LabelAnchor,
+        box: CGRect,
+        boxLineWidth: CGFloat,
+        imageSize: CGSize,
+        displayScale: CGFloat
+    ) -> AttachedLabelPlacement {
+        let scale = max(0.0001, displayScale)
+        let (padX, padY) = attachedLabelPadding(fontSize: fontSize)
+        let maxWidth: CGFloat
+        switch anchor {
+        case .top, .bottom:
+            maxWidth = min(max(1, imageSize.width - 2 * padX), max(box.width - 2 * padX, 96 / scale))
+        case .inside:
+            maxWidth = min(max(1, imageSize.width - 2 * padX), max(24 / scale, box.width - 2 * padX - 12 / scale))
+        }
+        let sample = text.trimmingCharacters(in: .newlines).isEmpty ? "输入文字" : text
+        let size = textSize(for: sample, fontSize: fontSize, maxWidth: maxWidth, weight: .regular)
+        let badgeW = size.width + padX * 2
+        let badgeH = size.height + padY * 2
+        var badgeOrigin: CGPoint
+        switch anchor {
+        case .top:
+            // 底牌置于上框线正上方外侧、左端与左框线外缘对齐；仅 0.5px 轻贴上框线外缘相连，不骑线也不进框
+            badgeOrigin = CGPoint(x: box.minX - boxLineWidth / 2, y: box.maxY + boxLineWidth / 2 - 0.5)
+        case .bottom:
+            badgeOrigin = CGPoint(x: box.minX - boxLineWidth / 2, y: box.minY - boxLineWidth / 2 + 0.5 - badgeH)
+        case .inside:
+            badgeOrigin = CGPoint(x: box.midX - badgeW / 2, y: box.midY - badgeH / 2)
+        }
+        let bx = min(max(0, badgeOrigin.x), max(0, imageSize.width - badgeW))
+        let by = min(max(0, badgeOrigin.y), max(0, imageSize.height - badgeH))
+        badgeOrigin = CGPoint(x: bx, y: by)
+        let textOrigin = CGPoint(x: bx + padX, y: by + padY)
+        return AttachedLabelPlacement(
+            origin: textOrigin,
+            size: size,
+            maxWidth: maxWidth,
+            badgeRect: CGRect(x: bx, y: by, width: badgeW, height: badgeH)
+        )
     }
 
     static func draw(_ annotation: Annotation, in ctx: CGContext, scale: CGFloat) {
@@ -155,18 +238,40 @@ enum ScreenshotMarkup {
 
         case .text:
             guard !annotation.text.isEmpty else { return }
-            let (_, lm, tc, size) = textLayout(
+            let isAttached = annotation.attachedId != nil
+            let layout = textLayout(
                 text: annotation.text,
                 fontSize: annotation.fontSize * scale,
                 maxWidth: annotation.maxWidth > 0 ? annotation.maxWidth * scale : 0,
-                color: color
+                color: isAttached ? NSColor.white : color,
+                weight: isAttached ? NSFont.Weight.regular : NSFont.Weight.semibold
             )
+            let lm = layout.layoutManager
+            let tc = layout.container
+            let size = layout.size
             ctx.saveGState()
+            if isAttached {
+                // 与框线同色的实色底牌，白色文字绘制其上
+                let pad = attachedLabelPadding(fontSize: annotation.fontSize)
+                let badgeRect = CGRect(
+                    x: start.x - pad.x * scale,
+                    y: start.y - pad.y * scale,
+                    width: size.width + pad.x * 2 * scale,
+                    height: size.height + pad.y * 2 * scale
+                )
+                let radius = min(4 * scale, badgeRect.height / 3)
+                ctx.addPath(CGPath(roundedRect: badgeRect, cornerWidth: radius, cornerHeight: radius, transform: nil))
+                ctx.setFillColor(color.cgColor)
+                ctx.fillPath()
+            }
             ctx.translateBy(x: start.x, y: start.y + size.height)
             ctx.scaleBy(x: 1, y: -1)
             NSGraphicsContext.saveGraphicsState()
             NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: true)
-            lm.drawGlyphs(forGlyphRange: lm.glyphRange(for: tc), at: .zero)
+            // NSLayoutManager.textStorage 是弱引用，必须显式延长 storage 生命周期直到 drawGlyphs 完成
+            withExtendedLifetime(layout.storage) {
+                lm.drawGlyphs(forGlyphRange: lm.glyphRange(for: tc), at: .zero)
+            }
             NSGraphicsContext.restoreGraphicsState()
             ctx.restoreGState()
         }
@@ -299,6 +404,7 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
     private var undoButton: EditorIconButton!
     private var ocrButton: EditorIconButton!
     private var translateButton: EditorIconButton!
+    private var cropButton: EditorIconButton!
     private var colorPaletteButton: EditorIconButton!
     private var colorPopover: NSPopover?
     private var ocrCache: [OCRLine] = []
@@ -552,6 +658,11 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
         fill.action = #selector(fillClicked)
         fillButton = fill
 
+        let crop = EditorIconButton(symbolName: "crop", tooltip: "调整裁剪范围 (C)：在图上拖拽手柄或边框")
+        crop.target = self
+        crop.action = #selector(cropClicked)
+        cropButton = crop
+
         let undo = EditorIconButton(symbolName: "arrow.uturn.backward", tooltip: "撤销 (⌘Z)")
         undo.target = self
         undo.action = #selector(undoClicked)
@@ -588,6 +699,7 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
             palette: paletteButton,
             widthSlider: widthSlider,
             fill: fill,
+            crop: crop,
             undo: undo,
             ocr: ocr,
             translate: translate,
@@ -749,6 +861,8 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
                 exitOCRMode()
             } else if canvas.hasTranslations {
                 clearTranslationBubbles()
+            } else if canvas.hasActiveCrop {
+                toggleCropMode()
             } else {
                 close()
             }
@@ -805,6 +919,10 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
                 toggleFill()
                 return nil
             }
+            if key == "c" {
+                toggleCropMode()
+                return nil
+            }
             if let tool = EditorTool.allCases.first(where: { $0.shortcut == key }) {
                 select(tool: tool)
                 return nil
@@ -847,6 +965,15 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
             symbolName: canvas.fillEnabled ? "square.fill" : "square",
             tooltip: canvas.fillEnabled ? "框线填充：有填充（点击改为无填充）(F)" : "框线填充：无填充（点击改为有填充）(F)"
         )
+        cropButton.selected = canvas.cropEditing || canvas.hasActiveCrop
+        cropButton.update(
+            symbolName: "crop",
+            tooltip: canvas.cropEditing
+                ? "完成裁剪调整 (C / Esc)：收起框线并按调整后的范围导出"
+                : (canvas.hasActiveCrop
+                    ? "当前按调整后范围导出，点击继续调整 (C)"
+                    : "调整裁剪范围 (C)：在图上拖拽手柄或边框")
+        )
         ocrButton.selected = canvas.ocrMode
         ocrButton.update(
             symbolName: "text.viewfinder",
@@ -875,6 +1002,17 @@ final class ScreenshotOverlayController: NSObject, NSWindowDelegate {
     @objc private func fillClicked() {
         toggleFill()
         panel.makeFirstResponder(canvas)
+    }
+
+    private func toggleCropMode() {
+        canvas.commitText()
+        canvas.toggleCropRect()
+        refreshControls()
+        panel.makeFirstResponder(canvas)
+    }
+
+    @objc private func cropClicked() {
+        toggleCropMode()
     }
 
     @objc private func toolClicked(_ sender: EditorIconButton) {
@@ -1752,6 +1890,7 @@ final class CompactBarView: NSVisualEffectView {
     private var paletteButton: NSView?
     private var widthSlider: NSSlider?
     private var fillButton: NSView?
+    private var cropButton: NSView?
     private var undoButton: NSView?
     private var ocrButton: NSView?
     private var translateButton: NSView?
@@ -1803,6 +1942,7 @@ final class CompactBarView: NSVisualEffectView {
         palette: NSView,
         widthSlider: NSSlider,
         fill: NSView,
+        crop: NSView,
         undo: NSView,
         ocr: NSView,
         translate: NSView,
@@ -1815,13 +1955,14 @@ final class CompactBarView: NSVisualEffectView {
         self.paletteButton = palette
         self.widthSlider = widthSlider
         self.fillButton = fill
+        self.cropButton = crop
         self.undoButton = undo
         self.ocrButton = ocr
         self.translateButton = translate
         self.pinButton = pin
         self.closeButton = close
         self.confirmButton = confirm
-        for view in tools + swatches + [palette, widthSlider, fill, undo, ocr, translate, pin, close, confirm] {
+        for view in tools + swatches + [palette, widthSlider, fill, crop, undo, ocr, translate, pin, close, confirm] {
             super.addSubview(view)
         }
         needsLayout = true
@@ -1849,6 +1990,9 @@ final class CompactBarView: NSVisualEffectView {
         x += 9
         widthSlider?.frame = NSRect(x: x, y: centerY - 10, width: 64, height: 20)
         fillButton?.frame = NSRect(x: x + 64 + 6, y: centerY - 14, width: 28, height: 28)
+        if let fillFrame = fillButton?.frame {
+            cropButton?.frame = NSRect(x: fillFrame.maxX + 4, y: centerY - 14, width: 28, height: 28)
+        }
 
         var right = bounds.width - 10
         for button in [confirmButton, closeButton, pinButton, ocrButton, translateButton].compactMap({ $0 }) {
@@ -1883,6 +2027,7 @@ private final class EditorTextView: NSTextView {
     var onCommit: (() -> Void)?
     var onCancel: (() -> Void)?
     var onResign: (() -> Void)?
+    var onTabCycle: (() -> Void)?
 
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
@@ -1896,6 +2041,10 @@ private final class EditorTextView: NSTextView {
     }
 
     override func keyDown(with event: NSEvent) {
+        if event.keyCode == 48, !hasMarkedText(), let onTabCycle {
+            onTabCycle()
+            return
+        }
         if (event.keyCode == 36 || event.keyCode == 76), !hasMarkedText() {
             let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
             if !flags.contains(.shift) && !flags.contains(.option) {
@@ -1945,7 +2094,7 @@ final class AnnotationCanvasView: NSView, NSTextViewDelegate {
     private var baseScale: CGFloat = 1
     private var imageOrigin: CGPoint = .zero
 
-    // 可编辑裁剪框（图像像素坐标，左下角原点）
+    var cropEditing = false
     private var cropRect: CGRect?
     private var cropDragHandle: ResizeHandleKind?
     private var cropDragOriginal: CGRect?
@@ -1955,6 +2104,9 @@ final class AnnotationCanvasView: NSView, NSTextViewDelegate {
     private var undoStack: [[ScreenshotMarkup.Annotation]] = []
     private var draft: ScreenshotMarkup.Annotation?
     private var activeTextView: EditorTextView?
+    private var activeTextShapeId: UUID?
+    private var activeTextAnchor: ScreenshotMarkup.LabelAnchor = .top
+    private var activeTextBadgeColor: NSColor?
     private var textTopAnchor: CGPoint?
     private var textMaxWidthPx: CGFloat = 0
     private var textFontPx: CGFloat = 36
@@ -2009,6 +2161,33 @@ final class AnnotationCanvasView: NSView, NSTextViewDelegate {
     var zoomBaseScale: CGFloat { baseScale }
     var currentImageOrigin: CGPoint { imageOrigin }
 
+    var hasActiveCrop: Bool {
+        guard let cropRect else { return false }
+        let imgW = CGFloat(cgImage.width)
+        let imgH = CGFloat(cgImage.height)
+        return cropRect.minX > 0.5 || cropRect.minY > 0.5 || cropRect.maxX < imgW - 0.5 || cropRect.maxY < imgH - 0.5
+    }
+
+    var activeTextViewForTest: NSTextView? { activeTextView }
+
+    func cropRectForTest(_ rect: CGRect) {
+        cropRect = rect
+    }
+
+    func toggleCropRect() {
+        commitText()
+        cropEditing.toggle()
+        if cropEditing, cropRect == nil {
+            cropRect = CGRect(x: 0, y: 0, width: CGFloat(cgImage.width), height: CGFloat(cgImage.height))
+        }
+        cropDragHandle = nil
+        cropDragOriginal = nil
+        cropMoveStart = nil
+        cropDidChange = false
+        needsDisplay = true
+        window?.invalidateCursorRects(for: self)
+    }
+
     func configureCropRect(_ rect: CGRect?) {
         guard let rect else {
             cropRect = nil
@@ -2030,11 +2209,22 @@ final class AnnotationCanvasView: NSView, NSTextViewDelegate {
     }
 
     func cropRectInBottomLeftPixels() -> CGRect? {
-        cropRect
+        guard let cropRect else { return nil }
+        let imgW = CGFloat(cgImage.width)
+        let imgH = CGFloat(cgImage.height)
+        if cropRect.minX <= 0.5, cropRect.minY <= 0.5, cropRect.maxX >= imgW - 0.5, cropRect.maxY >= imgH - 0.5 {
+            return nil
+        }
+        return cropRect
     }
 
     func exportCropTopLeftPixels(imageWidth: Int, imageHeight: Int) -> CGRect? {
         guard let cropRect else { return nil }
+        let imgW = CGFloat(imageWidth)
+        let imgH = CGFloat(imageHeight)
+        if cropRect.minX <= 0.5, cropRect.minY <= 0.5, cropRect.maxX >= imgW - 0.5, cropRect.maxY >= imgH - 0.5 {
+            return nil
+        }
         let x = max(0, min(CGFloat(imageWidth - 1), cropRect.minX.rounded()))
         let w = max(1, min(CGFloat(imageWidth) - x, cropRect.width.rounded()))
         let h = max(1, min(CGFloat(imageHeight), cropRect.height.rounded()))
@@ -2081,14 +2271,15 @@ final class AnnotationCanvasView: NSView, NSTextViewDelegate {
             let currentView = tv.font?.pointSize ?? currentTextFontSize
             let nextView = min(max(currentView * factor, 10), 240)
             textFontPx = nextView / scale
-            let font = NSFont.systemFont(ofSize: nextView, weight: .semibold)
+            let fontWeight: NSFont.Weight = activeTextShapeId != nil ? .regular : .semibold
+            let font = NSFont.systemFont(ofSize: nextView, weight: fontWeight)
             tv.font = font
             tv.typingAttributes[.font] = font
             if let storage = tv.textStorage, storage.length > 0 {
                 storage.addAttribute(.font, value: font, range: NSRange(location: 0, length: storage.length))
             }
             relayoutActiveTextView()
-            if editingTextIndex == nil {
+            if editingTextIndex == nil, activeTextShapeId == nil {
                 currentTextFontSize = nextView
             }
             needsDisplay = true
@@ -2104,6 +2295,9 @@ final class AnnotationCanvasView: NSView, NSTextViewDelegate {
                 textResizeUndoAt = now
             }
             annotations[index].fontSize = nextView / scale
+            if annotations[index].attachedId != nil {
+                repositionSingleAttachedLabel(at: index)
+            }
             currentTextFontSize = nextView
             needsDisplay = true
             onChange?()
@@ -2161,7 +2355,7 @@ final class AnnotationCanvasView: NSView, NSTextViewDelegate {
         }
         let baseCursor: NSCursor = tool == nil ? .arrow : .crosshair
         addCursorRect(bounds, cursor: baseCursor)
-        guard let crop = cropRect else { return }
+        guard cropEditing, let crop = cropRect else { return }
         let viewCrop = NSRect(
             x: imageOrigin.x + crop.minX * displayScale,
             y: imageOrigin.y + crop.minY * displayScale,
@@ -2461,6 +2655,9 @@ final class AnnotationCanvasView: NSView, NSTextViewDelegate {
     }
 
     override func rightMouseDown(with event: NSEvent) {
+        if showAnnotationMenu(event: event) {
+            return
+        }
         if tool == nil, !translationBubbles.isEmpty {
             let point = convert(event.locationInWindow, from: nil)
             if let placement = translationPlacement(at: point) {
@@ -2490,7 +2687,7 @@ final class AnnotationCanvasView: NSView, NSTextViewDelegate {
         if let draft {
             ScreenshotMarkup.draw(draft, in: ctx, scale: displayScale)
         }
-        if let cropRect {
+        if cropEditing, let cropRect {
             drawCropOverlay(cropRect, in: ctx)
         } else {
             drawImageBoundary(in: ctx)
@@ -2525,7 +2722,7 @@ final class AnnotationCanvasView: NSView, NSTextViewDelegate {
         ctx.addRect(imgRect)
         ctx.addRect(viewCrop)
         ctx.clip(using: .evenOdd)
-        ctx.setFillColor(NSColor.black.withAlphaComponent(0.38).cgColor)
+        ctx.setFillColor(NSColor.black.withAlphaComponent(0.58).cgColor)
         ctx.fill(imgRect)
         ctx.restoreGState()
 
@@ -2697,11 +2894,22 @@ final class AnnotationCanvasView: NSView, NSTextViewDelegate {
         pendingTextEditIndex = nil
         textResizeUndoAt = nil
         let anchorPoint = clamped(imagePoint(for: event))
+        if event.clickCount == 2, let hit = hitIndex(at: anchorPoint) {
+            let hitAnnotation = annotations[hit]
+            if isAttachableShape(hitAnnotation.kind) {
+                beginAttachedLabel(forShapeAt: hit)
+                return
+            }
+            if hitAnnotation.kind == .text, hitAnnotation.attachedId != nil {
+                beginEditingText(index: hit)
+                return
+            }
+        }
         if let handle = handleHit(at: anchorPoint), let index = selectedIndex {
             startResizing(index: index, handle: handle)
             return
         }
-        if let cropHandle = cropHandleHit(at: anchorPoint, allowEdges: tool == nil), let crop = cropRect {
+        if cropEditing, let cropHandle = cropHandleHit(at: anchorPoint, allowEdges: tool == nil), let crop = cropRect {
             selectedIndex = nil
             cropDragHandle = cropHandle
             cropDragOriginal = crop
@@ -2711,15 +2919,23 @@ final class AnnotationCanvasView: NSView, NSTextViewDelegate {
             return
         }
         if let index = hitIndex(at: anchorPoint) {
-            if selectedIndex == index, annotations.indices.contains(index), annotations[index].kind == .text {
-                pendingTextEditIndex = index
+            var moveTarget = index
+            var labelEditIndex: Int? = nil
+            if annotations[index].kind == .text,
+               let attachedId = annotations[index].attachedId,
+               let parentIndex = shapeIndex(forId: attachedId) {
+                moveTarget = parentIndex
+                labelEditIndex = index
+            } else if selectedIndex == index, annotations[index].kind == .text {
+                labelEditIndex = index
             }
-            startMoving(index: index, at: anchorPoint)
+            startMoving(index: moveTarget, at: anchorPoint, selection: labelEditIndex ?? moveTarget)
+            pendingTextEditIndex = labelEditIndex
             return
         }
         selectedIndex = nil
         activeResizeCleanup()
-        if tool == nil, let crop = cropRect, crop.contains(anchorPoint) {
+        if cropEditing, tool == nil, let crop = cropRect, crop.contains(anchorPoint) {
             cropDragHandle = nil
             cropDragOriginal = crop
             cropMoveStart = anchorPoint
@@ -2815,6 +3031,7 @@ final class AnnotationCanvasView: NSView, NSTextViewDelegate {
                 resizeChanged = true
             }
             annotations[index] = resized(original, handle: handle, to: point)
+            repositionAttachedLabels(forItemAt: index)
             needsDisplay = true
             return
         }
@@ -2832,7 +3049,12 @@ final class AnnotationCanvasView: NSView, NSTextViewDelegate {
                 }
                 moveChanged = true
             }
-            let box = boundingBox(of: original)
+            var box = boundingBox(of: original)
+            if isAttachableShape(original.kind) {
+                for label in annotations where label.kind == .text && label.attachedId == original.id {
+                    box = box.union(boundingBox(of: label))
+                }
+            }
             let minDx = -box.minX
             let maxDx = max(minDx, CGFloat(cgImage.width) - box.maxX)
             dx = min(max(dx, minDx), maxDx)
@@ -2840,6 +3062,7 @@ final class AnnotationCanvasView: NSView, NSTextViewDelegate {
             let maxDy = max(minDy, CGFloat(cgImage.height) - box.maxY)
             dy = min(max(dy, minDy), maxDy)
             annotations[index] = translated(original, dx: dx, dy: dy)
+            repositionAttachedLabels(forItemAt: index)
             needsDisplay = true
             return
         }
@@ -2925,9 +3148,9 @@ final class AnnotationCanvasView: NSView, NSTextViewDelegate {
         needsDisplay = true
     }
 
-    private func startMoving(index: Int, at point: CGPoint) {
+    private func startMoving(index: Int, at point: CGPoint, selection: Int? = nil) {
         activeResizeCleanup()
-        selectedIndex = index
+        selectedIndex = selection ?? index
         moveIndex = index
         moveStart = point
         moveOriginal = annotations[index]
@@ -3161,7 +3384,12 @@ final class AnnotationCanvasView: NSView, NSTextViewDelegate {
             let pad = annotation.lineWidth / 2
             return CGRect(x: minX - pad, y: minY - pad, width: maxX - minX + pad * 2, height: maxY - minY + pad * 2)
         case .text:
-            let size = ScreenshotMarkup.textSize(for: annotation.text, fontSize: annotation.fontSize, maxWidth: annotation.maxWidth)
+            let weight: NSFont.Weight = annotation.attachedId != nil ? .regular : .semibold
+            let size = ScreenshotMarkup.textSize(for: annotation.text, fontSize: annotation.fontSize, maxWidth: annotation.maxWidth, weight: weight)
+            if annotation.attachedId != nil {
+                let pad = ScreenshotMarkup.attachedLabelPadding(fontSize: annotation.fontSize)
+                return CGRect(x: annotation.start.x - pad.x, y: annotation.start.y - pad.y, width: size.width + pad.x * 2, height: size.height + pad.y * 2)
+            }
             return CGRect(origin: annotation.start, size: size)
         }
     }
@@ -3287,6 +3515,320 @@ final class AnnotationCanvasView: NSView, NSTextViewDelegate {
         ctx.restoreGState()
     }
 
+    // MARK: - Attached label helpers & context menu
+
+    private func isAttachableShape(_ kind: ScreenshotMarkup.ShapeKind) -> Bool {
+        kind == .rectangle || kind == .ellipse
+    }
+
+    private func shapeIndex(forId id: UUID) -> Int? {
+        annotations.firstIndex { $0.id == id && isAttachableShape($0.kind) }
+    }
+
+    private func shapeIndexFromToken(_ token: Any?) -> Int? {
+        guard let raw = token as? String, let uuid = UUID(uuidString: raw) else { return nil }
+        return shapeIndex(forId: uuid)
+    }
+
+    private func annotationIndexFromToken(_ token: Any?) -> Int? {
+        guard let raw = token as? String, let uuid = UUID(uuidString: raw) else { return nil }
+        return annotations.firstIndex { $0.id == uuid }
+    }
+
+    private func anchorFromPayload(_ token: Any?) -> (uuid: UUID, anchor: ScreenshotMarkup.LabelAnchor)? {
+        guard let raw = token as? String else { return nil }
+        let parts = raw.split(separator: "|", omittingEmptySubsequences: false)
+        guard parts.count == 2, let uuid = UUID(uuidString: String(parts[0])),
+              let rawValue = Int(parts[1]), let anchor = ScreenshotMarkup.LabelAnchor(rawValue: rawValue) else { return nil }
+        return (uuid, anchor)
+    }
+
+    private func shapeBoxRect(_ shape: ScreenshotMarkup.Annotation) -> CGRect {
+        rectBetween(shape.start, shape.end)
+    }
+
+    private func attachedLabelIndex(forShapeId id: UUID) -> Int? {
+        annotations.firstIndex { $0.kind == .text && $0.attachedId == id }
+    }
+
+    private func repositionSingleAttachedLabel(at index: Int) {
+        guard annotations.indices.contains(index),
+              annotations[index].kind == .text,
+              let attachedId = annotations[index].attachedId,
+              let sIdx = shapeIndex(forId: attachedId) else { return }
+        let shape = annotations[sIdx]
+        let label = annotations[index]
+        let placement = ScreenshotMarkup.attachedLabelPlacement(
+            text: label.text,
+            fontSize: label.fontSize,
+            anchor: label.anchor,
+            box: shapeBoxRect(shape),
+            boxLineWidth: shape.lineWidth,
+            imageSize: CGSize(width: cgImage.width, height: cgImage.height),
+            displayScale: displayScale
+        )
+        annotations[index].start = placement.origin
+        annotations[index].end = placement.origin
+        annotations[index].maxWidth = placement.maxWidth
+    }
+
+    private func repositionAttachedLabels(forItemAt index: Int) {
+        guard annotations.indices.contains(index) else { return }
+        if annotations[index].kind == .text {
+            repositionSingleAttachedLabel(at: index)
+            return
+        }
+        guard isAttachableShape(annotations[index].kind) else { return }
+        let shape = annotations[index]
+        let box = shapeBoxRect(shape)
+        for i in annotations.indices {
+            let label = annotations[i]
+            guard label.kind == .text, label.attachedId == shape.id else { continue }
+            let placement = ScreenshotMarkup.attachedLabelPlacement(
+                text: label.text,
+                fontSize: label.fontSize,
+                anchor: label.anchor,
+                box: box,
+                boxLineWidth: shape.lineWidth,
+                imageSize: CGSize(width: cgImage.width, height: cgImage.height),
+                displayScale: displayScale
+            )
+            annotations[i].start = placement.origin
+            annotations[i].end = placement.origin
+            annotations[i].maxWidth = placement.maxWidth
+        }
+    }
+
+    func beginAttachedLabel(forShapeAt shapeIndex: Int) {
+        commitText()
+        guard annotations.indices.contains(shapeIndex), isAttachableShape(annotations[shapeIndex].kind) else { return }
+        let shape = annotations[shapeIndex]
+        if let labelIndex = attachedLabelIndex(forShapeId: shape.id) {
+            beginEditingText(index: labelIndex)
+            return
+        }
+        let scale = max(0.0001, displayScale)
+        let fontPx = currentTextFontSize / scale
+        let placement = ScreenshotMarkup.attachedLabelPlacement(
+            text: "",
+            fontSize: fontPx,
+            anchor: .top,
+            box: shapeBoxRect(shape),
+            boxLineWidth: shape.lineWidth,
+            imageSize: CGSize(width: cgImage.width, height: cgImage.height),
+            displayScale: scale
+        )
+        presentTextEditor(
+            topAnchor: CGPoint(x: placement.origin.x, y: placement.origin.y + placement.size.height),
+            initial: "",
+            fontPx: fontPx,
+            fieldFontSize: currentTextFontSize,
+            color: ScreenshotMarkup.staticColor(shape.color),
+            editingIndex: nil,
+            attachedShapeId: shape.id,
+            labelAnchor: .top
+        )
+    }
+
+    private func cycleActiveTextAnchor() {
+        activeTextAnchor = activeTextAnchor.next
+        relayoutActiveTextView()
+        needsDisplay = true
+    }
+
+    private func deleteAnnotationWithDependents(at index: Int) {
+        guard annotations.indices.contains(index) else { return }
+        let target = annotations[index]
+        undoStack.append(annotations)
+        if isAttachableShape(target.kind) {
+            let shapeId = target.id
+            annotations.removeAll { $0.id == shapeId || $0.attachedId == shapeId }
+        } else {
+            let targetId = target.id
+            annotations.removeAll { $0.id == targetId }
+        }
+        selectedIndex = nil
+        moveIndex = nil
+        activeResizeCleanup()
+        needsDisplay = true
+        onChange?()
+    }
+
+    private func deleteLabelOnly(id: UUID) {
+        guard let index = annotations.firstIndex(where: { $0.id == id && $0.kind == .text }) else { return }
+        undoStack.append(annotations)
+        annotations.remove(at: index)
+        selectedIndex = nil
+        needsDisplay = true
+        onChange?()
+    }
+
+    private func setLabelAnchor(id: UUID, anchor: ScreenshotMarkup.LabelAnchor) {
+        guard let index = annotations.firstIndex(where: { $0.id == id && $0.kind == .text }),
+              annotations[index].anchor != anchor else { return }
+        undoStack.append(annotations)
+        annotations[index].anchor = anchor
+        repositionSingleAttachedLabel(at: index)
+        needsDisplay = true
+        onChange?()
+    }
+
+    private func detachLabel(id: UUID) {
+        guard let index = annotations.firstIndex(where: { $0.id == id && $0.attachedId != nil }) else { return }
+        undoStack.append(annotations)
+        annotations[index].attachedId = nil
+        needsDisplay = true
+        onChange?()
+    }
+
+    private func attachLabelToNearestShape(id: UUID) {
+        guard let index = annotations.firstIndex(where: { $0.id == id && $0.kind == .text && $0.attachedId == nil }) else { return }
+        let textBox = boundingBox(of: annotations[index])
+        let textCenter = CGPoint(x: textBox.midX, y: textBox.midY)
+        var best: (index: Int, distance: CGFloat)?
+        for (i, item) in annotations.enumerated() where isAttachableShape(item.kind) {
+            let r = shapeBoxRect(item)
+            let dx = max(r.minX - textCenter.x, 0, textCenter.x - r.maxX)
+            let dy = max(r.minY - textCenter.y, 0, textCenter.y - r.maxY)
+            let dist = hypot(dx, dy)
+            if best == nil || dist < best!.distance {
+                best = (i, dist)
+            }
+        }
+        guard let target = best else { return }
+        let shape = annotations[target.index]
+        let box = shapeBoxRect(shape)
+        let anchor: ScreenshotMarkup.LabelAnchor
+        if textCenter.x >= box.minX && textCenter.x <= box.maxX && textCenter.y >= box.minY && textCenter.y <= box.maxY {
+            anchor = .inside
+        } else if textCenter.y >= box.midY {
+            anchor = .top
+        } else {
+            anchor = .bottom
+        }
+
+        undoStack.append(annotations)
+        // 一个框只保留一条依附说明；原依附说明自动转为独立文字
+        for j in annotations.indices where j != index && annotations[j].attachedId == shape.id {
+            annotations[j].attachedId = nil
+        }
+        annotations[index].attachedId = shape.id
+        annotations[index].anchor = anchor
+        repositionSingleAttachedLabel(at: index)
+        selectedIndex = index
+        needsDisplay = true
+        onChange?()
+    }
+
+    private func makeMenuItem(_ title: String, _ selector: Selector, token: Any? = nil, checked: Bool = false) -> NSMenuItem {
+        let item = NSMenuItem(title: title, action: selector, keyEquivalent: "")
+        item.target = self
+        item.representedObject = token
+        item.state = checked ? .on : .off
+        return item
+    }
+
+    private func makeAnchorSubmenu(labelId: UUID, current: ScreenshotMarkup.LabelAnchor) -> NSMenu {
+        let menu = NSMenu()
+        for anchor in ScreenshotMarkup.LabelAnchor.allCases {
+            let token = "\(labelId.uuidString)|\(anchor.rawValue)"
+            menu.addItem(makeMenuItem(anchor.menuTitle, #selector(menuSetAnchor(_:)), token: token, checked: current == anchor))
+        }
+        return menu
+    }
+
+    private func showAnnotationMenu(event: NSEvent) -> Bool {
+        guard !ocrMode else { return false }
+        let point = imagePoint(for: event)
+        guard let hit = hitIndex(at: point) else { return false }
+        if activeTextView != nil {
+            commitText()
+        }
+        selectedIndex = hit
+        needsDisplay = true
+
+        let item = annotations[hit]
+        let menu = NSMenu()
+        let uuidToken = item.id.uuidString
+
+        if isAttachableShape(item.kind) {
+            let existingLabelIndex = attachedLabelIndex(forShapeId: item.id)
+            if let labelIndex = existingLabelIndex {
+                let label = annotations[labelIndex]
+                menu.addItem(makeMenuItem("编辑依附说明", #selector(menuEditTextById(_:)), token: label.id.uuidString))
+                let anchorItem = NSMenuItem(title: "依附说明位置", action: nil, keyEquivalent: "")
+                anchorItem.submenu = makeAnchorSubmenu(labelId: label.id, current: label.anchor)
+                menu.addItem(anchorItem)
+                menu.addItem(makeMenuItem("说明转为独立文字", #selector(menuDetachLabel(_:)), token: label.id.uuidString))
+                menu.addItem(makeMenuItem("删除依附说明", #selector(menuDeleteLabelOnly(_:)), token: label.id.uuidString))
+            } else {
+                menu.addItem(makeMenuItem("添加依附说明（双击框线也可以）", #selector(menuBeginAttachedLabel(_:)), token: uuidToken))
+            }
+            menu.addItem(.separator())
+            let deleteTitle = existingLabelIndex != nil ? "删除框线及其依附说明" : "删除框线"
+            menu.addItem(makeMenuItem(deleteTitle, #selector(menuDeleteWithDependents(_:)), token: uuidToken))
+        } else if item.kind == .text {
+            if item.attachedId != nil {
+                menu.addItem(makeMenuItem("编辑依附说明", #selector(menuEditTextById(_:)), token: uuidToken))
+                let anchorItem = NSMenuItem(title: "依附位置", action: nil, keyEquivalent: "")
+                anchorItem.submenu = makeAnchorSubmenu(labelId: item.id, current: item.anchor)
+                menu.addItem(anchorItem)
+                menu.addItem(makeMenuItem("解除依附，转为独立文字", #selector(menuDetachLabel(_:)), token: uuidToken))
+            } else {
+                menu.addItem(makeMenuItem("编辑文字", #selector(menuEditTextById(_:)), token: uuidToken))
+                let hasShape = annotations.contains { isAttachableShape($0.kind) }
+                if hasShape {
+                    menu.addItem(makeMenuItem("依附到最近的框线", #selector(menuAttachToNearestShape(_:)), token: uuidToken))
+                }
+            }
+            menu.addItem(.separator())
+            menu.addItem(makeMenuItem(item.attachedId != nil ? "删除依附说明" : "删除文字", #selector(menuDeleteLabelOnly(_:)), token: uuidToken))
+        } else {
+            menu.addItem(makeMenuItem("删除标注", #selector(menuDeleteWithDependents(_:)), token: uuidToken))
+        }
+
+        NSMenu.popUpContextMenu(menu, with: event, for: self)
+        return true
+    }
+
+    @objc private func menuBeginAttachedLabel(_ sender: NSMenuItem) {
+        if let index = shapeIndexFromToken(sender.representedObject) {
+            beginAttachedLabel(forShapeAt: index)
+        }
+    }
+
+    @objc private func menuEditTextById(_ sender: NSMenuItem) {
+        if let index = annotationIndexFromToken(sender.representedObject) {
+            beginEditingText(index: index)
+        }
+    }
+
+    @objc private func menuSetAnchor(_ sender: NSMenuItem) {
+        guard let payload = anchorFromPayload(sender.representedObject) else { return }
+        setLabelAnchor(id: payload.uuid, anchor: payload.anchor)
+    }
+
+    @objc private func menuDetachLabel(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String, let uuid = UUID(uuidString: raw) else { return }
+        detachLabel(id: uuid)
+    }
+
+    @objc private func menuAttachToNearestShape(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String, let uuid = UUID(uuidString: raw) else { return }
+        attachLabelToNearestShape(id: uuid)
+    }
+
+    @objc private func menuDeleteLabelOnly(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String, let uuid = UUID(uuidString: raw) else { return }
+        deleteLabelOnly(id: uuid)
+    }
+
+    @objc private func menuDeleteWithDependents(_ sender: NSMenuItem) {
+        if let index = annotationIndexFromToken(sender.representedObject) {
+            deleteAnnotationWithDependents(at: index)
+        }
+    }
+
     private func beginText(at imagePoint: CGPoint) {
         commitText()
         let scale = max(0.0001, displayScale)
@@ -3306,6 +3848,30 @@ final class AnnotationCanvasView: NSView, NSTextViewDelegate {
         commitText()
         guard annotations.indices.contains(index), annotations[index].kind == .text else { return }
         let annotation = annotations[index]
+        let scale = max(0.0001, displayScale)
+        if let attachedId = annotation.attachedId, let sIdx = shapeIndex(forId: attachedId) {
+            let shape = annotations[sIdx]
+            let placement = ScreenshotMarkup.attachedLabelPlacement(
+                text: annotation.text,
+                fontSize: annotation.fontSize,
+                anchor: annotation.anchor,
+                box: shapeBoxRect(shape),
+                boxLineWidth: shape.lineWidth,
+                imageSize: CGSize(width: cgImage.width, height: cgImage.height),
+                displayScale: scale
+            )
+            presentTextEditor(
+                topAnchor: CGPoint(x: placement.origin.x, y: placement.origin.y + placement.size.height),
+                initial: annotation.text,
+                fontPx: annotation.fontSize,
+                fieldFontSize: max(10, annotation.fontSize * scale),
+                color: ScreenshotMarkup.staticColor(annotation.color),
+                editingIndex: index,
+                attachedShapeId: attachedId,
+                labelAnchor: annotation.anchor
+            )
+            return
+        }
         let box = boundingBox(of: annotation)
         let fieldFontSize = max(10, annotation.fontSize * displayScale)
         presentTextEditor(
@@ -3324,22 +3890,44 @@ final class AnnotationCanvasView: NSView, NSTextViewDelegate {
         fontPx: CGFloat,
         fieldFontSize: CGFloat,
         color: NSColor,
-        editingIndex: Int?
+        editingIndex: Int?,
+        attachedShapeId: UUID? = nil,
+        labelAnchor: ScreenshotMarkup.LabelAnchor = .top
     ) {
         let scale = max(0.0001, displayScale)
         let viewX = min(max(4, imageOrigin.x + topAnchor.x * scale), max(4, bounds.width - 70))
         let adjustedAnchorX = (viewX - imageOrigin.x) / scale
-        textTopAnchor = CGPoint(x: adjustedAnchorX, y: topAnchor.y)
+        textTopAnchor = attachedShapeId == nil ? CGPoint(x: adjustedAnchorX, y: topAnchor.y) : topAnchor
         textFontPx = fontPx
+        activeTextShapeId = attachedShapeId
+        activeTextAnchor = labelAnchor
+        activeTextBadgeColor = attachedShapeId != nil ? ScreenshotMarkup.staticColor(color) : nil
+        moveIndex = nil
+        moveStart = nil
+        moveOriginal = nil
+        moveSnapshot = nil
+        moveChanged = false
+        activeResizeCleanup()
+        draft = nil
         editingTextIndex = editingIndex
         textMaxWidthPx = 0
 
-        let font = NSFont.systemFont(ofSize: fieldFontSize, weight: .semibold)
+        let fontWeight: NSFont.Weight = attachedShapeId != nil ? .regular : .semibold
+        let font = NSFont.systemFont(ofSize: fieldFontSize, weight: fontWeight)
         let tv = EditorTextView(frame: NSRect(x: viewX, y: 0, width: 80, height: 24))
         tv.isRichText = false
         tv.importsGraphics = false
-        tv.drawsBackground = false
-        tv.backgroundColor = .clear
+        if attachedShapeId != nil {
+            tv.drawsBackground = false
+            tv.wantsLayer = true
+            tv.layer?.backgroundColor = ScreenshotMarkup.staticColor(color).cgColor
+            tv.layer?.cornerRadius = 4
+            tv.layer?.masksToBounds = true
+        } else {
+            tv.drawsBackground = false
+            tv.backgroundColor = .clear
+            tv.layer?.backgroundColor = nil
+        }
         tv.isEditable = true
         tv.isSelectable = true
         tv.allowsUndo = true
@@ -3354,17 +3942,20 @@ final class AnnotationCanvasView: NSView, NSTextViewDelegate {
         tv.isHorizontallyResizable = false
         tv.isVerticallyResizable = false
         tv.font = font
-        tv.textColor = color
-        tv.insertionPointColor = color
+        tv.textColor = attachedShapeId != nil ? NSColor.white : color
+        tv.insertionPointColor = attachedShapeId != nil ? NSColor.white : color
         tv.typingAttributes = [
             .font: font,
-            .foregroundColor: color,
+            .foregroundColor: attachedShapeId != nil ? NSColor.white : color,
         ]
         tv.string = initial
         tv.delegate = self
         tv.onCommit = { [weak self] in self?.commitText() }
         tv.onCancel = { [weak self] in self?.cancelText() }
         tv.onResign = { [weak self] in self?.commitText() }
+        if attachedShapeId != nil {
+            tv.onTabCycle = { [weak self] in self?.cycleActiveTextAnchor() }
+        }
 
         addSubview(tv)
         activeTextView = tv
@@ -3380,6 +3971,34 @@ final class AnnotationCanvasView: NSView, NSTextViewDelegate {
         guard let tv = activeTextView, let topAnchor = textTopAnchor else { return }
         let scale = max(0.0001, displayScale)
         let fieldFontSize = max(10, textFontPx * scale)
+        if let shapeId = activeTextShapeId, let sIdx = shapeIndex(forId: shapeId) {
+            let shape = annotations[sIdx]
+            let placement = ScreenshotMarkup.attachedLabelPlacement(
+                text: tv.string,
+                fontSize: textFontPx,
+                anchor: activeTextAnchor,
+                box: shapeBoxRect(shape),
+                boxLineWidth: shape.lineWidth,
+                imageSize: CGSize(width: cgImage.width, height: cgImage.height),
+                displayScale: scale
+            )
+            textMaxWidthPx = placement.maxWidth
+            let insetX = max(0, placement.origin.x - placement.badgeRect.minX)
+            let insetY = max(0, placement.origin.y - placement.badgeRect.minY)
+            tv.textContainerInset = NSSize(width: insetX * scale, height: insetY * scale)
+            tv.textContainer?.lineFragmentPadding = 0
+            tv.textContainer?.widthTracksTextView = false
+            tv.textContainer?.containerSize = NSSize(width: max(1, placement.maxWidth * scale), height: CGFloat.greatestFiniteMagnitude)
+            let w = max(30, ceil(placement.badgeRect.width * scale))
+            let h = max(24, ceil(placement.badgeRect.height * scale))
+            let fx = imageOrigin.x + placement.badgeRect.minX * scale
+            let fy = imageOrigin.y + placement.badgeRect.minY * scale
+            tv.frame = NSRect(x: fx, y: fy, width: w, height: h)
+            tv.layer?.cornerRadius = min(4 * scale, h / 3)
+            tv.layer?.backgroundColor = (activeTextBadgeColor ?? annotations[sIdx].color).cgColor
+            tv.needsDisplay = true
+            return
+        }
         let viewX = imageOrigin.x + topAnchor.x * scale
         let viewTopY = imageOrigin.y + topAnchor.y * scale
         let availableWidth = max(60, bounds.width - viewX - 6)
@@ -3424,13 +4043,20 @@ final class AnnotationCanvasView: NSView, NSTextViewDelegate {
         let maxW = textMaxWidthPx
         let color = ScreenshotMarkup.staticColor(tv.textColor ?? currentColor)
         let editingIndex = editingTextIndex
+        let attachedShapeId = activeTextShapeId
+        let committedAnchor = activeTextAnchor
+        let committedBadgeColor = activeTextBadgeColor
         activeTextView = nil
         textTopAnchor = nil
         textMaxWidthPx = 0
         editingTextIndex = nil
+        activeTextShapeId = nil
+        activeTextAnchor = .top
+        activeTextBadgeColor = nil
         tv.onCommit = nil
         tv.onCancel = nil
         tv.onResign = nil
+        tv.onTabCycle = nil
         tv.delegate = nil
         tv.removeFromSuperview()
 
@@ -3440,6 +4066,39 @@ final class AnnotationCanvasView: NSView, NSTextViewDelegate {
                 undoStack.append(annotations)
                 annotations.remove(at: index)
                 selectedIndex = nil
+            } else if let shapeId = attachedShapeId,
+                      let sIdx = shapeIndex(forId: shapeId),
+                      sIdx != index {
+                let shape = annotations[sIdx]
+                let placement = ScreenshotMarkup.attachedLabelPlacement(
+                    text: rawText,
+                    fontSize: fontPx,
+                    anchor: committedAnchor,
+                    box: shapeBoxRect(shape),
+                    boxLineWidth: shape.lineWidth,
+                    imageSize: CGSize(width: cgImage.width, height: cgImage.height),
+                    displayScale: scale
+                )
+                let badgeColor = committedBadgeColor ?? ScreenshotMarkup.staticColor(shape.color)
+                if rawText != original.text
+                    || badgeColor != original.color
+                    || abs(fontPx - original.fontSize) > 0.001
+                    || original.anchor != committedAnchor
+                    || abs(placement.origin.x - original.start.x) > 0.1
+                    || abs(placement.origin.y - original.start.y) > 0.1 {
+                    undoStack.append(annotations)
+                    annotations[index].text = rawText
+                    annotations[index].color = badgeColor
+                    annotations[index].fontSize = fontPx
+                    annotations[index].maxWidth = placement.maxWidth
+                    annotations[index].start = placement.origin
+                    annotations[index].end = placement.origin
+                    annotations[index].anchor = committedAnchor
+                    annotations[index].attachedId = shapeId
+                    selectedIndex = index
+                } else {
+                    onChange?()
+                }
             } else if rawText != original.text
                 || color != original.color
                 || abs(fontPx - original.fontSize) > 0.001
@@ -3455,6 +4114,44 @@ final class AnnotationCanvasView: NSView, NSTextViewDelegate {
                 annotations[index].end = start
             } else {
                 onChange?()
+            }
+        } else if !isEmpty, let shapeId = attachedShapeId, let sIdx = shapeIndex(forId: shapeId) {
+            let shape = annotations[sIdx]
+            let placement = ScreenshotMarkup.attachedLabelPlacement(
+                text: rawText,
+                fontSize: fontPx,
+                anchor: committedAnchor,
+                box: shapeBoxRect(shape),
+                boxLineWidth: shape.lineWidth,
+                imageSize: CGSize(width: cgImage.width, height: cgImage.height),
+                displayScale: scale
+            )
+            undoStack.append(annotations)
+            let badgeColor = committedBadgeColor ?? ScreenshotMarkup.staticColor(shape.color)
+            if let existingIdx = attachedLabelIndex(forShapeId: shapeId) {
+                annotations[existingIdx].text = rawText
+                annotations[existingIdx].color = badgeColor
+                annotations[existingIdx].fontSize = fontPx
+                annotations[existingIdx].maxWidth = placement.maxWidth
+                annotations[existingIdx].start = placement.origin
+                annotations[existingIdx].end = placement.origin
+                annotations[existingIdx].anchor = committedAnchor
+                selectedIndex = existingIdx
+            } else {
+                let annotation = ScreenshotMarkup.Annotation(
+                    kind: .text,
+                    color: badgeColor,
+                    lineWidth: max(1, fontPx * 0.12),
+                    start: placement.origin,
+                    end: placement.origin,
+                    text: rawText,
+                    fontSize: fontPx,
+                    maxWidth: placement.maxWidth,
+                    attachedId: shapeId,
+                    anchor: committedAnchor
+                )
+                annotations.append(annotation)
+                selectedIndex = annotations.count - 1
             }
         } else if !isEmpty {
             undoStack.append(annotations)
@@ -3484,9 +4181,13 @@ final class AnnotationCanvasView: NSView, NSTextViewDelegate {
         textTopAnchor = nil
         textMaxWidthPx = 0
         editingTextIndex = nil
+        activeTextShapeId = nil
+        activeTextAnchor = .top
+        activeTextBadgeColor = nil
         tv.onCommit = nil
         tv.onCancel = nil
         tv.onResign = nil
+        tv.onTabCycle = nil
         tv.delegate = nil
         tv.removeFromSuperview()
         window?.makeFirstResponder(self)
@@ -3509,19 +4210,23 @@ final class AnnotationCanvasView: NSView, NSTextViewDelegate {
     }
 
     func deleteLast() {
-        if let index = selectedIndex, annotations.indices.contains(index) {
-            undoStack.append(annotations)
-            annotations.remove(at: index)
-            selectedIndex = nil
-            moveIndex = nil
-            activeResizeCleanup()
-            needsDisplay = true
-            onChange?()
-            return
-        }
-        guard !annotations.isEmpty else { return }
+        let targetIndex: Int? = {
+            if let index = selectedIndex, annotations.indices.contains(index) { return index }
+            return annotations.indices.last
+        }()
+        guard let index = targetIndex else { return }
+        let target = annotations[index]
         undoStack.append(annotations)
-        annotations.removeLast()
+        if isAttachableShape(target.kind) {
+            let shapeId = target.id
+            annotations.removeAll { $0.id == shapeId || $0.attachedId == shapeId }
+        } else {
+            let targetId = target.id
+            annotations.removeAll { $0.id == targetId }
+        }
+        selectedIndex = nil
+        moveIndex = nil
+        activeResizeCleanup()
         needsDisplay = true
         onChange?()
     }
@@ -3529,6 +4234,14 @@ final class AnnotationCanvasView: NSView, NSTextViewDelegate {
     func updateActiveTextColor(_ color: NSColor) {
         guard let tv = activeTextView else { return }
         let resolved = ScreenshotMarkup.staticColor(color)
+        if activeTextShapeId != nil {
+            // 依附说明始终白字，调色板切换的是底牌颜色
+            activeTextBadgeColor = resolved
+            tv.layer?.backgroundColor = resolved.cgColor
+            tv.textColor = .white
+            tv.typingAttributes[.foregroundColor] = NSColor.white
+            return
+        }
         tv.textColor = resolved
         tv.insertionPointColor = resolved
         tv.typingAttributes[.foregroundColor] = resolved

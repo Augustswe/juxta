@@ -1,6 +1,6 @@
 {
-  "version": "1.3.8",
-  "notes": "双端新增独立区块截图（纯视觉分栏与卡片轮廓识别、编辑页可调裁剪框）与音标朗读，优化编辑文字对齐和翻译面板输入占位提示，并新增更新红点角标与定时检查",
+  "version": "1.3.9",
+  "notes": "区块截图直接以纯区块图进编辑器（去掉周边底图），新增工具栏裁剪按钮（C）直接在区块图上调整框线；编辑器新增独立文字与依附框线说明双模式（框线同色实心底牌配白字、贴框外沿相连、双击框线添加/编辑说明、Tab/右键切换框上/框内/框下、移动缩放删除与撤销联动、依附与独立互转），并修复 macOS 编辑器标注文字提交后画布不显示的问题",
   "download_url": "https://github.com/Augustswe/juxta/releases/latest",
   "release_url": "https://github.com/Augustswe/juxta/releases/latest",
   "macos_url": "https://github.com/Augustswe/juxta/releases/latest/download/juxta-macOS.zip",

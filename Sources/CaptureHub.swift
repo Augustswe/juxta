@@ -210,7 +210,7 @@ final class CaptureHub {
         let exportImage: CGImage
         if intoNote, let initialCrop {
             let topY = max(0, min(CGFloat(cgImage.height) - initialCrop.height, CGFloat(cgImage.height) - initialCrop.maxY))
-            let px = CGRect(x: initialCrop.minX, y: topY, width: initialCrop.width, height: initialCrop.height)
+            let px = CGRect(x: initialCrop.minX, y: topY, width: initialCrop.width, height: initialCrop.height).integral
             exportImage = cgImage.cropping(to: px) ?? cgImage
         } else {
             exportImage = cgImage

@@ -20,6 +20,30 @@ enum AnnotationKind
     Text,
 }
 
+enum LabelAnchor
+{
+    Top = 0,
+    Inside = 1,
+    Bottom = 2,
+}
+
+static class LabelAnchorExtensions
+{
+    public static LabelAnchor Next(this LabelAnchor a) => a switch
+    {
+        LabelAnchor.Top => LabelAnchor.Inside,
+        LabelAnchor.Inside => LabelAnchor.Bottom,
+        _ => LabelAnchor.Top,
+    };
+
+    public static string Title(this LabelAnchor a) => a switch
+    {
+        LabelAnchor.Top => "框上方",
+        LabelAnchor.Inside => "框内居中",
+        _ => "框下方",
+    };
+}
+
 sealed class Annotation
 {
     public AnnotationKind Kind;
@@ -32,6 +56,9 @@ sealed class Annotation
     public float FontSize = 36;
     public bool Filled = true;
     public float MaxWidth;
+    public Guid Id = Guid.NewGuid();
+    public Guid? AttachedId;
+    public LabelAnchor Anchor = LabelAnchor.Top;
 
     public Annotation Clone()
     {
@@ -47,6 +74,9 @@ sealed class Annotation
             FontSize = FontSize,
             Filled = Filled,
             MaxWidth = MaxWidth,
+            Id = Id,
+            AttachedId = AttachedId,
+            Anchor = Anchor,
         };
     }
 }
@@ -56,6 +86,7 @@ sealed class ScreenshotEditor
 {
     const uint WmDestroy = 0x0002;
     const uint WmSetCursor = 0x0020;
+    const uint WmCtlColorEdit = 0x0133;
     const uint WmKeyDown = 0x0100;
     const uint WmKeyUp = 0x0101;
     const uint WmChar = 0x0102;
@@ -80,12 +111,13 @@ sealed class ScreenshotEditor
     const int VkBack = 0x08;
     const int VkControl = 0x11;
     const int VkShift = 0x10;
+    const int VkTab = 0x09;
     const int VkOemPlus = 0xBB;
     const int VkAdd = 0x6B;
     const int VkOemMinus = 0xBD;
     const int VkSubtract = 0x6D;
 
-    const float BarWidth = 656;
+    const float BarWidth = 686;
     const float BarHeight = 38;
     const float BarGap = 6;
     const float BarBottom = 28;
@@ -182,6 +214,7 @@ sealed class ScreenshotEditor
     List<Annotation>? resizeSnapshot;
 
     // 可编辑裁剪框（图像像素坐标，左上角原点）
+    bool cropEditing;
     RectangleF? cropRect;
     ResizeHandle cropDragHandle;
     RectangleF? cropDragOriginal;
@@ -198,10 +231,15 @@ sealed class ScreenshotEditor
     Color activeTextColor = Color.Red;
     int editingTextIndex = -1;
     int pendingTextEditIndex = -1;
+    Guid? activeTextShapeId;
+    LabelAnchor activeTextAnchor = LabelAnchor.Top;
+    long lastCanvasClickTick;
+    Point lastCanvasClickPoint;
     float currentTextViewSize = TextFontView;
     float activeTextFontViewSize = TextFontView;
     DateTime lastTextResizeAt = DateTime.MinValue;
     IDisposable? activeEditFont;
+    HBRUSH activeEditBrush;
 
     ScreenshotEditor(CaptureItem item, bool fullScreen, Rectangle anchor, RectangleF? initialCrop = null)
     {
@@ -320,6 +358,18 @@ sealed class ScreenshotEditor
             case WmSetCursor:
                 if (UpdateEditorCursor()) return new LRESULT(1);
                 break;
+            case WmCtlColorEdit:
+                if (activeEdit != default && activeTextShapeId != null && !activeEditBrush.IsNull && (HWND)lParam.Value == activeEdit)
+                {
+                    unsafe
+                    {
+                        var hdc = new HDC((nint)wParam.Value);
+                        PInvoke.SetBkMode(hdc, BACKGROUND_MODE.TRANSPARENT);
+                        PInvoke.SetTextColor(hdc, new COLORREF(0x00FFFFFF));
+                        return new LRESULT((nint)activeEditBrush.Value);
+                    }
+                }
+                break;
             case WmLButtonDown:
                 OnLeftDown(ClientPoint(lParam));
                 return default;
@@ -363,11 +413,14 @@ sealed class ScreenshotEditor
                 RelayoutTextEditor();
                 return default;
             case WmDestroy:
+                CancelText();
+                DisposeActiveEditBrush();
                 ocrCts?.Cancel();
                 translationCts?.Cancel();
                 SpeechService.Stop();
                 CloseOcrSidePanel();
                 CancelText();
+                DisposeActiveEditBrush();
                 if (Current == this) Current = null;
                 if (Program.Editor == this) Program.Editor = null;
                 var prev = previousForeground;
@@ -545,7 +598,7 @@ sealed class ScreenshotEditor
             try
             {
                 var replacement = PInvoke.CreateFont(
-                    -(int)MathF.Round(nextView), 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 0, 0, "Microsoft YaHei UI");
+                    -(int)MathF.Round(nextView), 0, 0, 0, activeTextShapeId != null ? 400 : 600, 0, 0, 0, 1, 0, 0, 0, 0, "Microsoft YaHei UI");
                 var previous = activeEditFont;
                 activeEditFont = replacement;
                 PInvoke.SendMessage(activeEdit, WmSetFont, new WPARAM((nuint)(nint)replacement.DangerousGetHandle()), 1);
@@ -568,6 +621,7 @@ sealed class ScreenshotEditor
                 lastTextResizeAt = DateTime.Now;
             }
             annotations[selectedIndex].FontSize = nextView / scale;
+            RepositionSingleAttachedLabelAt(selectedIndex);
             currentTextViewSize = nextView;
             Render();
             return nextView;
@@ -617,7 +671,7 @@ sealed class ScreenshotEditor
             {
                 DrawAnnotation(g, draft, displayScale, imageOrigin);
             }
-            if (cropRect is { } activeCrop)
+            if (cropEditing && cropRect is { } activeCrop)
             {
                 DrawCropOverlay(g, activeCrop);
             }
@@ -664,7 +718,7 @@ sealed class ScreenshotEditor
         {
             path.AddRectangle(imgRect);
             path.AddRectangle(viewCrop);
-            using var dim = new SolidBrush(Color.FromArgb(98, 0, 0, 0));
+            using var dim = new SolidBrush(Color.FromArgb(148, 0, 0, 0));
             g.FillPath(dim, path);
         }
 
@@ -779,7 +833,7 @@ sealed class ScreenshotEditor
         }
         var imgPt = ClampedImage(ToImage(pt));
         int cursorId = tool == null ? 32512 : 32515;
-        if (cropRect is { } crop)
+        if (cropEditing && cropRect is { } crop)
         {
             var handle = cropDragHandle != ResizeHandle.None ? cropDragHandle : CropHandleHit(imgPt, allowEdges: tool == null);
             if (handle.HasValue && handle.Value != ResizeHandle.None)
@@ -802,11 +856,30 @@ sealed class ScreenshotEditor
         return true;
     }
 
+    bool HasAppliedCrop()
+    {
+        if (cropRect is not { } r) return false;
+        return r.X > 0.5f || r.Y > 0.5f || r.Right < source.Width - 0.5f || r.Bottom < source.Height - 0.5f;
+    }
+
     void OnCropChanged()
     {
         ocrLines = [];
         if (ocrMode) ExitOcrMode();
         if (translationBubbles.Count > 0) ClearTranslationBubbles();
+    }
+
+    void ToggleCropMode()
+    {
+        CommitText();
+        cropEditing = !cropEditing;
+        if (cropEditing && cropRect == null)
+            cropRect = new RectangleF(0, 0, source.Width, source.Height);
+        cropDragHandle = ResizeHandle.None;
+        cropDragOriginal = null;
+        cropMoving = false;
+        cropChanged = false;
+        Render();
     }
 
     static void DrawImageBoundary(Graphics g, RectangleF rect)
@@ -863,9 +936,9 @@ sealed class ScreenshotEditor
         return new Font("Segoe MDL2 Assets", size, FontStyle.Regular, GraphicsUnit.Pixel);
     }
 
-    static Font TextFont(float size)
+    static Font TextFont(float size, bool bold = true)
     {
-        return new Font("Microsoft YaHei UI", size, FontStyle.Bold, GraphicsUnit.Pixel);
+        return new Font("Microsoft YaHei UI", size, bold ? FontStyle.Bold : FontStyle.Regular, GraphicsUnit.Pixel);
     }
 
     void DrawAnnotation(Graphics g, Annotation a, float scale, PointF offset)
@@ -942,18 +1015,34 @@ sealed class ScreenshotEditor
         {
             PointF p = P(a.Start);
             float fontPx = Math.Max(4f, a.FontSize * scale);
-            using var font = TextFont(fontPx);
-            using var brush = new SolidBrush(color);
+            using var font = TextFont(fontPx, a.AttachedId == null);
             using var fmt = TextStringFormat();
             g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+            var textBrush = new SolidBrush(a.AttachedId != null ? Color.White : color);
+            using var _ = textBrush;
+            if (a.AttachedId != null)
+            {
+                // 与框线同色的实色底牌 + 白色文字
+                float padX = Math.Max(2f, a.FontSize * 0.42f) * scale;
+                float padY = Math.Max(1f, a.FontSize * 0.2f) * scale;
+                var textSize = MeasureText(a.Text, a.FontSize, a.MaxWidth, false);
+                var badgeRect = new RectangleF(
+                    p.X - padX,
+                    p.Y - padY,
+                    textSize.Width * scale + padX * 2f,
+                    textSize.Height * scale + padY * 2f);
+                using var path = RoundRect(badgeRect, Math.Min(4f * scale, badgeRect.Height / 3f));
+                using var badgeFill = new SolidBrush(color);
+                g.FillPath(badgeFill, path);
+            }
             if (a.MaxWidth > 0)
             {
                 var layoutRect = new RectangleF(p.X, p.Y, a.MaxWidth * scale + 2f, 10000f);
-                g.DrawString(a.Text, font, brush, layoutRect, fmt);
+                g.DrawString(a.Text, font, textBrush, layoutRect, fmt);
             }
             else
             {
-                g.DrawString(a.Text, font, brush, p.X, p.Y, fmt);
+                g.DrawString(a.Text, font, textBrush, p.X, p.Y, fmt);
             }
         }
     }
@@ -965,12 +1054,12 @@ sealed class ScreenshotEditor
         return fmt;
     }
 
-    SizeF MeasureText(string text, float fontPx, float maxWidth = 0)
+    SizeF MeasureText(string text, float fontPx, float maxWidth = 0, bool bold = true)
     {
         using var bmp = new Bitmap(1, 1);
         using var g = Graphics.FromImage(bmp);
         g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
-        using var font = TextFont(Math.Max(4f, fontPx));
+        using var font = TextFont(Math.Max(4f, fontPx), bold);
         using var fmt = TextStringFormat();
         var sample = string.IsNullOrEmpty(text) ? " " : text;
         if (maxWidth > 0)
@@ -1005,7 +1094,13 @@ sealed class ScreenshotEditor
                 float ppad = a.LineWidth / 2;
                 return RectangleF.FromLTRB(minX - ppad, minY - ppad, maxX + ppad, maxY + ppad);
             case AnnotationKind.Text:
-                var size = MeasureText(a.Text, a.FontSize, a.MaxWidth);
+                var size = MeasureText(a.Text, a.FontSize, a.MaxWidth, a.AttachedId == null);
+                if (a.AttachedId != null)
+                {
+                    float padX = Math.Max(2f, a.FontSize * 0.42f);
+                    float padY = Math.Max(1f, a.FontSize * 0.2f);
+                    return RectangleF.FromLTRB(a.Start.X - padX, a.Start.Y - padY, a.Start.X + size.Width + padX, a.Start.Y + size.Height + padY);
+                }
                 return new RectangleF(a.Start.X, a.Start.Y, size.Width, size.Height);
         }
         return RectangleF.Empty;
@@ -1141,6 +1236,7 @@ sealed class ScreenshotEditor
             ("copy", "\uE8C8", false),
             ("translate", "译", true),
             ("ocr", "字", true),
+            ("crop", "裁", true),
         };
         foreach (var (id, glyph, isText) in actions)
         {
@@ -1156,6 +1252,12 @@ sealed class ScreenshotEditor
             {
                 DrawButtonBackground(g, rect, ocrMode || ocrLoading, hoverId == id);
                 DrawTextButtonGlyph(g, ocrLoading ? "…" : glyph, rect, (ocrMode || ocrLoading) ? accent : dark);
+            }
+            else if (id == "crop")
+            {
+                bool active = cropEditing || HasAppliedCrop();
+                DrawButtonBackground(g, rect, active, hoverId == id);
+                DrawTextButtonGlyph(g, glyph, rect, active ? accent : dark);
             }
             else if (id == "translate")
             {
@@ -1297,7 +1399,7 @@ sealed class ScreenshotEditor
         list.Add(new BarHit("slider", barX + 261, barY + 4, 80, 30));
         list.Add(new BarHit("fill", barX + 341, barY + 3, 32, 32));
         float right = barX + BarWidth - 10;
-        string[] actions = { "confirm", "close", "save", "pin", "copy", "translate", "ocr" };
+        string[] actions = { "confirm", "close", "save", "pin", "copy", "translate", "ocr", "crop" };
         foreach (var action in actions)
         {
             list.Add(new BarHit(action, right - 28, barY + 3, 30, 32));
@@ -1376,6 +1478,31 @@ sealed class ScreenshotEditor
         var anchor = ClampedImage(raw);
         pendingTextEditIndex = -1;
 
+        long nowTick = Environment.TickCount64;
+        bool isDoubleClick = nowTick - lastCanvasClickTick <= 420
+            && Math.Abs(point.X - lastCanvasClickPoint.X) <= 5
+            && Math.Abs(point.Y - lastCanvasClickPoint.Y) <= 5;
+        lastCanvasClickTick = isDoubleClick ? 0 : nowTick;
+        lastCanvasClickPoint = new Point((int)MathF.Round(point.X), (int)MathF.Round(point.Y));
+
+        if (isDoubleClick)
+        {
+            int dblHit = HitIndex(anchor);
+            if (dblHit >= 0)
+            {
+                if (IsAttachableShape(annotations[dblHit].Kind))
+                {
+                    BeginAttachedLabel(dblHit);
+                    return;
+                }
+                if (annotations[dblHit].Kind == AnnotationKind.Text && annotations[dblHit].AttachedId != null)
+                {
+                    BeginEditingText(dblHit);
+                    return;
+                }
+            }
+        }
+
         if (selectedIndex >= 0 && selectedIndex < annotations.Count)
         {
             var handle = HandleHit(anchor);
@@ -1385,7 +1512,7 @@ sealed class ScreenshotEditor
                 return;
             }
         }
-        var cropHandle = CropHandleHit(anchor, allowEdges: tool == null);
+        var cropHandle = cropEditing ? CropHandleHit(anchor, allowEdges: tool == null) : null;
         if (cropHandle.HasValue && cropRect is { } currentCrop)
         {
             selectedIndex = -1;
@@ -1400,16 +1527,30 @@ sealed class ScreenshotEditor
         int hitIndex = HitIndex(anchor);
         if (hitIndex >= 0)
         {
-            if (selectedIndex == hitIndex && annotations[hitIndex].Kind == AnnotationKind.Text)
+            int moveTarget = hitIndex;
+            int? selection = null;
+            if (annotations[hitIndex].Kind == AnnotationKind.Text && annotations[hitIndex].AttachedId is { } aid)
+            {
+                int sIdx = FindShapeIndex(aid);
+                if (sIdx >= 0)
+                {
+                    moveTarget = sIdx;
+                    selection = hitIndex;
+                    pendingTextEditIndex = hitIndex;
+                }
+            }
+            else if (selectedIndex == hitIndex && annotations[hitIndex].Kind == AnnotationKind.Text)
+            {
                 pendingTextEditIndex = hitIndex;
-            StartMove(hitIndex, anchor);
+            }
+            StartMove(moveTarget, anchor, selection);
             return;
         }
 
         selectedIndex = -1;
         if (tool == null)
         {
-            if (cropRect is { } moveCrop && moveCrop.Contains(anchor))
+            if (cropEditing && cropRect is { } moveCrop && moveCrop.Contains(anchor))
             {
                 cropDragHandle = ResizeHandle.None;
                 cropDragOriginal = moveCrop;
@@ -1474,6 +1615,17 @@ sealed class ScreenshotEditor
                     ShowBubbleContextMenu(placedBubbles[i], point);
                     return;
                 }
+            }
+        }
+        if (!ocrMode)
+        {
+            int hit = HitIndex(ClampedImage(ToImage(point)));
+            if (hit >= 0)
+            {
+                CommitText();
+                selectedIndex = hit;
+                Render();
+                ShowAnnotationContextMenu(hit, point);
             }
         }
     }
@@ -1607,6 +1759,7 @@ sealed class ScreenshotEditor
             return;
         }
         if (id == "ocr") { ToggleOcrMode(); return; }
+        if (id == "crop") { ToggleCropMode(); return; }
         if (id == "translate") { ToggleInlineTranslation(); return; }
         if (id == "copy") { CopyImage(); return; }
         if (id == "pin") { PinImage(); return; }
@@ -1727,6 +1880,7 @@ sealed class ScreenshotEditor
                 resizeChanged = true;
             }
             annotations[resizeIndex] = Resized(resizeOriginal, resizeHandle, p);
+            RepositionAttachedLabelsForItemAt(resizeIndex);
             Render();
             return;
         }
@@ -1745,6 +1899,14 @@ sealed class ScreenshotEditor
                 moveChanged = true;
             }
             var box = BoundingBox(moveOriginal);
+            if (IsAttachableShape(moveOriginal.Kind))
+            {
+                foreach (var label in annotations)
+                {
+                    if (label.Kind == AnnotationKind.Text && label.AttachedId == moveOriginal.Id)
+                        box = RectangleF.Union(box, BoundingBox(label));
+                }
+            }
             float minDx = -box.X;
             float maxDx = Math.Max(minDx, source.Width - box.Right);
             dx = Math.Clamp(dx, minDx, maxDx);
@@ -1752,6 +1914,7 @@ sealed class ScreenshotEditor
             float maxDy = Math.Max(minDy, source.Height - box.Bottom);
             dy = Math.Clamp(dy, minDy, maxDy);
             annotations[moveIndex] = Translated(moveOriginal, dx, dy);
+            RepositionAttachedLabelsForItemAt(moveIndex);
             Render();
             return;
         }
@@ -1944,6 +2107,11 @@ sealed class ScreenshotEditor
                 ExitOcrMode();
                 return;
             }
+            if (cropEditing)
+            {
+                ToggleCropMode();
+                return;
+            }
             Close();
             return;
         }
@@ -1985,6 +2153,7 @@ sealed class ScreenshotEditor
         }
         char ch = char.ToLowerInvariant((char)key);
         if (ch == 'v') { tool = null; selectedIndex = -1; Render(); return; }
+        if (ch == 'c') { ToggleCropMode(); return; }
         if (ch == 'f')
         {
             fillEnabled = !fillEnabled;
@@ -2031,16 +2200,20 @@ sealed class ScreenshotEditor
         CommitText();
         if (annotations.Count == 0) return;
         int index = selectedIndex >= 0 && selectedIndex < annotations.Count ? selectedIndex : annotations.Count - 1;
+        var target = annotations[index];
         undoStack.Add(CloneAnnotations(annotations));
-        annotations.RemoveAt(index);
+        Guid targetId = target.Id;
+        bool isShape = IsAttachableShape(target.Kind);
+        Guid shapeId = target.Id;
+        annotations.RemoveAll(a => a.Id == targetId || (isShape && (a.Id == shapeId || a.AttachedId == shapeId)));
         selectedIndex = -1;
         Render();
     }
 
-    void StartMove(int index, PointF point)
+    void StartMove(int index, PointF point, int? selectionOverride = null)
     {
         PInvoke.SetCapture(Handle);
-        selectedIndex = index;
+        selectedIndex = selectionOverride ?? index;
         moveIndex = index;
         moveStart = point;
         moveOriginal = annotations[index].Clone();
@@ -2378,6 +2551,349 @@ sealed class ScreenshotEditor
         return -1;
     }
 
+    // ---------- attached label helpers & context menu ----------
+
+    static bool IsAttachableShape(AnnotationKind kind) => kind is AnnotationKind.Rectangle or AnnotationKind.Ellipse;
+
+    int FindShapeIndex(Guid id)
+    {
+        for (int i = 0; i < annotations.Count; i++)
+            if (annotations[i].Id == id && IsAttachableShape(annotations[i].Kind)) return i;
+        return -1;
+    }
+
+    int FindAnnotationIndexById(Guid id)
+    {
+        for (int i = 0; i < annotations.Count; i++)
+            if (annotations[i].Id == id) return i;
+        return -1;
+    }
+
+    int AttachedLabelIndexForShape(Guid shapeId)
+    {
+        for (int i = 0; i < annotations.Count; i++)
+            if (annotations[i].Kind == AnnotationKind.Text && annotations[i].AttachedId == shapeId) return i;
+        return -1;
+    }
+
+    (PointF Origin, SizeF Size, float MaxWidth, RectangleF BadgeRect) AttachedPlacement(string text, float fontPx, LabelAnchor anchor, RectangleF box, float boxLineWidth, float scale)
+    {
+        scale = Math.Max(0.0001f, scale);
+        float padX = Math.Max(2f, fontPx * 0.42f);
+        float padY = Math.Max(1f, fontPx * 0.2f);
+        float maxW = anchor == LabelAnchor.Inside
+            ? Math.Min(Math.Max(1f, source.Width - 2 * padX), Math.Max(24f / scale, box.Width - 2 * padX - 12f / scale))
+            : Math.Min(Math.Max(1f, source.Width - 2 * padX), Math.Max(box.Width - 2 * padX, 96f / scale));
+        string sample = string.IsNullOrWhiteSpace(text) ? "输入文字" : text;
+        var size = MeasureText(sample, fontPx, maxW, false);
+        float badgeW = size.Width + padX * 2f;
+        float badgeH = size.Height + padY * 2f;
+        float badgeLeft = box.Left - boxLineWidth / 2f;
+        float badgeTop = anchor switch
+        {
+            // 置于上框线正上方外侧、左端与左框线外缘对齐；0.5px 轻贴外缘相连，不骑线不进框
+            LabelAnchor.Top => box.Top - boxLineWidth / 2f + 0.5f - badgeH,
+            LabelAnchor.Bottom => box.Bottom + boxLineWidth / 2f - 0.5f,
+            _ => box.Top + (box.Height - badgeH) / 2f,
+        };
+        if (anchor == LabelAnchor.Inside)
+            badgeLeft = box.Left + (box.Width - badgeW) / 2f;
+        float bx = Math.Clamp(badgeLeft, 0f, Math.Max(0f, source.Width - badgeW));
+        float by = Math.Clamp(badgeTop, 0f, Math.Max(0f, source.Height - badgeH));
+        var badgeRect = RectangleF.FromLTRB(bx, by, bx + badgeW, by + badgeH);
+        return (new PointF(bx + padX, by + padY), size, maxW, badgeRect);
+    }
+
+    void RepositionSingleAttachedLabelAt(int index)
+    {
+        if (index < 0 || index >= annotations.Count) return;
+        var label = annotations[index];
+        if (label.Kind != AnnotationKind.Text || label.AttachedId is not { } aid) return;
+        int sIdx = FindShapeIndex(aid);
+        if (sIdx < 0) return;
+        var shape = annotations[sIdx];
+        var box = RectBetween(shape.Start, shape.End);
+        var placement = AttachedPlacement(label.Text, label.FontSize, label.Anchor, box, shape.LineWidth, Math.Max(0.0001f, displayScale));
+        annotations[index].Start = placement.Origin;
+        annotations[index].End = placement.Origin;
+        annotations[index].MaxWidth = placement.MaxWidth;
+    }
+
+    void RepositionAttachedLabelsForItemAt(int index)
+    {
+        if (index < 0 || index >= annotations.Count) return;
+        if (annotations[index].Kind == AnnotationKind.Text)
+        {
+            RepositionSingleAttachedLabelAt(index);
+            return;
+        }
+        if (!IsAttachableShape(annotations[index].Kind)) return;
+        var shape = annotations[index];
+        var box = RectBetween(shape.Start, shape.End);
+        float scale = Math.Max(0.0001f, displayScale);
+        for (int i = 0; i < annotations.Count; i++)
+        {
+            var label = annotations[i];
+            if (label.Kind != AnnotationKind.Text || label.AttachedId != shape.Id) continue;
+            var placement = AttachedPlacement(label.Text, label.FontSize, label.Anchor, box, shape.LineWidth, scale);
+            annotations[i].Start = placement.Origin;
+            annotations[i].End = placement.Origin;
+            annotations[i].MaxWidth = placement.MaxWidth;
+        }
+    }
+
+    void BeginAttachedLabel(int shapeIndex)
+    {
+        CommitText();
+        if (shapeIndex < 0 || shapeIndex >= annotations.Count || !IsAttachableShape(annotations[shapeIndex].Kind)) return;
+        var shape = annotations[shapeIndex];
+        int existing = AttachedLabelIndexForShape(shape.Id);
+        if (existing >= 0)
+        {
+            BeginEditingText(existing);
+            return;
+        }
+        float scale = Math.Max(0.0001f, displayScale);
+        float fontPx = currentTextViewSize / scale;
+        var box = RectBetween(shape.Start, shape.End);
+        var placement = AttachedPlacement("", fontPx, LabelAnchor.Top, box, shape.LineWidth, scale);
+        OpenTextEditor(
+            placement.Origin,
+            "",
+            fontPx,
+            currentTextViewSize,
+            shape.Color,
+            -1,
+            shape.Id,
+            LabelAnchor.Top);
+    }
+
+    void RefreshActiveEditBrush()
+    {
+        DisposeActiveEditBrush();
+        if (activeTextShapeId != null)
+        {
+            var c = activeTextColor;
+            uint bgr = (uint)(c.R | (c.G << 8) | (c.B << 16));
+            activeEditBrush = PInvoke.CreateSolidBrush(new COLORREF(bgr));
+        }
+    }
+
+    void DisposeActiveEditBrush()
+    {
+        if (!activeEditBrush.IsNull)
+        {
+            PInvoke.DeleteObject(activeEditBrush);
+            activeEditBrush = default;
+        }
+    }
+
+    void CycleActiveTextAnchor()
+    {
+        activeTextAnchor = activeTextAnchor.Next();
+        RelayoutTextEditor();
+        if (activeEdit != default) PInvoke.SetFocus(activeEdit);
+    }
+
+    void SetLabelAnchorById(Guid labelId, LabelAnchor anchor)
+    {
+        int index = FindAnnotationIndexById(labelId);
+        if (index < 0 || annotations[index].Kind != AnnotationKind.Text || annotations[index].Anchor == anchor) return;
+        undoStack.Add(CloneAnnotations(annotations));
+        annotations[index].Anchor = anchor;
+        RepositionSingleAttachedLabelAt(index);
+        Render();
+    }
+
+    void DetachLabelById(Guid labelId)
+    {
+        int index = FindAnnotationIndexById(labelId);
+        if (index < 0 || annotations[index].AttachedId == null) return;
+        undoStack.Add(CloneAnnotations(annotations));
+        annotations[index].AttachedId = null;
+        Render();
+    }
+
+    void DeleteOnlyAnnotationById(Guid id)
+    {
+        int index = FindAnnotationIndexById(id);
+        if (index < 0) return;
+        undoStack.Add(CloneAnnotations(annotations));
+        annotations.RemoveAt(index);
+        selectedIndex = -1;
+        Render();
+    }
+
+    void DeleteWithDependentsById(Guid id)
+    {
+        int index = FindAnnotationIndexById(id);
+        if (index < 0) return;
+        var target = annotations[index];
+        bool isShape = IsAttachableShape(target.Kind);
+        Guid shapeId = target.Id;
+        undoStack.Add(CloneAnnotations(annotations));
+        annotations.RemoveAll(a => a.Id == id || (isShape && (a.Id == shapeId || a.AttachedId == shapeId)));
+        selectedIndex = -1;
+        Render();
+    }
+
+    void AttachTextToNearestShape(Guid textId)
+    {
+        int index = FindAnnotationIndexById(textId);
+        if (index < 0 || annotations[index].Kind != AnnotationKind.Text || annotations[index].AttachedId != null) return;
+        var textBox = BoundingBox(annotations[index]);
+        float cx = textBox.X + textBox.Width / 2f;
+        float cy = textBox.Y + textBox.Height / 2f;
+        int bestIdx = -1;
+        float bestDist = float.MaxValue;
+        for (int i = 0; i < annotations.Count; i++)
+        {
+            if (!IsAttachableShape(annotations[i].Kind)) continue;
+            var r = RectBetween(annotations[i].Start, annotations[i].End);
+            float dx = Math.Max(Math.Max(r.Left - cx, 0f), cx - r.Right);
+            float dy = Math.Max(Math.Max(r.Top - cy, 0f), cy - r.Bottom);
+            float d = MathF.Sqrt(dx * dx + dy * dy);
+            if (d < bestDist)
+            {
+                bestDist = d;
+                bestIdx = i;
+            }
+        }
+        if (bestIdx < 0) return;
+        var shape = annotations[bestIdx];
+        var box = RectBetween(shape.Start, shape.End);
+        LabelAnchor anchor;
+        if (cx >= box.Left && cx <= box.Right && cy >= box.Top && cy <= box.Bottom)
+            anchor = LabelAnchor.Inside;
+        else if (cy <= box.Top + box.Height / 2f)
+            anchor = LabelAnchor.Top;
+        else
+            anchor = LabelAnchor.Bottom;
+
+        undoStack.Add(CloneAnnotations(annotations));
+        for (int j = 0; j < annotations.Count; j++)
+        {
+            if (j != index && annotations[j].AttachedId == shape.Id)
+                annotations[j].AttachedId = null;
+        }
+        annotations[index].AttachedId = shape.Id;
+        annotations[index].Anchor = anchor;
+        RepositionSingleAttachedLabelAt(index);
+        selectedIndex = index;
+        Render();
+    }
+
+    unsafe static void AppendCtxItem(HMENU menu, string title, nuint id, bool checkedItem = false)
+    {
+        var flags = MENU_ITEM_FLAGS.MF_STRING | (checkedItem ? MENU_ITEM_FLAGS.MF_CHECKED : 0);
+        fixed (char* text = title) PInvoke.AppendMenu(menu, flags, id, text);
+    }
+
+    unsafe void ShowAnnotationContextMenu(int index, PointF point)
+    {
+        if (index < 0 || index >= annotations.Count) return;
+        var item = annotations[index];
+        Guid targetId = item.Id;
+        var menu = PInvoke.CreatePopupMenu();
+
+        if (IsAttachableShape(item.Kind))
+        {
+            int labelIdx = AttachedLabelIndexForShape(item.Id);
+            if (labelIdx >= 0)
+            {
+                var label = annotations[labelIdx];
+                AppendCtxItem(menu, "编辑依附说明", 500);
+                var posMenu = PInvoke.CreatePopupMenu();
+                foreach (var anchor in new[] { LabelAnchor.Top, LabelAnchor.Inside, LabelAnchor.Bottom })
+                    AppendCtxItem(posMenu, anchor.Title(), 510 + (nuint)(int)anchor, label.Anchor == anchor);
+                fixed (char* subTitle = "依附说明位置")
+                    PInvoke.AppendMenu(menu, MENU_ITEM_FLAGS.MF_POPUP, unchecked((nuint)(long)(IntPtr)posMenu), subTitle);
+                AppendCtxItem(menu, "说明转为独立文字", 501);
+                AppendCtxItem(menu, "删除依附说明", 502);
+            }
+            else
+            {
+                AppendCtxItem(menu, "添加依附说明（双击框线也可以）", 500);
+            }
+            PInvoke.AppendMenu(menu, MENU_ITEM_FLAGS.MF_SEPARATOR, 0, default(PCWSTR));
+            AppendCtxItem(menu, labelIdx >= 0 ? "删除框线及其依附说明" : "删除框线", 503);
+        }
+        else if (item.Kind == AnnotationKind.Text)
+        {
+            if (item.AttachedId != null)
+            {
+                AppendCtxItem(menu, "编辑依附说明", 500);
+                var posMenu = PInvoke.CreatePopupMenu();
+                foreach (var anchor in new[] { LabelAnchor.Top, LabelAnchor.Inside, LabelAnchor.Bottom })
+                    AppendCtxItem(posMenu, anchor.Title(), 510 + (nuint)(int)anchor, item.Anchor == anchor);
+                fixed (char* subTitle = "依附位置")
+                    PInvoke.AppendMenu(menu, MENU_ITEM_FLAGS.MF_POPUP, unchecked((nuint)(long)(IntPtr)posMenu), subTitle);
+                AppendCtxItem(menu, "解除依附，转为独立文字", 501);
+            }
+            else
+            {
+                AppendCtxItem(menu, "编辑文字", 500);
+                if (annotations.Any(a => IsAttachableShape(a.Kind)))
+                    AppendCtxItem(menu, "依附到最近的框线", 504);
+            }
+            PInvoke.AppendMenu(menu, MENU_ITEM_FLAGS.MF_SEPARATOR, 0, default(PCWSTR));
+            AppendCtxItem(menu, item.AttachedId != null ? "删除依附说明" : "删除文字", 502);
+        }
+        else
+        {
+            AppendCtxItem(menu, "删除标注", 503);
+        }
+
+        int sx = windowX + (int)point.X;
+        int sy = windowY + (int)point.Y;
+        PInvoke.SetForegroundWindow(Handle);
+        int cmd = PInvoke.TrackPopupMenuEx(menu, 0x0100, sx, sy, Handle, null);
+        PInvoke.DestroyMenu(menu);
+
+        if (cmd == 0) return;
+        int idx = FindAnnotationIndexById(targetId);
+        switch (cmd)
+        {
+            case 500:
+                if (idx < 0) return;
+                if (IsAttachableShape(annotations[idx].Kind)) BeginAttachedLabel(idx);
+                else BeginEditingText(idx);
+                return;
+            case 501:
+                DetachLabelById(targetId);
+                return;
+            case 502:
+                DeleteOnlyAnnotationById(targetId);
+                return;
+            case 503:
+                DeleteWithDependentsById(targetId);
+                return;
+            case 504:
+                AttachTextToNearestShape(targetId);
+                return;
+            case 510:
+                SetLabelAnchorById(ResolveLabelIdForAnchor(targetId, idx), LabelAnchor.Top);
+                return;
+            case 511:
+                SetLabelAnchorById(ResolveLabelIdForAnchor(targetId, idx), LabelAnchor.Inside);
+                return;
+            case 512:
+                SetLabelAnchorById(ResolveLabelIdForAnchor(targetId, idx), LabelAnchor.Bottom);
+                return;
+        }
+    }
+
+    Guid ResolveLabelIdForAnchor(Guid targetId, int idx)
+    {
+        if (idx >= 0 && annotations[idx].Kind == AnnotationKind.Text) return targetId;
+        if (idx >= 0)
+        {
+            int labelIdx = AttachedLabelIndexForShape(targetId);
+            if (labelIdx >= 0) return annotations[labelIdx].Id;
+        }
+        return Guid.Empty;
+    }
+
     // ---------- text editing ----------
 
     void BeginText(PointF anchor)
@@ -2397,6 +2913,27 @@ sealed class ScreenshotEditor
         CommitText();
         if (index < 0 || index >= annotations.Count || annotations[index].Kind != AnnotationKind.Text) return;
         var annotation = annotations[index];
+        float scale = Math.Max(0.0001f, displayScale);
+        if (annotation.AttachedId is { } aid)
+        {
+            int sIdx = FindShapeIndex(aid);
+            if (sIdx >= 0)
+            {
+                var shape = annotations[sIdx];
+                var box = RectBetween(shape.Start, shape.End);
+                var placement = AttachedPlacement(annotation.Text, annotation.FontSize, annotation.Anchor, box, shape.LineWidth, scale);
+                OpenTextEditor(
+                    placement.Origin,
+                    annotation.Text,
+                    annotation.FontSize,
+                    Math.Max(10f, annotation.FontSize * scale),
+                    annotation.Color,
+                    index,
+                    aid,
+                    annotation.Anchor);
+                return;
+            }
+        }
         OpenTextEditor(
             annotation.Start,
             annotation.Text,
@@ -2406,17 +2943,23 @@ sealed class ScreenshotEditor
             index);
     }
 
-    void OpenTextEditor(PointF anchor, string initial, float fontPx, float fontViewSize, Color color, int editingIndex)
+    void OpenTextEditor(PointF anchor, string initial, float fontPx, float fontViewSize, Color color, int editingIndex, Guid? attachedShapeId = null, LabelAnchor labelAnchor = LabelAnchor.Top)
     {
-        var view = ToView(anchor);
-        int clampedViewX = Math.Clamp((int)MathF.Round(view.X), 4, Math.Max(4, panelW - 76));
         float scale = Math.Max(0.0001f, displayScale);
-        textAnchor = new PointF((clampedViewX - imageOrigin.X) / scale, anchor.Y);
+        var view = ToView(anchor);
+        int clampedViewX = attachedShapeId.HasValue
+            ? (int)MathF.Round(view.X)
+            : Math.Clamp((int)MathF.Round(view.X), 4, Math.Max(4, panelW - 76));
+        textAnchor = attachedShapeId.HasValue
+            ? anchor
+            : new PointF((clampedViewX - imageOrigin.X) / scale, anchor.Y);
         textCommitAnchor = textAnchor;
         textMaxWidthPx = 0;
         textFontPx = fontPx;
         activeTextColor = color;
         editingTextIndex = editingIndex;
+        activeTextShapeId = attachedShapeId;
+        activeTextAnchor = labelAnchor;
         activeTextFontViewSize = fontViewSize;
         int sx = windowX + clampedViewX;
         int sy = windowY + (int)MathF.Round(view.Y);
@@ -2431,9 +2974,34 @@ sealed class ScreenshotEditor
             style,
             sx, sy, width, height,
             Handle);
-        if (edit.IsNull) return;
+        if (edit.IsNull)
+        {
+            activeTextShapeId = null;
+            return;
+        }
+        PInvoke.ReleaseCapture();
+        moveIndex = -1;
+        moveOriginal = null;
+        moveSnapshot = null;
+        moveChanged = false;
+        resizeIndex = -1;
+        resizeOriginal = null;
+        resizeSnapshot = null;
+        resizeChanged = false;
+        pendingTextEditIndex = -1;
+        draft = null;
         activeEdit = edit;
-        PInvoke.SendMessage(edit, EmSetMargins, new WPARAM(3), 0);
+        RefreshActiveEditBrush();
+        if (activeTextShapeId != null)
+        {
+            int padView = Math.Max(4, (int)MathF.Round(Math.Max(2f, textFontPx * 0.42f) * scale));
+            int marginLParam = (padView & 0xFFFF) | ((padView & 0xFFFF) << 16);
+            PInvoke.SendMessage(edit, EmSetMargins, new WPARAM(3), new LPARAM((nint)marginLParam));
+        }
+        else
+        {
+            PInvoke.SendMessage(edit, EmSetMargins, new WPARAM(3), 0);
+        }
         if (!string.IsNullOrEmpty(initial))
         {
             PInvoke.SetWindowText(edit, initial.Replace("\r\n", "\n").Replace("\n", "\r\n"));
@@ -2441,7 +3009,7 @@ sealed class ScreenshotEditor
         try
         {
             var font = PInvoke.CreateFont(
-                -(int)MathF.Round(fontViewSize), 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 0, 0, "Microsoft YaHei UI");
+                -(int)MathF.Round(fontViewSize), 0, 0, 0, attachedShapeId != null ? 400 : 600, 0, 0, 0, 1, 0, 0, 0, 0, "Microsoft YaHei UI");
             activeEditFont = font;
             PInvoke.SendMessage(edit, WmSetFont, new WPARAM((nuint)(nint)font.DangerousGetHandle()), 1);
         }
@@ -2471,6 +3039,31 @@ sealed class ScreenshotEditor
     {
         if (activeEdit == default) return;
         float scale = Math.Max(0.0001f, displayScale);
+        Span<char> attachedBuffer = stackalloc char[1024];
+        if (activeTextShapeId is { } activeShapeId)
+        {
+            int sIdx = FindShapeIndex(activeShapeId);
+            if (sIdx >= 0)
+            {
+                var shape = annotations[sIdx];
+                var box = RectBetween(shape.Start, shape.End);
+                int tLen = PInvoke.GetWindowText(activeEdit, attachedBuffer);
+                string activeText = tLen > 0 ? new string(attachedBuffer[..Math.Min(tLen, attachedBuffer.Length)]).Replace("\r\n", "\n") : "";
+                var placement = AttachedPlacement(activeText, textFontPx, activeTextAnchor, box, shape.LineWidth, scale);
+                textMaxWidthPx = placement.MaxWidth;
+                textCommitAnchor = placement.Origin;
+                var attachedView = ToView(placement.BadgeRect.Location);
+                int aw = Math.Max(40, (int)MathF.Ceiling(placement.BadgeRect.Width * scale));
+                int ah = Math.Max(26, (int)MathF.Ceiling(placement.BadgeRect.Height * scale));
+                float padXImage = Math.Max(2f, textFontPx * 0.42f);
+                int padViewPx = Math.Max(4, (int)MathF.Round(padXImage * scale));
+                int marginLParam = (padViewPx & 0xFFFF) | ((padViewPx & 0xFFFF) << 16);
+                PInvoke.SendMessage(activeEdit, EmSetMargins, new WPARAM(3), new LPARAM((nint)marginLParam));
+                PInvoke.MoveWindow(activeEdit, windowX + (int)MathF.Round(attachedView.X), windowY + (int)MathF.Round(attachedView.Y), aw, ah, true);
+                RefreshActiveEditBrush();
+                return;
+            }
+        }
         float fontView = activeTextFontViewSize > 0 ? activeTextFontViewSize : TextFontView;
         var view = ToView(textAnchor);
         int viewX = (int)MathF.Round(view.X);
@@ -2510,6 +3103,11 @@ sealed class ScreenshotEditor
             {
                 int vk = (int)wParam.Value;
                 bool shift = (PInvoke.GetKeyState(VkShift) & 0x8000) != 0;
+                if (vk == VkTab && owner.activeTextShapeId != null)
+                {
+                    owner.CycleActiveTextAnchor();
+                    return default;
+                }
                 if (vk == VkReturn && !shift)
                 {
                     PInvoke.PostMessage(owner.Handle, WmCommitEdit, 0, 0);
@@ -2550,9 +3148,14 @@ sealed class ScreenshotEditor
         textMaxWidthPx = 0;
         int editingIndex = editingTextIndex;
         editingTextIndex = -1;
+        var committedShapeId = activeTextShapeId;
+        var committedAnchor = activeTextAnchor;
+        activeTextShapeId = null;
+        activeTextAnchor = LabelAnchor.Top;
         editOwners.Remove(edit);
         PInvoke.DestroyWindow(edit);
         editOriginals.Remove(edit);
+        DisposeActiveEditBrush();
         activeEditFont?.Dispose();
         activeEditFont = null;
         if (editingIndex >= 0 && editingIndex < annotations.Count)
@@ -2564,6 +3167,30 @@ sealed class ScreenshotEditor
                 annotations.RemoveAt(editingIndex);
                 if (selectedIndex == editingIndex || selectedIndex >= annotations.Count)
                     selectedIndex = -1;
+            }
+            else if (committedShapeId is { } editShapeId && FindShapeIndex(editShapeId) is int sIdx && sIdx >= 0 && sIdx != editingIndex)
+            {
+                var shape = annotations[sIdx];
+                var box = RectBetween(shape.Start, shape.End);
+                var placement = AttachedPlacement(text, textFontPx, committedAnchor, box, shape.LineWidth, Math.Max(0.0001f, displayScale));
+                if (text != original.Text
+                    || activeTextColor.ToArgb() != original.Color.ToArgb()
+                    || MathF.Abs(textFontPx - original.FontSize) > 0.001f
+                    || original.Anchor != committedAnchor
+                    || MathF.Abs(placement.Origin.X - original.Start.X) > 0.1f
+                    || MathF.Abs(placement.Origin.Y - original.Start.Y) > 0.1f)
+                {
+                    undoStack.Add(CloneAnnotations(annotations));
+                    annotations[editingIndex].Text = text;
+                    annotations[editingIndex].Color = activeTextColor;
+                    annotations[editingIndex].FontSize = textFontPx;
+                    annotations[editingIndex].MaxWidth = placement.MaxWidth;
+                    annotations[editingIndex].Start = placement.Origin;
+                    annotations[editingIndex].End = placement.Origin;
+                    annotations[editingIndex].Anchor = committedAnchor;
+                    annotations[editingIndex].AttachedId = editShapeId;
+                    selectedIndex = editingIndex;
+                }
             }
             else if (text != original.Text
                 || activeTextColor.ToArgb() != original.Color.ToArgb()
@@ -2579,6 +3206,42 @@ sealed class ScreenshotEditor
                 annotations[editingIndex].MaxWidth = maxW;
                 annotations[editingIndex].Start = textCommitAnchor;
                 annotations[editingIndex].End = textCommitAnchor;
+            }
+        }
+        else if (!isEmpty && committedShapeId is { } newShapeId && FindShapeIndex(newShapeId) is int newSIdx && newSIdx >= 0)
+        {
+            var shape = annotations[newSIdx];
+            var box = RectBetween(shape.Start, shape.End);
+            var placement = AttachedPlacement(text, textFontPx, committedAnchor, box, shape.LineWidth, Math.Max(0.0001f, displayScale));
+            undoStack.Add(CloneAnnotations(annotations));
+            int existingIdx = AttachedLabelIndexForShape(newShapeId);
+            if (existingIdx >= 0)
+            {
+                annotations[existingIdx].Text = text;
+                annotations[existingIdx].Color = activeTextColor;
+                annotations[existingIdx].FontSize = textFontPx;
+                annotations[existingIdx].MaxWidth = placement.MaxWidth;
+                annotations[existingIdx].Start = placement.Origin;
+                annotations[existingIdx].End = placement.Origin;
+                annotations[existingIdx].Anchor = committedAnchor;
+                selectedIndex = existingIdx;
+            }
+            else
+            {
+                annotations.Add(new Annotation
+                {
+                    Kind = AnnotationKind.Text,
+                    Color = activeTextColor,
+                    LineWidth = Math.Max(1f, textFontPx * 0.12f),
+                    Start = placement.Origin,
+                    End = placement.Origin,
+                    Text = text,
+                    FontSize = textFontPx,
+                    MaxWidth = placement.MaxWidth,
+                    AttachedId = newShapeId,
+                    Anchor = committedAnchor,
+                });
+                selectedIndex = annotations.Count - 1;
             }
         }
         else if (!isEmpty)
@@ -2606,9 +3269,12 @@ sealed class ScreenshotEditor
         var edit = activeEdit;
         activeEdit = default;
         editingTextIndex = -1;
+        activeTextShapeId = null;
+        activeTextAnchor = LabelAnchor.Top;
         editOwners.Remove(edit);
         PInvoke.DestroyWindow(edit);
         editOriginals.Remove(edit);
+        DisposeActiveEditBrush();
         activeEditFont?.Dispose();
         activeEditFont = null;
         PInvoke.SetFocus(Handle);

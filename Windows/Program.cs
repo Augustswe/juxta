@@ -75,7 +75,7 @@ sealed class AppSettings
 static class Program
 {
     public const string AppName = "浮图";
-    public const string AppVersion = "1.3.8";
+    public const string AppVersion = "1.3.9";
 
     const uint WmHotkey = 0x0312;
     const uint WmClipboard = 0x031D;
@@ -413,16 +413,7 @@ static class Program
             if (outcome == null) return;
             var item = Remember(outcome.Image, outcome.Title, pin: false);
             outcome.Image.Dispose();
-            RectangleF? initialCrop = null;
-            if (outcome.CropBounds is { } cb)
-            {
-                initialCrop = new RectangleF(
-                    cb.X - outcome.Bounds.X,
-                    cb.Y - outcome.Bounds.Y,
-                    cb.Width,
-                    cb.Height);
-            }
-            ScreenshotEditor.Open(item, fullScreen: false, anchor: outcome.Bounds, initialCrop: initialCrop);
+            ScreenshotEditor.Open(item, fullScreen: false, anchor: outcome.Bounds);
         }, includeSubRegions: includeSubRegions);
     }
 

@@ -113,6 +113,8 @@ enum NoteSelfTest {
         failures += historyOrderChecks()
         failures += visualRegionChecks()
         failures += editorCropChecks()
+        failures += attachedLabelChecks()
+        failures += attachedLabelRenderChecks()
         failures += translationPlaceholderChecks()
         failures += updateCheckerChecks()
         return failures
@@ -146,6 +148,196 @@ enum NoteSelfTest {
         tv.unmarkText()
         if tv.hasMarkedText() || tv.isTypingActive {
             failures.append("translation unmarkText did not reset typing active")
+        }
+        return failures
+    }
+
+    private static func attachedLabelRenderChecks() -> [String] {
+        var failures: [String] = []
+        let w = 600
+        let h = 400
+        guard let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let ctx = CGContext(
+                data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+              ) else { return ["attached render context failed"] }
+        ctx.setFillColor(CGColor(gray: 1, alpha: 1))
+        ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+        let cg = ctx.makeImage()!
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: w, height: h), styleMask: [.borderless], backing: .buffered, defer: false)
+        let canvas = AnnotationCanvasView(cgImage: cg, frame: NSRect(x: 0, y: 0, width: w, height: h))
+        window.contentView = canvas
+        canvas.configureZoom(baseScale: 1)
+
+        let box = ScreenshotMarkup.Annotation(
+            kind: .rectangle, color: .systemRed, lineWidth: 4,
+            start: CGPoint(x: 200, y: 120), end: CGPoint(x: 400, y: 200)
+        )
+        canvas.annotations = [box]
+
+        // 统计矩形区域（底左原点图像坐标）内的红色像素与纯白像素（用于验证「实色底牌 + 白字」）
+        func badgeCounts(in image: CGImage, rectBL: CGRect) -> (red: Int, white: Int) {
+            let rep = NSBitmapImageRep(cgImage: image)
+            let leftX = max(0, Int(floor(rectBL.minX)))
+            let rightX = min(rep.pixelsWide - 1, Int(ceil(rectBL.maxX)) - 1)
+            let topRow = max(0, Int(floor(CGFloat(h) - rectBL.maxY)))
+            let bottomRow = min(rep.pixelsHigh - 1, Int(ceil(CGFloat(h) - rectBL.minY)) - 1)
+            guard leftX <= rightX, topRow <= bottomRow else { return (0, 0) }
+            var red = 0, white = 0
+            for row in topRow...bottomRow {
+                for col in leftX...rightX {
+                    guard let c = rep.colorAt(x: col, y: row) else { continue }
+                    if c.redComponent > 0.75 && c.greenComponent < 0.45 && c.blueComponent < 0.45 {
+                        red += 1
+                    } else if c.redComponent > 0.94 && c.greenComponent > 0.94 && c.blueComponent > 0.94 {
+                        white += 1
+                    }
+                }
+            }
+            return (red, white)
+        }
+
+        // 1. 自由文字回归：修复 NSTextStorage 弱引用提前释放导致的所有文字不渲染
+        let freeText = ScreenshotMarkup.Annotation(
+            kind: .text, color: .systemRed, lineWidth: 2,
+            start: CGPoint(x: 50, y: 300), end: CGPoint(x: 50, y: 300),
+            text: "自由文字", fontSize: 18, maxWidth: 0
+        )
+        let freeFlat = ScreenshotMarkup.flatten(cgImage: cg, annotations: canvas.annotations + [freeText])!
+        if badgeCounts(in: freeFlat, rectBL: CGRect(x: 45, y: 295, width: 120, height: 30)).red < 20 {
+            failures.append("free text annotation is invisible after commit")
+        }
+
+        // 2. 完整依附输入 → 提交链路：默认同色底牌 + 白字，提交后立即可见
+        canvas.beginAttachedLabel(forShapeAt: 0)
+        guard let tv = canvas.activeTextViewForTest else {
+            return failures + ["attached editor did not open"]
+        }
+        tv.insertText("提交说明", replacementRange: tv.selectedRange())
+        canvas.commitText()
+        guard canvas.annotations.count == 2, canvas.annotations[1].kind == .text else {
+            return failures + ["attached label was not committed into annotations"]
+        }
+        let committed = canvas.annotations[1]
+        let committedPlacement = ScreenshotMarkup.attachedLabelPlacement(
+            text: committed.text, fontSize: committed.fontSize, anchor: committed.anchor,
+            box: CGRect(x: 200, y: 120, width: 200, height: 80), boxLineWidth: 4,
+            imageSize: CGSize(width: w, height: h), displayScale: 1
+        )
+        let cTextRect = CGRect(x: committedPlacement.origin.x, y: committedPlacement.origin.y, width: committedPlacement.size.width, height: committedPlacement.size.height)
+        let cCounts = badgeCounts(in: ScreenshotMarkup.flatten(cgImage: cg, annotations: canvas.annotations)!, rectBL: cTextRect)
+        if cCounts.red < 20 || cCounts.white < 10 {
+            failures.append("attached badge should have solid red background and white glyphs after commitText: counts=\(cCounts)")
+        }
+        if let cr = committed.color.usingColorSpace(.sRGB)?.redComponent,
+           let br = box.color.usingColorSpace(.sRGB)?.redComponent,
+           abs(cr - br) > 0.01 {
+            failures.append("attached badge color should default to frame color")
+        }
+        if abs(committedPlacement.badgeRect.minY - (200 + 2 - 0.5)) > 0.01 {
+            failures.append("top badge should sit outside above top border: badgeMinY=\(committedPlacement.badgeRect.minY)")
+        }
+        if abs(committedPlacement.badgeRect.minX - (200 - 2)) > 0.01 {
+            failures.append("top badge left edge should align with box left border: badgeMinX=\(committedPlacement.badgeRect.minX)")
+        }
+
+        // 3. 三种依附位置都是同色实心底牌 + 白字
+        for anchor in ScreenshotMarkup.LabelAnchor.allCases {
+            let p = ScreenshotMarkup.attachedLabelPlacement(
+                text: "说明文字测试", fontSize: 18, anchor: anchor,
+                box: CGRect(x: 200, y: 120, width: 200, height: 80), boxLineWidth: 4,
+                imageSize: CGSize(width: w, height: h), displayScale: 1
+            )
+            var label = ScreenshotMarkup.Annotation(
+                kind: .text, color: .systemRed, lineWidth: 2,
+                start: p.origin, end: p.origin, text: "说明文字测试", fontSize: 18,
+                maxWidth: p.maxWidth, attachedId: box.id, anchor: anchor
+            )
+            label.filled = false
+            let flat = ScreenshotMarkup.flatten(cgImage: cg, annotations: [box, label])!
+            let area = CGRect(x: p.origin.x, y: p.origin.y, width: p.size.width, height: p.size.height)
+            let counts = badgeCounts(in: flat, rectBL: area)
+            if counts.red < 20 || counts.white < 10 {
+                failures.append("attached badge/white text missing for anchor \(anchor): counts=\(counts)")
+            }
+        }
+        return failures
+    }
+
+    private static func attachedLabelChecks() -> [String] {
+        var failures: [String] = []
+        let box = CGRect(x: 100, y: 100, width: 200, height: 80)
+        let imageSize = CGSize(width: 800, height: 600)
+        let fontSize: CGFloat = 18
+
+        let top = ScreenshotMarkup.attachedLabelPlacement(
+            text: "点击此处提交",
+            fontSize: fontSize,
+            anchor: .top,
+            box: box,
+            boxLineWidth: 4,
+            imageSize: imageSize,
+            displayScale: 1
+        )
+        if abs(top.badgeRect.minY - (box.maxY + 2 - 0.5)) > 0.01 || abs(top.badgeRect.minX - (box.minX - 2)) > 0.01 {
+            failures.append("attached top badge should sit above border, left-aligned and connected: badgeRect=\(top.badgeRect)")
+        }
+
+        let bottom = ScreenshotMarkup.attachedLabelPlacement(
+            text: "点击此处提交",
+            fontSize: fontSize,
+            anchor: .bottom,
+            box: box,
+            boxLineWidth: 4,
+            imageSize: imageSize,
+            displayScale: 1
+        )
+        if abs(bottom.badgeRect.maxY - (box.minY - 2 + 0.5)) > 0.01 || abs(bottom.badgeRect.minX - (box.minX - 2)) > 0.01 {
+            failures.append("attached bottom badge should sit below border, left-aligned and connected: badgeRect=\(bottom.badgeRect)")
+        }
+
+        let inside = ScreenshotMarkup.attachedLabelPlacement(
+            text: "内部说明文字内部说明文字内部说明文字",
+            fontSize: fontSize,
+            anchor: .inside,
+            box: box,
+            boxLineWidth: 4,
+            imageSize: imageSize,
+            displayScale: 1
+        )
+        if inside.maxWidth > box.width - 10 || abs(inside.origin.y + inside.size.height / 2 - box.midY) > 0.5 {
+            failures.append("attached inside placement wrap/center mismatch: maxW=\(inside.maxWidth) boxW=\(box.width) origin=\(inside.origin)")
+        }
+
+        let edgeBox = CGRect(x: 20, y: 570, width: 120, height: 25)
+        let clamped = ScreenshotMarkup.attachedLabelPlacement(
+            text: "顶部靠近边缘的标签",
+            fontSize: 18,
+            anchor: .top,
+            box: edgeBox,
+            boxLineWidth: 2,
+            imageSize: imageSize,
+            displayScale: 1
+        )
+        if clamped.origin.y < 0 || clamped.origin.y + clamped.size.height > imageSize.height + 0.01 {
+            failures.append("attached label should stay inside image bounds: \(clamped.origin.y) height=\(clamped.size.height)")
+        }
+
+        if ScreenshotMarkup.LabelAnchor.top.next != .inside
+            || ScreenshotMarkup.LabelAnchor.inside.next != .bottom
+            || ScreenshotMarkup.LabelAnchor.bottom.next != .top {
+            failures.append("label anchor cycle order mismatch")
+        }
+
+        var shape = ScreenshotMarkup.Annotation(kind: .rectangle, color: .red, lineWidth: 4, start: .zero, end: CGPoint(x: 100, y: 60))
+        let originalId = shape.id
+        shape.id = originalId
+        let label = ScreenshotMarkup.Annotation(
+            kind: .text, color: .red, lineWidth: 2, start: .zero, end: .zero,
+            text: "说明", fontSize: 18, attachedId: shape.id, anchor: .top
+        )
+        if label.attachedId != shape.id || label.anchor != .top {
+            failures.append("annotation attached fields not preserved")
         }
         return failures
     }
@@ -193,6 +385,19 @@ enum NoteSelfTest {
             }
         } else {
             failures.append("editor crop flatten/cropping failed")
+        }
+        let fresh = AnnotationCanvasView(cgImage: cg, frame: NSRect(x: 0, y: 0, width: w, height: h))
+        if fresh.cropRectInBottomLeftPixels() != nil || fresh.hasActiveCrop {
+            failures.append("pure block canvas should start without crop overlay")
+        }
+        fresh.toggleCropRect()
+        if !fresh.cropEditing || fresh.cropRectInBottomLeftPixels() != nil || fresh.hasActiveCrop {
+            failures.append("crop toggle full-bounds state mismatch")
+        }
+        fresh.cropRectForTest(CGRect(x: 10, y: 20, width: 100, height: 50))
+        fresh.toggleCropRect()
+        if fresh.cropEditing || !fresh.hasActiveCrop || fresh.cropRectInBottomLeftPixels() != CGRect(x: 10, y: 20, width: 100, height: 50) {
+            failures.append("closing crop handles should keep adjusted crop range")
         }
         return failures
     }

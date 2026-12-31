@@ -1,0 +1,72 @@
+Sources/HotkeyCenter.swift
+  s_5a708069767b31::t_739cc1a7eba4d8 62
+Sources/CaptureHub.swift
+  s_5a708069767b31::t_3092466becfafc 135-136
+  s_5a708069767b31::t_6ee540300de7d3 147-148
+Sources/ScreenshotSelector.swift
+  s_5a708069767b31::t_125757dab75409 31-36
+  s_5a708069767b31::t_eca2889f990cef 161
+  s_5a708069767b31::t_5bab71c165b87e 905-906
+  s_5a708069767b31::t_e75e130e9ef9ff 183
+  s_5a708069767b31::t_860cfa4c1ff593 941,943
+  s_5a708069767b31::t_3f2572bed27316 72,78
+  s_5a708069767b31::t_67563f222abb7a 109
+  s_5a708069767b31::t_b1e3ba6fc22cc4 142
+  s_5a708069767b31::t_af70ab5bad2971 116
+  s_5a708069767b31::t_8eedaeb7995068 907-916,918
+  s_5a708069767b31::t_cf0e496e8d124e 671
+  s_5a708069767b31::t_92ec361d333e18 144-155
+  s_5a708069767b31::t_395112a1cc6686 317
+  s_5a708069767b31::t_acc4f69dc55150 8-30,37-68
+  s_5a708069767b31::t_e86f65e6a2ba62 711
+Sources/NoteSelfTest.swift
+  s_5a708069767b31::t_14ff2516437142 124-164
+  s_5a708069767b31::t_cf95f64b2a076c 116
+README.md
+  s_5a708069767b31::t_a915613fa3d20d 17
+  s_5a708069767b31::t_96a3426837dd15 116
+  s_5a708069767b31::t_3668d32587d4a3 42
+  s_5a708069767b31::t_94315105fe0a5d 125
+Windows/SettingsWindows.cs
+  s_5a708069767b31::t_684df70775553c 55
+Info.plist
+  s_5a708069767b31::t_c783b354f7c3d7 12,14
+Sources/HelpWindow.swift
+  s_5a708069767b31::t_c4c923fb05e2df 370-371
+  s_5a708069767b31::t_345a1c9b79eaba 306
+dist/浮图-使用说明.md
+  s_5a708069767b31::t_1cff3b05c9d1d1 75
+  s_5a708069767b31::t_7d744f2b2115a2 26
+  s_5a708069767b31::t_be7c99af923056 32
+  s_5a708069767b31::t_e753b27f42e8bb 87
+  s_5a708069767b31::t_01b7bd5fee0fdb 103
+Windows/Picker.cs
+  s_5a708069767b31::t_14b360fc91fcc4 106
+  s_5a708069767b31::t_831f5ca1bc34f1 86
+Windows/Program.cs
+  s_5a708069767b31::t_19f1f18957191f 1210
+  s_5a708069767b31::t_300d4d1bb8a079 237
+  s_5a708069767b31::t_de97342e5a1825 398
+  s_5a708069767b31::t_93b87dd908ee09 411
+  s_5a708069767b31::t_9c312f3b2d43b2 1065
+  s_5a708069767b31::t_cfd6e5f458fd1c 78
+version.json
+  s_5a708069767b31::t_70d51f2a4af9b7 3
+  s_5a708069767b31::t_8dd96e275eba87 2
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.4.54-trip",
+  "base_commit_sha": "aaa346c0ce2ea4ed4a7d1b4d38e2872d849de877",
+  "prompts": {},
+  "sessions": {
+    "s_5a708069767b31": {
+      "agent_id": {
+        "tool": "chengxiaobang",
+        "id": "s_7if1sks76cy8",
+        "model": "claude-gpt-6.2-sol[1M]"
+      },
+      "human_author": "temptrip <temptrip@users.noreply.github.com>"
+    }
+  }
+}

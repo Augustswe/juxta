@@ -1,6 +1,6 @@
 {
-  "version": "1.3.9",
-  "notes": "区块截图直接以纯区块图进编辑器（去掉周边底图），新增工具栏裁剪按钮（C）直接在区块图上调整框线；编辑器新增独立文字与依附框线说明双模式（框线同色实心底牌配白字、贴框外沿相连、双击框线添加/编辑说明、Tab/右键切换框上/框内/框下、移动缩放删除与撤销联动、依附与独立互转），并修复 macOS 编辑器标注文字提交后画布不显示的问题",
+  "version": "1.3.10",
+  "notes": "双端合并区块、整窗和框选截图，只保留一个截图快捷键，移除独立整屏截图入口；macOS 修复浏览器插件弹窗误截成整个浏览器窗口的问题。录屏不受影响。",
   "download_url": "https://github.com/Augustswe/juxta/releases/latest",
   "release_url": "https://github.com/Augustswe/juxta/releases/latest",
   "macos_url": "https://github.com/Augustswe/juxta/releases/latest/download/juxta-macOS.zip",

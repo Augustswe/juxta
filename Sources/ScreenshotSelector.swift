@@ -5,15 +5,77 @@ struct ScreenshotScreenShot {
     let frame: CGRect
     let scale: CGFloat
     let image: CGImage
+
+    func crop(to rect: CGRect) -> CGImage? {
+        let scaleX = frame.width > 0 ? CGFloat(image.width) / frame.width : scale
+        let scaleY = frame.height > 0 ? CGFloat(image.height) / frame.height : scale
+        let pixels = CGRect(
+            x: ((rect.minX - frame.minX) * scaleX).rounded(),
+            y: ((rect.minY - frame.minY) * scaleY).rounded(),
+            width: (rect.width * scaleX).rounded(),
+            height: (rect.height * scaleY).rounded()
+        ).intersection(CGRect(x: 0, y: 0, width: image.width, height: image.height))
+        guard pixels.width >= 1, pixels.height >= 1 else { return nil }
+        return image.cropping(to: pixels)
+    }
+}
+
+struct FrozenBrowserPopup {
+    let frame: CGRect
+    private let coveringFrames: [CGRect]
+
+    func contains(_ point: CGPoint) -> Bool {
+        frame.contains(point) && !coveringFrames.contains { $0.contains(point) }
+    }
+
+    func capture(on shot: ScreenshotScreenShot) -> (image: CGImage, frame: CGRect)? {
+        let visible = frame.intersection(shot.frame)
+        guard !visible.isEmpty, let image = shot.crop(to: visible) else { return nil }
+        return (image, visible)
+    }
+
+    static func detect(in list: [[String: Any]], browserPIDs: Set<pid_t>) -> [FrozenBrowserPopup] {
+        let windows = list.compactMap { info -> (pid: pid_t, layer: Int, frame: CGRect, title: String)? in
+            guard let pid = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
+                  let layer = (info[kCGWindowLayer as String] as? NSNumber)?.intValue,
+                  ((info[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1) > 0.01,
+                  let bounds = info[kCGWindowBounds as String] as? NSDictionary,
+                  let frame = CGRect(dictionaryRepresentation: bounds),
+                  !frame.isEmpty else { return nil }
+            let title = (info[kCGWindowName as String] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            return (pid, layer, frame, title)
+        }
+        return windows.enumerated().compactMap { index, window in
+            let frame = window.frame
+            // 浏览器的工具栏弹窗通常是无标题窗口，也可能位于普通窗口之上的层。
+            guard browserPIDs.contains(window.pid), window.layer >= 0,
+                  window.layer <= CGWindowLevelForKey(.popUpMenuWindow),
+                  window.layer > 0 || window.title.isEmpty,
+                  frame.width >= 48, frame.height >= 36 else { return nil }
+            let area = frame.width * frame.height
+            // 限定为叠在同进程较大浏览器窗口上的小窗，不把独立浏览器窗口替换成冻帧裁剪。
+            let hasParentBehind = windows.dropFirst(index + 1).contains { parent in
+                guard parent.pid == window.pid, parent.layer == 0,
+                      parent.frame.width >= frame.width, parent.frame.height >= frame.height,
+                      parent.frame.width * parent.frame.height >= area * 1.5 else { return false }
+                let overlap = parent.frame.intersection(frame)
+                return !overlap.isEmpty && overlap.width * overlap.height >= area * 0.5
+            }
+            guard hasParentBehind else { return nil }
+            let coveringFrames = windows.prefix(index).filter { $0.layer >= 0 && $0.frame.intersects(frame) }.map(\.frame)
+            return FrozenBrowserPopup(frame: frame, coveringFrames: coveringFrames)
+        }
+    }
 }
 
 struct ScreenshotTarget {
-    let window: SCWindow
+    let window: SCWindow?
     let windowFrame: CGRect
     let hitFrame: CGRect
     let windowTitle: String
     let regionTitle: String?
     let canCropFromFreeze: Bool
+    var popup: FrozenBrowserPopup? = nil
 }
 
 struct CapturedWindow {
@@ -44,14 +106,14 @@ final class ScreenshotSelector: NSObject {
     private var flagsMonitor: Any?
     private var completion: (@MainActor (Result?) -> Void)?
 
-    static func begin(includeSubRegions: Bool = false, completion: @escaping @MainActor (Result?) -> Void) {
+    static func begin(completion: @escaping @MainActor (Result?) -> Void) {
         guard active == nil else {
             active?.focusUnderMouse()
             return
         }
         let selector = ScreenshotSelector()
         active = selector
-        selector.prepare(includeSubRegions: includeSubRegions, completion: completion)
+        selector.prepare(completion: completion)
     }
 
     @discardableResult
@@ -77,14 +139,26 @@ final class ScreenshotSelector: NSObject {
         }
     }
 
-    private func prepare(includeSubRegions: Bool, completion: @escaping @MainActor (Result?) -> Void) {
+    private func prepare(completion: @escaping @MainActor (Result?) -> Void) {
         self.completion = completion
+        // 截图面板激活浮图时，浏览器可能关闭扩展弹窗；先记下冻帧对应的候选。
+        let browserPIDs = Set(NSWorkspace.shared.runningApplications.compactMap { app -> pid_t? in
+            guard let id = app.bundleIdentifier, BrowserRegionDetector.isBrowserBundle(id) else { return nil }
+            return app.processIdentifier
+        })
+        let windowList = browserPIDs.isEmpty ? [] : (
+            CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+        )
+        let popupTargets = FrozenBrowserPopup.detect(in: windowList, browserPIDs: browserPIDs).map { popup in
+            ScreenshotTarget(window: nil, windowFrame: popup.frame, hitFrame: popup.frame, windowTitle: "浏览器弹窗",
+                             regionTitle: nil, canCropFromFreeze: true, popup: popup)
+        }
         let shots = Self.captureScreenShots()
         guard !shots.isEmpty else {
             finish(nil)
             return
         }
-        show(targets: [], shots: shots)
+        show(targets: popupTargets, shots: shots)
         guard !self.pickerViews.isEmpty else {
             finish(nil)
             return
@@ -106,9 +180,8 @@ final class ScreenshotSelector: NSObject {
                 )
             }
             for view in self.pickerViews {
-                view.updateTargets(baseTargets)
+                view.updateTargets(popupTargets + baseTargets)
             }
-            guard includeSubRegions else { return }
 
             var browserQueries: [(index: Int, pid: pid_t, bundleID: String, frame: CGRect, title: String)] = []
             for (index, candidate) in candidates.enumerated() {
@@ -241,7 +314,7 @@ final class ScreenshotSelector: NSObject {
 
             guard ScreenshotSelector.active === self, self.completion != nil, !enriched.isEmpty else { return }
             for view in self.pickerViews {
-                view.updateTargets(enriched)
+                view.updateTargets(popupTargets + enriched)
             }
         }
     }
@@ -595,7 +668,7 @@ private final class ScreenshotPickerView: NSView {
     }
 
     private func target(atCG point: CGPoint) -> ScreenshotTarget? {
-        targets.first { $0.hitFrame.contains(point) }
+        targets.first { $0.popup?.contains(point) ?? $0.hitFrame.contains(point) }
     }
 
     private func target(at event: NSEvent) -> ScreenshotTarget? {
@@ -635,20 +708,7 @@ private final class ScreenshotPickerView: NSView {
 
     private func cropRegion(localRect: NSRect) -> CGImage? {
         guard let shot = shot(at: localRect) else { return nil }
-        let globalX = localRect.minX + contentOrigin.x
-        let globalY = localRect.minY + contentOrigin.y
-        let localX = globalX - shot.frame.minX
-        let localY = globalY - shot.frame.minY
-        let scaleX = shot.frame.width > 0 ? CGFloat(shot.image.width) / shot.frame.width : shot.scale
-        let scaleY = shot.frame.height > 0 ? CGFloat(shot.image.height) / shot.frame.height : shot.scale
-        let pixels = CGRect(
-            x: (localX * scaleX).rounded(),
-            y: (localY * scaleY).rounded(),
-            width: (localRect.width * scaleX).rounded(),
-            height: (localRect.height * scaleY).rounded()
-        ).intersection(CGRect(x: 0, y: 0, width: CGFloat(shot.image.width), height: CGFloat(shot.image.height)))
-        guard pixels.width >= 1, pixels.height >= 1 else { return nil }
-        return shot.image.cropping(to: pixels)
+        return shot.crop(to: localRect.offsetBy(dx: contentOrigin.x, dy: contentOrigin.y))
     }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -842,8 +902,20 @@ private final class ScreenshotPickerView: NSView {
             onCancel?()
             return
         }
+        if let popup = target.popup {
+            guard let shot = shots.first, let result = popup.capture(on: shot) else {
+                onCancel?()
+                return
+            }
+            onPick?(.region(result.image, result.frame, target.windowTitle))
+            return
+        }
+        guard let window = target.window else {
+            onCancel?()
+            return
+        }
         if optionHeld, target.regionTitle != nil {
-            onPick?(.window(target.window, target.windowTitle, nil, target.windowFrame, nil))
+            onPick?(.window(window, target.windowTitle, nil, target.windowFrame, nil))
             return
         }
         if let region = target.regionTitle {
@@ -866,9 +938,9 @@ private final class ScreenshotPickerView: NSView {
                 width: target.hitFrame.width,
                 height: target.hitFrame.height
             )
-            onPick?(.window(target.window, "\(target.windowTitle) · \(region)", crop, target.hitFrame, nil))
+            onPick?(.window(window, "\(target.windowTitle) · \(region)", crop, target.hitFrame, nil))
         } else {
-            onPick?(.window(target.window, target.windowTitle, nil, target.windowFrame, nil))
+            onPick?(.window(window, target.windowTitle, nil, target.windowFrame, nil))
         }
     }
 

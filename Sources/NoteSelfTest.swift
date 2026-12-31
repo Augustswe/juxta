@@ -113,11 +113,53 @@ enum NoteSelfTest {
         failures += historyOrderChecks()
         failures += visualRegionChecks()
         failures += editorCropChecks()
+        failures += frozenBrowserPopupChecks()
         failures += attachedLabelChecks()
         failures += attachedLabelRenderChecks()
         failures += translationPlaceholderChecks()
         failures += updateCheckerChecks()
         return failures
+    }
+
+    private static func frozenBrowserPopupChecks() -> [String] {
+        func window(_ frame: CGRect, pid: pid_t = 42, layer: Int = 0, title: String = "") -> [String: Any] {
+            [kCGWindowBounds as String: frame.dictionaryRepresentation,
+             kCGWindowOwnerPID as String: pid, kCGWindowLayer as String: layer, kCGWindowName as String: title]
+        }
+        let popup = CGRect(x: -150, y: 40, width: 100, height: 80)
+        let browser = window(CGRect(x: -300, y: 0, width: 300, height: 240), title: "Chrome")
+        let cover = window(CGRect(x: -150, y: 40, width: 20, height: 80), pid: 7, title: "遮挡")
+        let cases = [0, Int(CGWindowLevelForKey(.popUpMenuWindow))]
+        for layer in cases {
+            let targets = FrozenBrowserPopup.detect(in: [cover, window(popup, layer: layer), browser], browserPIDs: [42])
+            guard targets.count == 1, let target = targets.first, target.frame == popup,
+                  !target.contains(CGPoint(x: -140, y: 60)), target.contains(CGPoint(x: -90, y: 60)),
+                  !target.contains(CGPoint(x: -160, y: 60)) else {
+                return ["browser popup hit testing failed for layer \(layer)"]
+            }
+            guard let ctx = CGContext(data: nil, width: 600, height: 480, bitsPerComponent: 8, bytesPerRow: 0,
+                                      space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
+                return ["browser popup test image context failed"]
+            }
+            ctx.setFillColor(red: 0, green: 0, blue: 1, alpha: 1)
+            ctx.fill(CGRect(x: 0, y: 0, width: 600, height: 480))
+            ctx.setFillColor(red: 0, green: 1, blue: 0, alpha: 1)
+            ctx.fill(CGRect(x: 300, y: 240, width: 200, height: 160))
+            guard let image = ctx.makeImage() else { return ["browser popup test image failed"] }
+            let shot = ScreenshotScreenShot(frame: CGRect(x: -300, y: 0, width: 300, height: 240), scale: 2, image: image)
+            guard let result = target.capture(on: shot), result.frame == popup,
+                  result.image.width == 200, result.image.height == 160,
+                  let pixel = NSBitmapImageRep(cgImage: result.image).colorAt(x: 100, y: 80), pixel.greenComponent > 0.9 else {
+                return ["browser popup frozen screenshot crop is offset or includes the whole browser"]
+            }
+        }
+        let unrelated = window(popup, pid: 7, layer: 3)
+        let regular = window(popup, title: "独立浏览器窗口")
+        let tiny = window(CGRect(x: -150, y: 40, width: 100, height: 20), layer: 3)
+        guard FrozenBrowserPopup.detect(in: [unrelated, regular, tiny, browser], browserPIDs: [42]).isEmpty else {
+            return ["ordinary windows and tooltips must not be treated as browser popups"]
+        }
+        return []
     }
 
     private static func updateCheckerChecks() -> [String] {

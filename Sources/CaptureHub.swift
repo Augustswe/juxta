@@ -132,8 +132,8 @@ final class CaptureHub {
         }
     }
 
-    /// 截图：鼠标移到窗口上高亮，单击截这个窗口（开启区块模式时识别分栏与卡片）；按住拖动框选区域。
-    func captureRegion(intoNote: Bool = false, includeSubRegions: Bool = false) {
+    /// 单击截取高亮的窗口或区块，按住拖动则自由框选。
+    func captureRegion(intoNote: Bool = false) {
         if ScreenshotSelector.isActive || isCapturingWindow || ScreenshotEditor.shared.hasOpenEditor {
             if ScreenshotSelector.isActive {
                 ScreenshotSelector.focusActive()
@@ -144,8 +144,8 @@ final class CaptureHub {
             return
         }
         ScreenRecorder.shared.cancelChoosing()
-        guard prepareScreenCapture(feature: includeSubRegions ? "区块截图" : "截图") else { return }
-        ScreenshotSelector.begin(includeSubRegions: includeSubRegions) { [weak self] result in
+        guard prepareScreenCapture(feature: "截图") else { return }
+        ScreenshotSelector.begin { [weak self] result in
             guard let self, let result else { return }
             switch result {
             case .region(let image, let frame, let title, let initialCrop):
@@ -225,39 +225,6 @@ final class CaptureHub {
         } else {
             ScreenshotEditor.shared.open(cgImage: item.cgImage, fullScreen: false, anchorFrame: anchorFrame, initialCrop: initialCrop)
         }
-    }
-
-    func captureFullScreen() {
-        if ScreenshotSelector.isActive || isCapturingWindow || ScreenshotEditor.shared.hasOpenEditor {
-            if ScreenshotSelector.isActive {
-                ScreenshotSelector.focusActive()
-            } else if ScreenshotEditor.shared.hasOpenEditor {
-                ScreenshotEditor.shared.focusOpenEditor()
-            }
-            HUD.shared.show("请先完成或取消当前截图")
-            return
-        }
-        ScreenRecorder.shared.cancelChoosing()
-        guard prepareScreenCapture(feature: "截取整个屏幕") else { return }
-        guard let screen = ScreenLocator.underMouse() ?? NSScreen.main,
-              let displayID = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID,
-              let cgImage = CGDisplayCreateImage(displayID) else {
-            screenCaptureNeedsRelaunch(feature: "截取整个屏幕")
-            return
-        }
-        let rep = NSBitmapImageRep(cgImage: cgImage)
-        let image = NSImage(size: NSSize(width: rep.pixelsWide, height: rep.pixelsHigh))
-        image.addRepresentation(rep)
-        let folder = Self.mediaFolder(pictures: true)
-        let url = folder.appendingPathComponent("截图 \(Self.mediaStamp()).png")
-        if let data = rep.representation(using: .png, properties: [:]) {
-            try? data.write(to: url)
-        }
-        guard let item = remember(image: image, title: url.lastPathComponent, source: .screenshot, date: Date()) else {
-            HUD.shared.show("无法读取截图")
-            return
-        }
-        ScreenshotEditor.shared.open(cgImage: item.cgImage, fullScreen: true)
     }
 
     static func mediaFolder(pictures: Bool) -> URL {

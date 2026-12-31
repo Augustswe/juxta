@@ -13,8 +13,6 @@ enum HotkeyAction
 {
     Pin = 1,
     Capture = 2,
-    CaptureBlock = 12,
-    CaptureScreen = 7,
     Record = 8,
     PassThrough = 3,
     OpacityDown = 4,
@@ -38,8 +36,6 @@ static class HotkeyManager
     [
         HotkeyAction.Pin,
         HotkeyAction.Capture,
-        HotkeyAction.CaptureBlock,
-        HotkeyAction.CaptureScreen,
         HotkeyAction.Record,
         HotkeyAction.PassThrough,
         HotkeyAction.OpacityDown,
@@ -56,9 +52,7 @@ static class HotkeyManager
     public static string TitleOf(HotkeyAction action) => action switch
     {
         HotkeyAction.Pin => "贴上最近的图片",
-        HotkeyAction.Capture => "截图（整窗或框选）",
-        HotkeyAction.CaptureBlock => "区块截图（分栏与卡片）",
-        HotkeyAction.CaptureScreen => "截取整个屏幕",
+        HotkeyAction.Capture => "截图（区块、整窗或框选）",
         HotkeyAction.Record => "开始或停止录制屏幕",
         HotkeyAction.PassThrough => "鼠标穿透",
         HotkeyAction.OpacityDown => "降低透明度",
@@ -77,8 +71,6 @@ static class HotkeyManager
         {
             HotkeyAction.Pin => (uint)'V',
             HotkeyAction.Capture => (uint)'A',
-            HotkeyAction.CaptureBlock => (uint)'2',
-            HotkeyAction.CaptureScreen => (uint)'3',
             HotkeyAction.Record => (uint)'R',
             HotkeyAction.PassThrough => (uint)'T',
             HotkeyAction.OpacityDown => 0xDB, // [

@@ -133,10 +133,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
             case .capture:
                 CaptureHub.shared.captureRegion()
-            case .captureBlock:
-                CaptureHub.shared.captureRegion(includeSubRegions: true)
-            case .captureScreen:
-                CaptureHub.shared.captureFullScreen()
             case .record:
                 ScreenRecorder.shared.toggle()
             case .passThrough:
@@ -341,8 +337,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func rebuildMenu() {
         menu.removeAllItems()
         add(labeled("截图", .capture), action: #selector(capture))
-        add(labeled("区块截图", .captureBlock), action: #selector(captureBlock))
-        add(labeled("截取整个屏幕", .captureScreen), action: #selector(captureScreen))
         add(labeled("贴上最近的图片", .pin), action: #selector(pinLatest))
         let recordTitle = ScreenRecorder.shared.isRecording ? "停止录制屏幕" : "开始录制…"
         add(labeled(recordTitle, .record), action: #selector(toggleRecording))
@@ -520,8 +514,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func pinLatest() { CaptureHub.shared.pinLatest() }
     @objc private func capture() { CaptureHub.shared.captureRegion() }
-    @objc private func captureBlock() { CaptureHub.shared.captureRegion(includeSubRegions: true) }
-    @objc private func captureScreen() { CaptureHub.shared.captureFullScreen() }
     @objc private func toggleRecording() { ScreenRecorder.shared.toggle() }
     @objc private func toggleHidden() { PinManager.shared.toggleHidden() }
     @objc private func closeAll() { PinManager.shared.closeAll() }

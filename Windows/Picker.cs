@@ -83,7 +83,7 @@ sealed class ScreenshotPicker
     bool cleaned;
     HCURSOR crossCursor;
 
-    public ScreenshotPicker(PickerMode mode, Action<PickerOutcome?> onDone, bool includeSubRegions = false)
+    public ScreenshotPicker(PickerMode mode, Action<PickerOutcome?> onDone)
     {
         this.mode = mode;
         this.onDone = onDone;
@@ -103,7 +103,7 @@ sealed class ScreenshotPicker
         PInvoke.EnumWindows(enumProc, 0);
         GC.KeepAlive(enumProc);
 
-        if (mode == PickerMode.Screenshot && includeSubRegions)
+        if (mode == PickerMode.Screenshot)
         {
             EnrichVisualTargets();
         }

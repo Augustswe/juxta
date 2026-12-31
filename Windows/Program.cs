@@ -75,7 +75,7 @@ sealed class AppSettings
 static class Program
 {
     public const string AppName = "浮图";
-    public const string AppVersion = "1.3.9";
+    public const string AppVersion = "1.3.10";
 
     const uint WmHotkey = 0x0312;
     const uint WmClipboard = 0x031D;
@@ -234,13 +234,7 @@ static class Program
                 else PinLatest();
                 break;
             case HotkeyAction.Capture:
-                StartScreenshotPicker(includeSubRegions: false);
-                break;
-            case HotkeyAction.CaptureBlock:
-                StartScreenshotPicker(includeSubRegions: true);
-                break;
-            case HotkeyAction.CaptureScreen:
-                CaptureFullScreen();
+                StartScreenshotPicker();
                 break;
             case HotkeyAction.Record:
                 if (recorder != null) StopRecording();
@@ -401,7 +395,7 @@ static class Program
         }
     }
 
-    static void StartScreenshotPicker(bool includeSubRegions = false)
+    static void StartScreenshotPicker()
     {
         if (Picker != null || Editor != null)
         {
@@ -414,36 +408,7 @@ static class Program
             var item = Remember(outcome.Image, outcome.Title, pin: false);
             outcome.Image.Dispose();
             ScreenshotEditor.Open(item, fullScreen: false, anchor: outcome.Bounds);
-        }, includeSubRegions: includeSubRegions);
-    }
-
-    static void CaptureFullScreen()
-    {
-        if (Picker != null || Editor != null)
-        {
-            FocusActiveScreenshot();
-            return;
-        }
-        if (!PInvoke.GetCursorPos(out var point)) return;
-        var monitor = PInvoke.MonitorFromPoint(point, MONITOR_FROM_FLAGS.MONITOR_DEFAULTTONEAREST);
-        var info = new MONITORINFO { cbSize = (uint)Marshal.SizeOf<MONITORINFO>() };
-        if (!PInvoke.GetMonitorInfo(monitor, ref info)) return;
-        var rect = info.rcMonitor;
-        int width = rect.right - rect.left;
-        int height = rect.bottom - rect.top;
-        if (width < 2 || height < 2) return;
-        var bitmap = new Bitmap(width, height, PixelFormat.Format32bppArgb);
-        using (var graphics = Graphics.FromImage(bitmap))
-        {
-            graphics.CopyFromScreen(rect.left, rect.top, 0, 0, new Size(width, height), CopyPixelOperation.SourceCopy);
-        }
-        TrySavePng(bitmap, pictures: true);
-        var item = Remember(bitmap, "整个屏幕", pin: false);
-        bitmap.Dispose();
-        ScreenshotEditor.Open(
-            item,
-            fullScreen: true,
-            anchor: Rectangle.FromLTRB(rect.left, rect.top, rect.right, rect.bottom));
+        });
     }
 
     static void StartRecordPicker()
@@ -782,21 +747,6 @@ static class Program
         }
     }
 
-    static string TrySavePng(Bitmap bitmap, bool pictures)
-    {
-        var folder = MediaFolder(pictures);
-        var stamp = DateTime.Now.ToString("yyyy-MM-dd HH-mm-ss");
-        var path = Path.Combine(folder, $"截图 {stamp}.png");
-        int suffix = 2;
-        while (File.Exists(path))
-        {
-            path = Path.Combine(folder, $"截图 {stamp}-{suffix}.png");
-            suffix++;
-        }
-        bitmap.Save(path, ImageFormat.Png);
-        return path;
-    }
-
     static string SettingsPath()
     {
         var root = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
@@ -1035,8 +985,6 @@ static class Program
     {
         var menu = PInvoke.CreatePopupMenu();
         AddMenuItem(menu, MENU_ITEM_FLAGS.MF_STRING, 2, Labeled("截图", HotkeyAction.Capture));
-        AddMenuItem(menu, MENU_ITEM_FLAGS.MF_STRING, 6, Labeled("区块截图", HotkeyAction.CaptureBlock));
-        AddMenuItem(menu, MENU_ITEM_FLAGS.MF_STRING, 3, Labeled("截取整个屏幕", HotkeyAction.CaptureScreen));
         AddMenuItem(menu, MENU_ITEM_FLAGS.MF_STRING, 1, Labeled("贴上最近的图片", HotkeyAction.Pin));
         AddMenuItem(menu, MENU_ITEM_FLAGS.MF_STRING, 4, Labeled(recorder == null ? "开始录制…" : "停止录制", HotkeyAction.Record));
         AddMenuItem(menu, MENU_ITEM_FLAGS.MF_STRING, 5, "录制整个屏幕");
@@ -1114,9 +1062,7 @@ static class Program
         switch (command)
         {
             case 1: PinLatest(); break;
-            case 2: StartScreenshotPicker(includeSubRegions: false); break;
-            case 6: StartScreenshotPicker(includeSubRegions: true); break;
-            case 3: CaptureFullScreen(); break;
+            case 2: StartScreenshotPicker(); break;
             case 4: if (recorder != null) StopRecording(); else StartRecordPicker(); break;
             case 5: StartRecordingWholeScreen(); break;
             case 20: settings.AutoPinClipboard = !settings.AutoPinClipboard; SaveSettings(); break;
@@ -1254,8 +1200,6 @@ static class Program
     static void ShowHelp()
     {
         var cap = HotkeyManager.DisplayOf(HotkeyAction.Capture);
-        var capBlock = HotkeyManager.DisplayOf(HotkeyAction.CaptureBlock);
-        var full = HotkeyManager.DisplayOf(HotkeyAction.CaptureScreen);
         var pin = HotkeyManager.DisplayOf(HotkeyAction.Pin);
         var rec = HotkeyManager.DisplayOf(HotkeyAction.Record);
         var note = HotkeyManager.DisplayOf(HotkeyAction.QuickNote);
@@ -1263,7 +1207,7 @@ static class Program
         var collect = HotkeyManager.DisplayOf(HotkeyAction.CollectToNote);
         var text =
             $"浮图已启动（v{AppVersion}）：右下角托盘图标就是它，右键打开菜单。\n\n" +
-            $"1. 截图：{cap} 截整窗或拖动框选；{capBlock} 区块截图（识别分栏与卡片，按住 Alt 截整窗）；{full} 截整屏。\n" +
+            $"1. 截图：{cap} 后单击高亮的区块或窗口，按住 Alt 单击截整窗，拖动可自由框选。\n" +
             "2. 标注与识别：R 矩形 · O 椭圆 · A 箭头 · P 画笔 · T 文字 · F 填充 · V 放下工具。\n" +
             "   Ctrl+T（或工具栏「字」）识别文字并在图上框选复制；工具栏「译」内嵌翻译截图（右键可选目标语言）。\n" +
             $"3. 贴图：{pin} 贴到屏幕（光标在输入框里直接粘贴）。拖动移动，Ctrl+滚轮缩放，右键可识别图中文字。\n" +
